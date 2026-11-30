@@ -38,25 +38,19 @@ const RADIUS: f32 = 16.0;
 /// RAIL-024: a port's size and edge.
 const PORT: f32 = 10.0;
 const PORT_EDGE: f32 = 1.5;
-/// RAIL-047: a need's arrow: its width, head, and where it bends.
+/// RAIL-047: a need's arrow: its width, head, and its bends' radius.
 const ARROW_W: f32 = 1.25;
 const ARROW_HEAD: f64 = 6.0;
-const ARROW_DROP: f64 = 12.0;
 const ARROW_BEND: f64 = 6.0;
 /// TICKET-020: the ticket's card.
 pub const CARD_W: f32 = 320.0;
 const CARD_MAX_H: f32 = 420.0;
 
-/// RAIL-047: the line a need's arrow runs along, in the rail's units:
-/// straight down in one column; else down 12, across, then down, its bends
+/// RAIL-047: the line a need's arrow runs along, in the rail's units: its
+/// route through the gaps between the chips (`diagram::route`), its bends
 /// rounded.
-pub fn arrow_line(start: Point, end: Point) -> Vec<Point> {
-    if (start.x - end.x).abs() < 0.5 {
-        return vec![start, end];
-    }
-    let mid = start.y + ARROW_DROP;
-    let corners = [start, Point { x: start.x, y: mid }, Point { x: end.x, y: mid }, end];
-    routes::rounded(&corners, ARROW_BEND)
+pub fn arrow_line(corners: &[Point]) -> Vec<Point> {
+    routes::rounded(corners, ARROW_BEND)
 }
 
 /// The purple of what a rail's brain set (SHAPE-013's words and edge tones).
@@ -181,7 +175,7 @@ impl BoardCanvas {
         let arrows: Vec<(Vec<Point>, bool)> = layout
             .arrows
             .iter()
-            .map(|a| (arrow_line(a.start, a.end), a.brain))
+            .map(|a| (arrow_line(&a.corners), a.brain))
             .collect();
         let arrows_layer = canvas(
             |_, _, _| {},
@@ -978,18 +972,17 @@ mod tests {
     #[test]
     fn rail_047_arrows_go_down_or_bend_across() {
         let a = Point { x: 76.0, y: 108.0 };
-        assert_eq!(
-            arrow_line(a, Point { x: 76.0, y: 132.0 }),
-            vec![a, Point { x: 76.0, y: 132.0 }]
-        );
-        let bent = arrow_line(a, Point { x: 212.0, y: 132.0 });
-        assert_eq!(bent.first(), Some(&a));
-        assert_eq!(bent.last(), Some(&Point { x: 212.0, y: 132.0 }));
-        // Down 12 before going across.
+        let b = Point { x: 76.0, y: 132.0 };
+        assert_eq!(arrow_line(&[a, b]), vec![a, b]);
+        let end = Point { x: 212.0, y: 132.0 };
+        let bent = arrow_line(&[a, Point { x: 76.0, y: 120.0 }, Point { x: 212.0, y: 120.0 }, end]);
+        assert_eq!((bent.first(), bent.last()), (Some(&a), Some(&end)));
+        // Down 12 before going across, the bends rounded.
         assert!(
             bent.iter()
                 .any(|p| (p.y - 120.0).abs() < 1e-9 && p.x > 80.0 && p.x < 208.0)
         );
+        assert!(bent.len() > 4);
     }
 
     #[test]

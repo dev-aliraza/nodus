@@ -20,6 +20,9 @@ pub const CHIP_W: f64 = 124.0;
 pub const CHIP_H: f64 = 44.0;
 pub const COL_GAP: f64 = 12.0;
 pub const ROW_STEP: f64 = 68.0;
+/// RAIL-047: a need's arrow goes down this far, to the middle of the gap
+/// under its row, before it goes across.
+pub const ARROW_DROP: f64 = (ROW_STEP - CHIP_H) / 2.0;
 /// RAIL-022, RAIL-043: how far in from the lane's left the header and the
 /// first column are.
 pub const INSET: f64 = 14.0;
@@ -62,6 +65,9 @@ pub struct Arrow {
     /// ticket's.
     pub start: Point,
     pub end: Point,
+    /// Where it runs, from `start` to `end`, through the gaps between the
+    /// chips (RAIL-047): its corners, which the window rounds.
+    pub corners: Vec<Point>,
 }
 
 /// A rail's diagram.
@@ -327,22 +333,18 @@ pub fn layout(rail: &BoardRail, tickets: &Tickets<'_>) -> Layout {
             }
         })
         .collect();
+    let taken: HashSet<(usize, usize)> = slots.iter().map(|s| (s.row, s.col)).collect();
     let mut arrows = Vec::new();
     for (i, ns) in needs.iter().enumerate() {
         for &n in ns {
-            let (from, to) = (&slots[n].rect, &slots[i].rect);
+            let corners = route(&slots[n], &slots[i], &taken);
             arrows.push(Arrow {
                 from: slots[n].id.clone(),
                 to: slots[i].id.clone(),
                 brain: items[i].ticket.brain_needs.contains_key(&slots[n].id),
-                start: Point {
-                    x: from.x + from.w / 2.0,
-                    y: from.y + from.h,
-                },
-                end: Point {
-                    x: to.x + to.w / 2.0,
-                    y: to.y,
-                },
+                start: corners[0],
+                end: corners[corners.len() - 1],
+                corners,
             });
         }
     }
@@ -352,6 +354,53 @@ pub fn layout(rail: &BoardRail, tickets: &Tickets<'_>) -> Layout {
         slots,
         arrows,
     }
+}
+
+/// RAIL-047: where a need's arrow runs, from the middle of the bottom of
+/// the need's chip (`from`) to the middle of the top of the ticket's (`to`,
+/// in a row below it), never through another chip (`taken` holds every
+/// chip's row and column):
+/// - straight down in one column, or down 12, across the gap under the
+///   need's row and down into the ticket, while nothing is drawn between
+///   them in the ticket's column;
+/// - else down 12, across that gap to the 12-unit gap between columns
+///   beside the ticket's column (on the need's side; left of it in one
+///   column, or right of the first column), down that gap to the gap over
+///   the ticket's row, across to the ticket and down into it.
+pub fn route(from: &Slot, to: &Slot, taken: &HashSet<(usize, usize)>) -> Vec<Point> {
+    let start = Point {
+        x: from.rect.x + from.rect.w / 2.0,
+        y: from.rect.y + from.rect.h,
+    };
+    let end = Point {
+        x: to.rect.x + to.rect.w / 2.0,
+        y: to.rect.y,
+    };
+    let under = start.y + ARROW_DROP;
+    let blocked = (from.row + 1..to.row).any(|row| taken.contains(&(row, to.col)));
+    if !blocked {
+        if from.col == to.col {
+            return vec![start, end];
+        }
+        return vec![start, Point { x: start.x, y: under }, Point { x: end.x, y: under }, end];
+    }
+    let left_of = to.rect.x - COL_GAP / 2.0;
+    let right_of = to.rect.x + to.rect.w + COL_GAP / 2.0;
+    let gap = match from.col.cmp(&to.col) {
+        Ordering::Greater => right_of,
+        Ordering::Less => left_of,
+        Ordering::Equal if to.col > 0 => left_of,
+        Ordering::Equal => right_of,
+    };
+    let over = end.y - ARROW_DROP;
+    vec![
+        start,
+        Point { x: start.x, y: under },
+        Point { x: gap, y: under },
+        Point { x: gap, y: over },
+        Point { x: end.x, y: over },
+        end,
+    ]
 }
 
 /// The row of needs item `i` is in; a loop (which is refused, TICKET-024)
@@ -515,6 +564,123 @@ mod tests {
             layout(&rail, &Tickets::new(&five)).add_row_y(),
             64.0 + 4.0 * 68.0 + 44.0 + 16.0
         );
+    }
+
+    /// A slot at a row and column, as the layout places it.
+    fn slot(row: usize, col: usize) -> Slot {
+        Slot {
+            id: format!("{row}-{col}"),
+            moved_to: None,
+            row,
+            col,
+            rect: Rect {
+                x: col_x(col),
+                y: row_y(row),
+                w: CHIP_W,
+                h: CHIP_H,
+            },
+        }
+    }
+
+    fn taken(slots: &[(usize, usize)]) -> HashSet<(usize, usize)> {
+        slots.iter().copied().collect()
+    }
+
+    /// Whether a polyline crosses a chip's box (a hair inside its edge).
+    fn crosses(line: &[Point], r: Rect) -> bool {
+        line.windows(2).any(|w| {
+            (0..=100).any(|i| {
+                let t = f64::from(i) / 100.0;
+                let (x, y) = (w[0].x + (w[1].x - w[0].x) * t, w[0].y + (w[1].y - w[0].y) * t);
+                x > r.x + 0.5 && x < r.x + r.w - 0.5 && y > r.y + 0.5 && y < r.y + r.h - 0.5
+            })
+        })
+    }
+
+    #[test]
+    fn rail_047_an_arrow_goes_down_or_bends_across_when_nothing_is_in_the_way() {
+        let all = taken(&[(0, 0), (1, 0), (1, 1)]);
+        // Straight down in one column.
+        assert_eq!(
+            route(&slot(0, 0), &slot(1, 0), &all),
+            vec![Point { x: 76.0, y: 108.0 }, Point { x: 76.0, y: 132.0 }]
+        );
+        // Down 12, across, then down.
+        assert_eq!(
+            route(&slot(0, 0), &slot(1, 1), &all),
+            vec![
+                Point { x: 76.0, y: 108.0 },
+                Point { x: 76.0, y: 120.0 },
+                Point { x: 212.0, y: 120.0 },
+                Point { x: 212.0, y: 132.0 },
+            ]
+        );
+        // Two rows down with nothing between, still the plain way.
+        let sparse = taken(&[(0, 1), (2, 0)]);
+        assert_eq!(route(&slot(0, 1), &slot(2, 0), &sparse).len(), 4);
+    }
+
+    #[test]
+    fn rail_047_an_arrow_goes_round_the_chips_in_its_way() {
+        // A need in column 1 for a ticket two rows down in column 0, with a
+        // chip in column 0 between them: through the gap between the
+        // columns, not through that chip.
+        let all = taken(&[(0, 0), (0, 1), (1, 0), (2, 0)]);
+        let line = route(&slot(0, 1), &slot(2, 0), &all);
+        assert_eq!(
+            line,
+            vec![
+                Point { x: 212.0, y: 108.0 },
+                Point { x: 212.0, y: 120.0 },
+                Point { x: 144.0, y: 120.0 },
+                Point { x: 144.0, y: 188.0 },
+                Point { x: 76.0, y: 188.0 },
+                Point { x: 76.0, y: 200.0 },
+            ]
+        );
+        for (row, col) in [(0, 0), (1, 0), (1, 1)] {
+            assert!(!crosses(&line, slot(row, col).rect), "through {row},{col}");
+        }
+        // The other way round: in the gap left of the ticket's column.
+        let line = route(&slot(0, 0), &slot(3, 1), &taken(&[(0, 0), (2, 1), (3, 1)]));
+        assert_eq!(line[2].x, 144.0);
+        assert!(!crosses(&line, slot(2, 1).rect));
+        // In one column, round a chip between: beside the first column…
+        let line = route(&slot(0, 0), &slot(2, 0), &taken(&[(0, 0), (1, 0), (2, 0)]));
+        assert_eq!((line[2].x, line[3].y), (144.0, 188.0));
+        assert!(!crosses(&line, slot(1, 0).rect));
+        // …or left of any other.
+        let line = route(&slot(0, 2), &slot(3, 2), &taken(&[(0, 2), (1, 2), (3, 2)]));
+        assert_eq!(line[2].x, col_x(2) - 6.0);
+        assert!(!crosses(&line, slot(1, 2).rect));
+        // Every run is straight, and it ends going down into the ticket.
+        assert!(line.windows(2).all(|w| w[0].x == w[1].x || w[0].y == w[1].y));
+        assert_eq!(line[line.len() - 2].x, line[line.len() - 1].x);
+    }
+
+    #[test]
+    fn rail_047_a_laid_out_diagram_keeps_its_arrows_off_other_chips() {
+        // RAIL-042: a, then b needs a (column 0); c, d loners; e needs c, two
+        // rows under it, with b in its way.
+        let a = needing("a", 1, &[]);
+        let b = needing("b", 2, &["a"]);
+        let c = needing("c", 3, &[]);
+        let d = needing("d", 4, &["c"]);
+        let e = needing("e", 5, &["d", "a"]);
+        let l = layout(&rail("code"), &Tickets::new([&a, &b, &c, &d, &e]));
+        for arrow in &l.arrows {
+            for s in &l.slots {
+                if s.id != arrow.from && s.id != arrow.to {
+                    assert!(
+                        !crosses(&arrow.corners, s.rect),
+                        "{} → {} through {}",
+                        arrow.from,
+                        arrow.to,
+                        s.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
