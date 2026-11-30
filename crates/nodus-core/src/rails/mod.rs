@@ -1,0 +1,358 @@
+//! `window.api.rails` (spec 23) and what the core does for a board's rails:
+//! it steps them every few seconds and after every change (RAIL-053),
+//! starting the tickets that are ready in sessions of their own
+//! (`engine.rs`), each in a worktree of its own (`worktrees.rs`); it reads
+//! how their turns end, and has a rail's arrows act on what's finished
+//! (`outputs.rs`). The board tools' rail tools poke it (`tools.rs`).
+//!
+//! A server's boards have no rails yet (RAIL-136): every command fails
+//! there, and nothing steps them.
+
+mod engine;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use nodus_board::geometry::Point;
+use nodus_board::rails::{NOT_ON_SERVERS, NewTicket, RailPatch, TicketPatch};
+use nodus_domain::{BoardRail, BoardTicket, SessionStatus, Transfer};
+use serde::{Deserialize, Serialize};
+
+use crate::error::OnChannel;
+use crate::nodus::{Inner, Nodus, lock};
+use crate::{CommandError, CommandResult};
+
+/// How often every board's rails are stepped (RAIL-053).
+const TICK: Duration = Duration::from_secs(5);
+
+/// TICKET-011: what Claude drafted from the user's sentence, for the ticket
+/// card to check.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketDraft {
+    pub title: String,
+    pub brief: String,
+    pub done_when: Vec<String>,
+    pub links: Vec<String>,
+}
+
+/// What the core keeps in memory for rails.
+#[derive(Default)]
+pub(crate) struct Rails {
+    /// RAIL-053: steps never run two at once.
+    step: tokio::sync::Mutex<()>,
+    /// Boards waiting for a step, and whether a stepper is taking them.
+    wanted: Mutex<(HashSet<String>, bool)>,
+}
+
+/// RAIL-053: every board's rails, stepped every 5 s while the app is open.
+pub(crate) async fn follow_rails(core: Weak<Inner>) {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + TICK, TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let Some(inner) = core.upgrade() else {
+            return;
+        };
+        for project_id in inner.boards_with_rails() {
+            inner.poke_rails(&project_id);
+        }
+    }
+}
+
+impl Inner {
+    /// The local, unarchived projects whose boards have rails.
+    fn boards_with_rails(&self) -> Vec<String> {
+        self.store.read(|state| {
+            state
+                .projects
+                .iter()
+                .filter(|p| p.archived != Some(true) && state.project_server(&p.id).is_none())
+                .filter(|p| state.board(&p.id).is_some_and(|b| !b.rails.is_empty()))
+                .map(|p| p.id.clone())
+                .collect()
+        })
+    }
+
+    /// RAIL-053: a step of a board's rails, soon: after the one under way.
+    /// Pokes that come meanwhile are one step.
+    pub(crate) fn poke_rails(self: &Arc<Self>, project_id: &str) {
+        let start = {
+            let mut wanted = lock(&self.rails.wanted);
+            wanted.0.insert(project_id.to_owned());
+            !std::mem::replace(&mut wanted.1, true)
+        };
+        if start {
+            let core = Arc::clone(self);
+            self.runtime.spawn(async move {
+                let nodus = Nodus { inner: core };
+                loop {
+                    let projects: Vec<String> = {
+                        let mut wanted = lock(&nodus.inner.rails.wanted);
+                        if wanted.0.is_empty() {
+                            wanted.1 = false;
+                            return;
+                        }
+                        wanted.0.drain().collect()
+                    };
+                    for project_id in projects {
+                        nodus.step_rails(&project_id).await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// RAIL-053, RAIL-062, RAIL-064: a session working for a rail changed
+    /// status: its board is stepped.
+    pub(crate) fn rail_status(self: &Arc<Self>, session_id: &str, _status: SessionStatus, _live: bool) {
+        let project_id = self.store.read(|state| {
+            let project_id = state.project_id_for_session(session_id)?;
+            let node = state.board(project_id)?.nodes.get(session_id)?;
+            node.ticket().is_some().then(|| project_id.to_owned())
+        });
+        if let Some(project_id) = project_id {
+            self.poke_rails(&project_id);
+        }
+    }
+}
+
+impl Nodus {
+    /// `window.api.rails` (spec 23).
+    pub fn rails(&self) -> RailsApi<'_> {
+        RailsApi { nodus: self }
+    }
+}
+
+/// `window.api.rails`. Each command takes the project first; a failure's
+/// text is shown as ACT-083 has it, with the command's channel.
+pub struct RailsApi<'a> {
+    pub(crate) nodus: &'a Nodus,
+}
+
+impl RailsApi<'_> {
+    /// RAIL-006, RAIL-136: only a local board has rails.
+    fn local(&self, channel: &'static str, project_id: &str) -> CommandResult<()> {
+        match self.nodus.route_project(project_id) {
+            Some(_) => Err(CommandError::new(channel, NOT_ON_SERVERS)),
+            None => Ok(()),
+        }
+    }
+
+    /// Steps the board's rails after a change (RAIL-053).
+    fn changed(&self, project_id: &str) {
+        self.nodus.inner.poke_rails(project_id);
+    }
+
+    /// `rails:create` (RAIL-012): a new rail with its top-left corner `at`
+    /// (the board menu's spot), or its middle at `middle` (the middle of the
+    /// view, from the `New` menu), in the nearest free spot.
+    pub async fn create(&self, project_id: &str, at: Option<Point>, middle: Option<Point>) -> CommandResult<BoardRail> {
+        const CHANNEL: &str = "rails:create";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(async { self.nodus.inner.board.create_rail(project_id, at, middle).on(CHANNEL) })
+            .await
+    }
+
+    /// `rails:change`: its name, box, pace, processor, job, mode or pause.
+    /// `paused: false` also goes on from the usage limit (RAIL-093).
+    pub async fn change(&self, project_id: &str, rail_id: &str, patch: &RailPatch) -> CommandResult<BoardRail> {
+        const CHANNEL: &str = "rails:change";
+        self.local(CHANNEL, project_id)?;
+        let rail = self
+            .nodus
+            .on_core(async {
+                self.nodus
+                    .inner
+                    .board
+                    .change_rail(project_id, rail_id, patch)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(rail)
+    }
+
+    /// `rails:remove` (RAIL-032): the rail, its tickets, its sessions and
+    /// links.
+    pub async fn remove(&self, project_id: &str, rail_id: &str) -> CommandResult<()> {
+        const CHANNEL: &str = "rails:remove";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(async { self.nodus.inner.board.remove_rail(project_id, rail_id).on(CHANNEL) })
+            .await?;
+        self.changed(project_id);
+        Ok(())
+    }
+
+    /// `rails:clear` (RAIL-033): `Clear finished`.
+    pub async fn clear(&self, project_id: &str, rail_id: &str) -> CommandResult<()> {
+        const CHANNEL: &str = "rails:clear";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(async { self.nodus.inner.board.clear_rail(project_id, rail_id).on(CHANNEL) })
+            .await?;
+        self.changed(project_id);
+        Ok(())
+    }
+
+    /// `rails:add-ticket` (TICKET-013, TICKET-017): a ticket on a rail, from
+    /// the user, waiting after the ones there. It starts once it's ready.
+    pub async fn add_ticket(&self, project_id: &str, rail_id: &str, ticket: &NewTicket) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:add-ticket";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(async {
+                self.nodus
+                    .inner
+                    .board
+                    .add_ticket(project_id, rail_id, ticket)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
+    /// `rails:draft-ticket` (TICKET-011): Claude's draft of a ticket from the
+    /// user's sentence. Not here yet: the UI adds the sentence as written
+    /// (TICKET-013) until it is.
+    pub async fn draft_ticket(&self, project_id: &str, rail_id: &str, sentence: &str) -> CommandResult<TicketDraft> {
+        const CHANNEL: &str = "rails:draft-ticket";
+        self.local(CHANNEL, project_id)?;
+        let _ = (rail_id, sentence);
+        Err(CommandError::new(
+            CHANNEL,
+            "Claude couldn’t draft it: drafting tickets isn’t here yet",
+        ))
+    }
+
+    /// `rails:change-ticket` (TICKET-023, TICKET-024): its title, brief,
+    /// checks, needs or links. A working ticket's changes reach its next try.
+    pub async fn change_ticket(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        patch: &TicketPatch,
+    ) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:change-ticket";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(async {
+                self.nodus
+                    .inner
+                    .board
+                    .change_ticket(project_id, ticket_id, patch)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
+    /// `rails:remove-ticket` (TICKET-025): off the board at once, its
+    /// sessions stopped and archived.
+    pub async fn remove_ticket(&self, project_id: &str, ticket_id: &str) -> CommandResult<()> {
+        const CHANNEL: &str = "rails:remove-ticket";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(async { self.nodus.inner.board.remove_ticket(project_id, ticket_id).on(CHANNEL) })
+            .await?;
+        self.changed(project_id);
+        Ok(())
+    }
+
+    /// `rails:note-to-ticket` (TICKET-014): free sticky notes dropped on a
+    /// rail become tickets on it, in the order of their tops, then lefts;
+    /// the notes go. A note with no words isn't among them, and stays.
+    pub async fn note_to_ticket(
+        &self,
+        project_id: &str,
+        rail_id: &str,
+        note_ids: &[String],
+    ) -> CommandResult<Vec<BoardTicket>> {
+        const CHANNEL: &str = "rails:note-to-ticket";
+        self.local(CHANNEL, project_id)?;
+        let tickets = self
+            .nodus
+            .on_core(async {
+                self.nodus
+                    .inner
+                    .board
+                    .notes_to_tickets(project_id, rail_id, note_ids)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(tickets)
+    }
+
+    /// `rails:take-session` (TICKET-015): a Claude card dropped on a rail
+    /// becomes a ticket worked in it, its next step `step`, or its first
+    /// queued message (taken out of the queue) when `step` is empty.
+    pub async fn take_session(
+        &self,
+        project_id: &str,
+        rail_id: &str,
+        session_id: &str,
+        step: Option<&str>,
+    ) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:take-session";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(self.nodus.take_session(project_id, rail_id, session_id, step))
+            .await
+            .on(CHANNEL)?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
+    /// `rails:retry` (RAIL-084): `Retry`, or `Retry with a note…`, on a
+    /// ticket that needs the user.
+    pub async fn retry(&self, project_id: &str, ticket_id: &str, note: Option<&str>) -> CommandResult<()> {
+        const CHANNEL: &str = "rails:retry";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(self.nodus.retry_ticket(project_id, ticket_id, note))
+            .await
+            .on(CHANNEL)?;
+        self.changed(project_id);
+        Ok(())
+    }
+
+    /// `rails:mark-done` (RAIL-084): done with what it has, a working one's
+    /// session stopped first; then its rail's arrows act.
+    pub async fn mark_done(&self, project_id: &str, ticket_id: &str) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:mark-done";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(self.nodus.mark_ticket_done(project_id, ticket_id))
+            .await
+            .on(CHANNEL)?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
+    /// `rails:set-transfer` (RAIL-102): whether an arrow from a rail to a
+    /// rail moves its tickets or copies them. `move` is refused while its
+    /// rail has other rails after it.
+    pub async fn set_transfer(&self, project_id: &str, link_id: &str, transfer: Transfer) -> CommandResult<()> {
+        const CHANNEL: &str = "rails:set-transfer";
+        self.local(CHANNEL, project_id)?;
+        self.nodus
+            .on_core(async {
+                self.nodus
+                    .inner
+                    .board
+                    .set_transfer(project_id, link_id, transfer)
+                    .on(CHANNEL)
+            })
+            .await
+    }
+}

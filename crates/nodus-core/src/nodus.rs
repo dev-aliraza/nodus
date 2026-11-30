@@ -282,6 +282,8 @@ pub(crate) struct Inner {
     pub(crate) coordinator_waits: crate::coordinator::Waits,
     /// The servers sessions started, for their cards' drawers (DRAWER-021).
     pub(crate) drawers: crate::drawer::Drawers,
+    /// Rails' steps, and what their sessions did since (spec 23).
+    pub(crate) rails: crate::rails::Rails,
 }
 
 impl Nodus {
@@ -478,6 +480,7 @@ impl Nodus {
                 model_restarts: Mutex::new(HashMap::new()),
                 coordinator_waits: crate::coordinator::Waits::default(),
                 drawers: crate::drawer::Drawers::default(),
+                rails: crate::rails::Rails::default(),
             }
         });
         config
@@ -517,6 +520,13 @@ impl Nodus {
             .inner
             .runtime
             .spawn(crate::coordinator::follow_coordinators(Arc::downgrade(&nodus.inner)));
+        // RAIL-053: and rails' steps, on local boards.
+        if nodus.inner.hosted.is_none() {
+            nodus
+                .inner
+                .runtime
+                .spawn(crate::rails::follow_rails(Arc::downgrade(&nodus.inner)));
+        }
         // PLAT-010 step 7.
         nodus.inner.updater.start();
         Ok(nodus)
@@ -963,6 +973,8 @@ async fn follow_status(core: Weak<Inner>, mut changes: mpsc::UnboundedReceiver<S
         core.notify.status_changed(&session_id, status, live);
         // COORD-020: what a member does, for its coordinator.
         core.coordinator_status(&session_id, status);
+        // RAIL-062, RAIL-064: what a ticket's session does, for its rail.
+        core.rail_status(&session_id, status, live);
         if status == SessionStatus::Done {
             core.board.on_done(&session_id);
             // MODEL-011: a switch made mid-turn, now the turn is over.

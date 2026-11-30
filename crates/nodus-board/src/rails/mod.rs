@@ -40,6 +40,9 @@ use crate::{BoardError, Effects};
 
 /// RAIL-006's errors.
 pub const RAIL_GONE: &str = "That rail is gone";
+/// RAIL-006, RAIL-136: what every rail command and `add_tickets` say on a
+/// server's board.
+pub const NOT_ON_SERVERS: &str = "Rails aren’t on server boards yet";
 pub const TICKET_GONE: &str = "That ticket is gone";
 pub const LINK_GONE: &str = "That link is gone";
 /// TICKET-023: a ticket needs both.
