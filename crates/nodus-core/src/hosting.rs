@@ -201,19 +201,8 @@ pub fn branch_name(title: Option<&str>, kind: Option<SessionKind>, session_id: &
     } else {
         "session"
     };
-    let mut slug = String::new();
-    for c in title.unwrap_or("").chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c);
-        } else if !slug.ends_with('-') && !slug.is_empty() {
-            slug.push('-');
-        }
-        if slug.len() >= 40 {
-            break;
-        }
-    }
-    let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { fallback } else { slug };
+    let slug = nodus_domain::branch_slug(title.unwrap_or(""));
+    let slug = if slug.is_empty() { fallback } else { &slug };
     format!("nodus/{slug}-{}", short_id(session_id, 4))
 }
 

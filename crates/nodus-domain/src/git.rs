@@ -64,3 +64,34 @@ pub struct GitCommit {
     /// Author date, in ms.
     pub time: f64,
 }
+
+/// A branch name's slug for a title (SRV-122, RAIL-071): lower case, ASCII
+/// letters and digits, a dash for anything else, at most 40 long, with no
+/// dash at either end. Empty for a title with nothing to show.
+pub fn branch_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_a_title_for_a_branch() {
+        assert_eq!(branch_slug("Fix the login page!"), "fix-the-login-page");
+        assert_eq!(branch_slug("  ✨ Ünïcode  "), "n-code");
+        assert_eq!(branch_slug("---"), "");
+        assert_eq!(branch_slug(&"a".repeat(100)), "a".repeat(40));
+    }
+}

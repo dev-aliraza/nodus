@@ -1,0 +1,479 @@
+//! What Nodus says to a ticket's session (RAIL-061, RAIL-068, RAIL-081,
+//! RAIL-084, RAIL-137) and to a card its rail's arrow points at (RAIL-105),
+//! why a try failed (RAIL-080), and the names a ticket's session and branch
+//! get (RAIL-060, RAIL-071).
+
+use nodus_domain::js::{slice_utf16, trim};
+use nodus_domain::{BoardRail, BoardTicket, TicketReport, branch_slug};
+
+/// RAIL-060: a ticket's session's name, at most.
+const SESSION_NAME_MAX: usize = 60;
+
+/// RAIL-061: what ends a ticket's first prompt.
+pub const FINISH_RULES: &str = "Check each “done when” yourself. Then call finish_ticket with done, a two- or three-sentence summary of what you did and checked, the pull request’s URL, and how each check went. If you can’t finish it, call finish_ticket with done false and say what’s in the way. Ask the user only when you can’t go on without them.";
+
+/// RAIL-068: what a rail's one session is told with each ticket.
+pub const ONE_SESSION: &str = "This session takes the rail’s tickets in turn: finish this one before the next comes.";
+
+/// RAIL-137: what ends a dropped session's step.
+pub const STEP_END: &str = "When it’s done, end your turn with a short summary of what you did and checked.";
+
+/// RAIL-060: `T-41 <title>`, cut to 60 units.
+pub fn session_name(ticket: &BoardTicket) -> String {
+    slice_utf16(&format!("{} {}", ticket.label(), ticket.title), 0, SESSION_NAME_MAX)
+}
+
+/// RAIL-071: a ticket's branch, `nodus/t-41-<title slug>`, with the first 4
+/// of its id added when that name is `taken`.
+pub fn ticket_branch(ticket: &BoardTicket, taken: bool) -> String {
+    let slug = branch_slug(&ticket.title);
+    let mut branch = format!("nodus/t-{}", ticket.number);
+    if !slug.is_empty() {
+        branch.push('-');
+        branch.push_str(&slug);
+    }
+    if taken {
+        let short: String = ticket.id.chars().filter(char::is_ascii_alphanumeric).take(4).collect();
+        branch.push('-');
+        branch.push_str(&short);
+    }
+    branch
+}
+
+/// RAIL-061: the rail whose results its first prompt says it left: the
+/// last it was done on, or for a copy not yet done anywhere, the rail it
+/// was copied from. By id.
+pub fn earlier_rail(ticket: &BoardTicket) -> Option<&str> {
+    match ticket.passed.last() {
+        Some(last) if *last != ticket.rail => Some(last),
+        Some(_) => ticket.passed.iter().rev().nth(1).map(String::as_str),
+        None => ticket
+            .copied_from
+            .as_ref()
+            .and(ticket.source.id.as_deref())
+            .filter(|_| ticket.source.kind == nodus_domain::TicketSourceKind::Rail),
+    }
+}
+
+/// The first line of a ticket's prompts (RAIL-061, RAIL-137).
+fn lead(ticket: &BoardTicket, rail: &BoardRail) -> String {
+    format!(
+        "[Nodus] Ticket {} on the rail “{}”: {}",
+        ticket.label(),
+        rail.name,
+        ticket.title
+    )
+}
+
+/// Where a ticket's worktree branch starts, for its first prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkout<'a> {
+    /// RAIL-070: in the project's folder, with no branch of its own.
+    Folder,
+    /// In its worktree (`ticket.worktree`), whose branch starts from this.
+    Worktree { start: &'a str },
+    /// RAIL-068: in the rail's one session, which takes the tickets in turn.
+    OneSession,
+}
+
+/// RAIL-061: a ticket's first prompt. `earlier_rail` names the rail it was
+/// last done on, and `needs` are what it waits for, as tickets.
+pub fn first_prompt(
+    ticket: &BoardTicket,
+    rail: &BoardRail,
+    earlier_rail: Option<&str>,
+    needs: &[&BoardTicket],
+    checkout: Checkout<'_>,
+) -> String {
+    let mut sections: Vec<String> = vec![lead(ticket, rail), ticket.brief.clone()];
+    if !ticket.done_when.is_empty() {
+        let mut checks = "Done when:".to_owned();
+        for check in &ticket.done_when {
+            checks.push_str(&format!("\n- {check}"));
+        }
+        sections.push(checks);
+    }
+    if let Some(job) = rail.job.as_deref().map(trim).filter(|j| !j.is_empty()) {
+        sections.push(format!("On this rail: {job}"));
+    }
+    let mut earlier = Vec::new();
+    if let (Some(name), Some(summary)) = (earlier_rail, ticket.results.summary.as_deref()) {
+        earlier.push(format!("Earlier, on “{name}”: {summary}"));
+    }
+    if !ticket.results.prs.is_empty() {
+        earlier.push(format!("Pull requests: {}", ticket.results.prs.join(", ")));
+    }
+    sections.push(earlier.join("\n"));
+    if !needs.is_empty() {
+        let waits: Vec<String> = needs.iter().map(|n| format!("{} {}", n.label(), n.title)).collect();
+        sections.push(format!("It waits for: {}", waits.join(", ")));
+    }
+    if !ticket.links.is_empty() {
+        sections.push(format!("Related: {}", ticket.links.join(", ")));
+    }
+    sections.push(match (checkout, &ticket.worktree) {
+        (Checkout::OneSession, _) => ONE_SESSION.to_owned(),
+        (Checkout::Worktree { start }, Some(worktree)) => {
+            let mut s = format!(
+                "You’re in a worktree of your own, on the branch {}, which starts from {start}. Work only on this ticket. When it’s done, commit, push the branch, and open a pull request with gh pr create --base {}.",
+                worktree.branch, worktree.base
+            );
+            if !ticket.results.prs.is_empty() {
+                s.push_str(&format!(
+                    " This ticket already has {}: push to that branch rather than opening another.",
+                    ticket.results.prs.join(", ")
+                ));
+            }
+            s
+        }
+        _ => "Work only on this ticket.".to_owned(),
+    });
+    sections.push(FINISH_RULES.to_owned());
+    join_sections(sections)
+}
+
+/// Sections a blank line apart, empty ones left out.
+fn join_sections(sections: Vec<String>) -> String {
+    sections
+        .into_iter()
+        .filter(|s| !trim(s).is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A reason put in a sentence that ends with its own full stop.
+fn clause(text: &str) -> &str {
+    trim(text).trim_end_matches('.')
+}
+
+/// RAIL-137: a dropped session's step, for a session without finish_ticket.
+pub fn step_prompt(ticket: &BoardTicket, rail: &BoardRail, step: &str) -> String {
+    join_sections(vec![lead(ticket, rail), trim(step).to_owned(), STEP_END.to_owned()])
+}
+
+/// RAIL-081: a first failed try's second go, with the brain's note when it
+/// asked for it (RAIL-134).
+pub fn retry_prompt(ticket: &BoardTicket, why: &str, brain_note: Option<&str>) -> String {
+    let mut out = format!(
+        "[Nodus] {} isn’t finished: {}. Have one more go: fix what failed, check each “done when” again, then call finish_ticket.",
+        ticket.label(),
+        clause(why)
+    );
+    if let Some(note) = brain_note.map(trim).filter(|n| !n.is_empty()) {
+        out.push_str(&format!("\n\nThe rail’s brain says: {note}"));
+    }
+    out
+}
+
+/// RAIL-084: the user's `Retry`, and `Retry with a note…`.
+pub fn user_retry_prompt(ticket: &BoardTicket, note: Option<&str>) -> String {
+    let mut out = format!("[Nodus] The user asked you to try {} again.", ticket.label());
+    if let Some(reason) = ticket.reason.as_deref().map(clause).filter(|r| !r.is_empty()) {
+        out.push_str(&format!(" Last time: {reason}."));
+    }
+    out.push_str(" Check each “done when” again, then call finish_ticket.");
+    if let Some(note) = note.map(trim).filter(|n| !n.is_empty()) {
+        out.push_str(&format!("\n\nThe user says: {note}"));
+    }
+    out
+}
+
+/// RAIL-105: what a rail's arrow sends a Claude card when a ticket is done.
+pub fn rail_message(rail: &BoardRail, ticket: &BoardTicket) -> String {
+    let mut out = format!(
+        "[Nodus] From the rail “{}”: {} {} is done.",
+        rail.name,
+        ticket.label(),
+        ticket.title
+    );
+    let mut body = Vec::new();
+    if let Some(summary) = ticket.results.summary.as_deref().map(trim).filter(|s| !s.is_empty()) {
+        body.push(summary.to_owned());
+    }
+    if !ticket.results.prs.is_empty() {
+        body.push(format!("Pull requests: {}", ticket.results.prs.join(", ")));
+    }
+    if !body.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&body.join("\n"));
+    }
+    out
+}
+
+/// RAIL-080: why a try failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryFailure {
+    /// Its turn ended with no report from that turn.
+    NoReport,
+    /// It said it isn't done, with its summary.
+    NotDone(String),
+    /// These checks failed.
+    ChecksFailed(Vec<String>),
+    /// The turn ended on an API error that isn't the usage limit.
+    Error(String),
+    /// Its session stopped (RAIL-067).
+    Stopped,
+}
+
+impl TryFailure {
+    /// What its session is told, in RAIL-081's retry.
+    pub fn for_claude(&self) -> String {
+        match self {
+            Self::NoReport => "you ended your turn without calling finish_ticket".to_owned(),
+            Self::NotDone(summary) => format!("you said it isn’t done: {}", trim(summary)),
+            Self::ChecksFailed(checks) => format!("these checks failed: {}", checks.join("; ")),
+            Self::Error(message) => format!("your turn ended on an error: {}", trim(message)),
+            Self::Stopped => "your session stopped".to_owned(),
+        }
+    }
+
+    /// What the user is told: the ticket's `reason`, up to 300 units.
+    pub fn for_user(&self) -> String {
+        let text = match self {
+            Self::NoReport => "Ended its turn without saying it’s done".to_owned(),
+            Self::NotDone(summary) => format!("Not done: {}", trim(summary)),
+            Self::ChecksFailed(checks) => format!("Checks failed: {}", checks.join("; ")),
+            Self::Error(message) => format!("Its turn ended on an error: {}", trim(message)),
+            Self::Stopped => "Its session stopped".to_owned(),
+        };
+        slice_utf16(&text, 0, BoardTicket::REASON_MAX)
+    }
+}
+
+/// RAIL-064, RAIL-080: how a turn went, from the report its session made
+/// in that turn (none when it made none): done when it says so and no
+/// check failed.
+pub fn verdict(report: Option<&TicketReport>) -> Result<(), TryFailure> {
+    let Some(report) = report else {
+        return Err(TryFailure::NoReport);
+    };
+    if !report.done {
+        return Err(TryFailure::NotDone(report.summary.clone()));
+    }
+    let failed: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| c.check.clone())
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(TryFailure::ChecksFailed(failed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rails::tests::{rail, ticket};
+    use nodus_domain::{TicketCheck, TicketWorktree};
+
+    fn t41() -> BoardTicket {
+        BoardTicket {
+            title: "CSV export".into(),
+            brief: "Add a CSV export to the orders page.".into(),
+            done_when: vec!["the export test passes".into(), "cargo clippy is clean".into()],
+            links: vec!["RAIL-061".into(), "src/export.rs".into()],
+            ..ticket("0f3a9c2e-7d41-4b8a-9e2f-123456789abc", 41, "code")
+        }
+    }
+
+    fn code() -> BoardRail {
+        BoardRail {
+            name: "Code".into(),
+            job: Some("Write it with tests.".into()),
+            ..rail("code")
+        }
+    }
+
+    #[test]
+    fn rail_061_the_first_prompt_in_a_worktree() {
+        let mut t = t41();
+        t.worktree = Some(TicketWorktree {
+            path: "/r/.claude/worktrees/nodus-12345678".into(),
+            branch: "nodus/t-41-csv-export".into(),
+            base: "main".into(),
+        });
+        t.results.summary = Some("Planned it.".into());
+        t.passed = vec!["plan".into()];
+        let need = BoardTicket {
+            title: "Orders API".into(),
+            ..ticket("n", 40, "code")
+        };
+        let prompt = first_prompt(
+            &t,
+            &code(),
+            Some("Plan"),
+            &[&need],
+            Checkout::Worktree { start: "origin/main" },
+        );
+        assert_eq!(
+            prompt,
+            "[Nodus] Ticket T-41 on the rail “Code”: CSV export\n\n\
+             Add a CSV export to the orders page.\n\n\
+             Done when:\n- the export test passes\n- cargo clippy is clean\n\n\
+             On this rail: Write it with tests.\n\n\
+             Earlier, on “Plan”: Planned it.\n\n\
+             It waits for: T-40 Orders API\n\n\
+             Related: RAIL-061, src/export.rs\n\n\
+             You’re in a worktree of your own, on the branch nodus/t-41-csv-export, which starts from origin/main. Work only on this ticket. When it’s done, commit, push the branch, and open a pull request with gh pr create --base main.\n\n\
+             Check each “done when” yourself. Then call finish_ticket with done, a two- or three-sentence summary of what you did and checked, the pull request’s URL, and how each check went. If you can’t finish it, call finish_ticket with done false and say what’s in the way. Ask the user only when you can’t go on without them."
+        );
+        // With pull requests already, it's told to push to that branch.
+        t.results.prs = vec!["https://github.com/a/b/pull/93".into()];
+        let prompt = first_prompt(
+            &t,
+            &code(),
+            Some("Plan"),
+            &[],
+            Checkout::Worktree {
+                start: "nodus/t-40-orders",
+            },
+        );
+        assert!(prompt.contains("Earlier, on “Plan”: Planned it.\nPull requests: https://github.com/a/b/pull/93\n\n"));
+        assert!(prompt.contains("which starts from nodus/t-40-orders."));
+        assert!(prompt.contains(
+            "--base main. This ticket already has https://github.com/a/b/pull/93: push to that branch rather than opening another."
+        ));
+    }
+
+    #[test]
+    fn rail_061_the_first_prompt_without_a_worktree_leaves_out_empty_sections() {
+        let t = BoardTicket {
+            done_when: Vec::new(),
+            links: Vec::new(),
+            ..t41()
+        };
+        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::Folder);
+        assert_eq!(
+            prompt,
+            format!(
+                "[Nodus] Ticket T-41 on the rail “code”: CSV export\n\nAdd a CSV export to the orders page.\n\nWork only on this ticket.\n\n{FINISH_RULES}"
+            )
+        );
+        // RAIL-068: a rail's one session takes them in turn.
+        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::OneSession);
+        assert!(prompt.contains(&format!("\n\n{ONE_SESSION}\n\n{FINISH_RULES}")));
+        assert!(!prompt.contains("Work only on this ticket."));
+    }
+
+    #[test]
+    fn rail_061_names_the_rail_it_was_last_done_on() {
+        let mut t = t41();
+        assert_eq!(earlier_rail(&t), None);
+        t.passed = vec!["plan".into()];
+        assert_eq!(earlier_rail(&t), Some("plan"));
+        t.passed = vec!["plan".into(), "code".into()];
+        assert_eq!(earlier_rail(&t), Some("plan"), "done here already, the one before");
+        let copy = BoardTicket {
+            copied_from: Some("o".into()),
+            source: nodus_domain::TicketSource::from(nodus_domain::TicketSourceKind::Rail, "plan", "Plan"),
+            ..t41()
+        };
+        assert_eq!(earlier_rail(&copy), Some("plan"));
+    }
+
+    #[test]
+    fn rail_137_a_dropped_sessions_step() {
+        assert_eq!(
+            step_prompt(&t41(), &code(), " Finish the parser "),
+            "[Nodus] Ticket T-41 on the rail “Code”: CSV export\n\nFinish the parser\n\nWhen it’s done, end your turn with a short summary of what you did and checked."
+        );
+    }
+
+    #[test]
+    fn rail_081_rail_084_retries() {
+        let mut t = t41();
+        assert_eq!(
+            retry_prompt(&t, &TryFailure::NoReport.for_claude(), None),
+            "[Nodus] T-41 isn’t finished: you ended your turn without calling finish_ticket. Have one more go: fix what failed, check each “done when” again, then call finish_ticket."
+        );
+        assert!(
+            retry_prompt(&t, "these checks failed: a", Some("Mock the clock."))
+                .ends_with("then call finish_ticket.\n\nThe rail’s brain says: Mock the clock.")
+        );
+        assert_eq!(
+            user_retry_prompt(&t, None),
+            "[Nodus] The user asked you to try T-41 again. Check each “done when” again, then call finish_ticket."
+        );
+        t.reason = Some("Not done: the tests fail.".into());
+        assert_eq!(
+            user_retry_prompt(&t, Some("Use the fixture.")),
+            "[Nodus] The user asked you to try T-41 again. Last time: Not done: the tests fail. Check each “done when” again, then call finish_ticket.\n\nThe user says: Use the fixture."
+        );
+    }
+
+    #[test]
+    fn rail_105_a_message_to_a_linked_card() {
+        let mut t = t41();
+        assert_eq!(
+            rail_message(&code(), &t),
+            "[Nodus] From the rail “Code”: T-41 CSV export is done."
+        );
+        t.results.summary = Some("Built it; tests pass.".into());
+        t.results.prs = vec![
+            "https://github.com/a/b/pull/93".into(),
+            "https://github.com/a/b/pull/94".into(),
+        ];
+        assert_eq!(
+            rail_message(&code(), &t),
+            "[Nodus] From the rail “Code”: T-41 CSV export is done.\n\nBuilt it; tests pass.\nPull requests: https://github.com/a/b/pull/93, https://github.com/a/b/pull/94"
+        );
+    }
+
+    #[test]
+    fn rail_080_why_a_try_failed() {
+        let report = |done: bool, checks: &[(&str, bool)]| TicketReport {
+            at: 1.0,
+            done,
+            summary: "The parser is half done.".into(),
+            checks: checks
+                .iter()
+                .map(|(c, p)| TicketCheck {
+                    check: (*c).into(),
+                    passed: *p,
+                })
+                .collect(),
+            prs: Vec::new(),
+        };
+        assert_eq!(verdict(Some(&report(true, &[("a", true)]))), Ok(()));
+        assert_eq!(verdict(None), Err(TryFailure::NoReport));
+        let not_done = verdict(Some(&report(false, &[]))).unwrap_err();
+        assert_eq!(
+            not_done.for_claude(),
+            "you said it isn’t done: The parser is half done."
+        );
+        assert_eq!(not_done.for_user(), "Not done: The parser is half done.");
+        let failed = verdict(Some(&report(true, &[("a", false), ("b", true), ("c", false)]))).unwrap_err();
+        assert_eq!(failed.for_claude(), "these checks failed: a; c");
+        assert_eq!(failed.for_user(), "Checks failed: a; c");
+        let error = TryFailure::Error("Overloaded".into());
+        assert_eq!(error.for_claude(), "your turn ended on an error: Overloaded");
+        assert_eq!(error.for_user(), "Its turn ended on an error: Overloaded");
+        assert_eq!(
+            (TryFailure::Stopped.for_claude(), TryFailure::Stopped.for_user()),
+            ("your session stopped".to_owned(), "Its session stopped".to_owned())
+        );
+        assert_eq!(TryFailure::NotDone("x".repeat(400)).for_user().chars().count(), 300);
+    }
+
+    #[test]
+    fn rail_060_rail_071_names_a_tickets_session_and_branch() {
+        let t = t41();
+        assert_eq!(session_name(&t), "T-41 CSV export");
+        let long = BoardTicket {
+            title: "a".repeat(100),
+            ..t41()
+        };
+        assert_eq!(session_name(&long).len(), 60);
+        assert_eq!(ticket_branch(&t, false), "nodus/t-41-csv-export");
+        assert_eq!(ticket_branch(&t, true), "nodus/t-41-csv-export-0f3a");
+        assert_eq!(ticket_branch(&long, false), format!("nodus/t-41-{}", "a".repeat(40)));
+        let bare = BoardTicket {
+            title: "✨".into(),
+            ..t41()
+        };
+        assert_eq!(ticket_branch(&bare, false), "nodus/t-41");
+    }
+}
