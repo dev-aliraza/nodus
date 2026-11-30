@@ -228,11 +228,11 @@ Sources (new files marked so):
 
 ## The usage limit
 
-- **RAIL-090** A turn of a session working for a rail that ends with `StopFailure` and `error` `rate_limit` pauses every rail on every local board, since they share the user's Claude account: `paused { why: limit, until }`. The ticket keeps `working`, and that try doesn't count. A rail the user had paused stays `you`.
+- **RAIL-090** A turn of a session working for a rail (a ticket's, or a rail's brain or one session between tickets) that ends with `StopFailure` and `error` `rate_limit` pauses every rail on every local board, since they share the user's Claude account: `paused { why: limit, until }`. The ticket keeps `working`, and that try doesn't count. A rail the user had paused stays `you`. While a ticket waits for the limit (its turn stopped there, or its rail is paused at it), a session that isn't running isn't taken as stopped (RAIL-067): going on resumes it.
 - **RAIL-091** `until` is when the account's limit resets, by SRV-103's rule (`limited_until`): the week's reset when the week is used up, else the five hours', else an hour from now, and never more than a week off. The resets come from the last status line any session sent (`rate_limits.five_hour` and `seven_day`: `used_percentage`, `resets_at` in seconds), which the app now keeps as the server's pool does (`usage.rs`). The footer says the time as `2:00` today, `tomorrow 2:00`, or `Tue 2:00`.
 - **RAIL-092** Another rail session hitting the limit meanwhile moves `until` only later, never sooner.
-- **RAIL-093** At `until` (the next step after it), or on `Go on now`, the rails go on: `paused` goes, and each ticket whose turn stopped on the limit gets `Continue.` delivered into its session, as CHAT-053's Continue sends it. A limit hit again pauses them again.
-- **RAIL-094** `Pause` (`rails:change` with `paused: true`) pauses the one rail: `paused { why: you }`, and the footer says `Paused`. `Go on` takes it away.
+- **RAIL-093** At `until` (the next step after it), or on `Go on now`, the rails go on: `paused` goes, and each ticket whose turn stopped on the limit gets `Continue.` delivered into its session, as CHAT-053's Continue sends it. `Go on now` (`rails:change` with `paused: false` on a rail paused at the limit) takes the limit's pause off every rail on every local board, since the limit is the account's. A working ticket on a rail going on from the limit whose session is idle, or not running, with no turn's end still to read, gets `Continue.` too: its stop came before the app last started. A limit hit again pauses them again.
+- **RAIL-094** `Pause` (`rails:change` with `paused: true`) pauses the one rail: `paused { why: you }`, and the footer says `Paused`. `Go on` takes it away, and a ticket on it whose turn stopped at the limit meanwhile gets `Continue.`.
 
 ## Outputs
 

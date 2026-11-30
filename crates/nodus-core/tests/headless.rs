@@ -2377,3 +2377,173 @@ async fn rails_with_a_brain_wait_for_it_and_hear_from_it() {
 
     world.stop(nodus).await;
 }
+
+/// Every rail on a board as it is now.
+async fn rails_now(nodus: &Nodus, project_id: &str) -> Vec<nodus_core::domain::BoardRail> {
+    nodus.board().load(project_id).await.unwrap().rails
+}
+
+/// How many times a session's stand-in has read `Continue.`, pasted in.
+fn continues(events: &Events, session_id: &str) -> usize {
+    events
+        .output
+        .get(session_id)
+        .map_or(0, |o| o.matches("got: \u{1b}[200~Continue.\u{1b}[201~").count())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
+    use nodus_core::domain::{PauseWhy, RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let shop = plain_project(&world, &nodus, "shop").await;
+    let docs = plain_project(&world, &nodus, "docs").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let code = named_rail(&nodus, &shop.id, "Code", 2.0, RailProcessor::Fresh).await;
+    let write = named_rail(&nodus, &docs.id, "Write", 2.0, RailProcessor::Fresh).await;
+    let held = named_rail(&nodus, &docs.id, "Held", 2.0, RailProcessor::Fresh).await;
+    let pause = |paused: bool| nodus_core::RailPatch {
+        paused: Some(paused),
+        ..Default::default()
+    };
+    // RAIL-094: the user's pause.
+    let paused = rails.change(&docs.id, &held.id, &pause(true)).await.unwrap();
+    assert_eq!(paused.paused.map(|p| p.why), Some(PauseWhy::You));
+    let one = rails
+        .add_ticket(&shop.id, &code.id, &new_ticket("Add a CSV export", "Add it.", &[], &[]))
+        .await
+        .unwrap();
+    let two = rails
+        .add_ticket(&shop.id, &code.id, &new_ticket("Link it", "Link it.", &[], &[]))
+        .await
+        .unwrap();
+    let first = ticket_until(&nodus, &shop.id, &one.id, |t| !t.sessions.is_empty())
+        .await
+        .sessions[0]
+        .clone();
+    let second = ticket_until(&nodus, &shop.id, &two.id, |t| !t.sessions.is_empty())
+        .await
+        .sessions[0]
+        .clone();
+    events.printed(&first, "stand-in ready").await;
+    events.printed(&second, "stand-in ready").await;
+    let limit = json!({ "error": "rate_limit", "last_assistant_message": "You've hit your limit" });
+
+    // RAIL-090, RAIL-091: with no status line yet, every rail on every
+    // local board pauses for an hour; the user's stays theirs; the ticket
+    // keeps working, on the same try.
+    let before = nodus_board_now();
+    turn(&world, &mut events, &first, "StopFailure", limit.clone()).await;
+    let shop_rails = tokio::time::timeout(WAIT, async {
+        loop {
+            let rails = rails_now(&nodus, &shop.id).await;
+            if rails[0].paused.is_some() {
+                return rails;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the rails pause");
+    let hour = shop_rails[0].paused.as_ref().unwrap();
+    assert_eq!(hour.why, PauseWhy::Limit);
+    let until = hour.until.unwrap();
+    assert!(
+        until >= before + 3_600_000.0 && until <= nodus_board_now() + 3_600_000.0,
+        "{until}"
+    );
+    let docs_rails = rails_now(&nodus, &docs.id).await;
+    let docs_pause = |id: &str| docs_rails.iter().find(|r| r.id == id).unwrap().paused.clone().unwrap();
+    assert_eq!(
+        (docs_pause(&write.id).why, docs_pause(&write.id).until),
+        (PauseWhy::Limit, Some(until))
+    );
+    assert_eq!(docs_pause(&held.id).why, PauseWhy::You);
+    let stopped = ticket_now(&nodus, &shop.id, &one.id).await.unwrap();
+    assert_eq!(
+        (stopped.status, stopped.tries, stopped.reason),
+        (TicketStatus::Working, 1, None)
+    );
+
+    // RAIL-092: another stop with a sooner reset moves nothing.
+    let (port, token) = hook_target(&world.env_of(&second));
+    let soon = (nodus_board_now() / 1000.0).floor() + 8.0;
+    hook(
+        port,
+        &token,
+        &second,
+        "StatusLine",
+        &json!({ "rate_limits": { "five_hour": { "used_percentage": 100, "resets_at": soon }, "seven_day": { "used_percentage": 40 } } }),
+    )
+    .await;
+    turn(&world, &mut events, &second, "StopFailure", limit.clone()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rails_now(&nodus, &shop.id).await[0].paused.as_ref().unwrap().until,
+        Some(until)
+    );
+
+    // RAIL-093: `Go on now` on any rail lets every limit go, and each
+    // ticket stopped at it is sent `Continue.`; the user's pause stays.
+    let gone = rails.change(&docs.id, &write.id, &pause(false)).await.unwrap();
+    assert_eq!(gone.paused, None);
+    while continues(&events, &first) < 1 || continues(&events, &second) < 1 {
+        events.next().await;
+    }
+    // The second goes back to work on it.
+    hook(
+        port,
+        &token,
+        &second,
+        "UserPromptSubmit",
+        &json!({ "prompt": "Continue." }),
+    )
+    .await;
+    events.status(&second, SessionStatus::Working, true).await;
+    assert_eq!(rails_now(&nodus, &shop.id).await[0].paused, None);
+    let docs_rails = rails_now(&nodus, &docs.id).await;
+    assert_eq!(
+        docs_rails
+            .iter()
+            .find(|r| r.id == held.id)
+            .unwrap()
+            .paused
+            .as_ref()
+            .map(|p| p.why),
+        Some(PauseWhy::You)
+    );
+
+    // RAIL-091, RAIL-093: stopped again, the rails wait for the five hours'
+    // reset the status line gave, and go on by themselves after it.
+    turn(&world, &mut events, &first, "StopFailure", limit).await;
+    let paused = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(p) = rails_now(&nodus, &shop.id).await[0].paused.clone() {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the rails pause again");
+    assert_eq!(paused.until, Some(soon * 1000.0));
+    while continues(&events, &first) < 2 {
+        events.next().await;
+    }
+    assert_eq!(rails_now(&nodus, &shop.id).await[0].paused, None);
+    // One at work isn't sent it again.
+    assert_eq!(continues(&events, &second), 1);
+    let working = ticket_now(&nodus, &shop.id, &one.id).await.unwrap();
+    assert_eq!((working.status, working.tries), (TicketStatus::Working, 1));
+
+    world.stop(nodus).await;
+}
+
+/// The time now, as the board keeps it (ms).
+fn nodus_board_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64
+}

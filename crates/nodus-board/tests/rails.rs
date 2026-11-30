@@ -871,3 +871,46 @@ async fn rail_129_a_brain_goes_when_the_rail_is_made_simple_or_its_session_leave
     let rail = f.board.rail("p", &r.id).unwrap();
     assert_eq!((rail.mode, rail.brain_id), (nodus_domain::RailMode::Simple, None));
 }
+
+#[tokio::test]
+async fn rail_090_rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let held = rail(&f);
+    f.board
+        .change_rail(
+            "p",
+            &held.id,
+            &RailPatch {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pause = |id: &str| f.board.rail("p", id).unwrap().paused;
+    f.board.pause_at_limit("p", NOW + 60_000.0);
+    let limited = |until: f64| {
+        Some(nodus_domain::RailPause {
+            why: PauseWhy::Limit,
+            until: Some(until),
+        })
+    };
+    assert_eq!(pause(&code.id), limited(NOW + 60_000.0));
+    // RAIL-090: a rail the user paused stays theirs.
+    assert_eq!(pause(&held.id).map(|p| p.why), Some(PauseWhy::You));
+    // RAIL-092: only later, never sooner.
+    f.board.pause_at_limit("p", NOW + 30_000.0);
+    assert_eq!(pause(&code.id), limited(NOW + 60_000.0));
+    f.board.pause_at_limit("p", NOW + 90_000.0);
+    assert_eq!(pause(&code.id), limited(NOW + 90_000.0));
+    // RAIL-093: it goes on once `until` has come, or at once with none.
+    assert!(f.board.lift_limit("p", Some(NOW + 89_999.0)).is_empty());
+    assert_eq!(
+        f.board.lift_limit("p", Some(NOW + 90_000.0)),
+        std::slice::from_ref(&code.id)
+    );
+    assert_eq!(pause(&code.id), None);
+    f.board.pause_at_limit("p", NOW + 90_000.0);
+    assert_eq!(f.board.lift_limit("p", None), std::slice::from_ref(&code.id));
+    assert_eq!(pause(&held.id).map(|p| p.why), Some(PauseWhy::You));
+}

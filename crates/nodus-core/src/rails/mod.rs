@@ -4,14 +4,16 @@
 //! (`engine.rs`), each in a worktree of its own (`worktrees.rs`); it reads
 //! how their turns end, and has a rail's arrows act on what's finished
 //! (`outputs.rs`). A rail with a brain has a session planning its tickets,
-//! told what happens to them (`brain.rs`). The board tools' rail tools poke
-//! it (`tools.rs`).
+//! told what happens to them (`brain.rs`). Rails pause at the account's
+//! usage limit, and go on when it resets (`limits.rs`). The board tools'
+//! rail tools poke it (`tools.rs`).
 //!
 //! A server's boards have no rails yet (RAIL-136): every command fails
 //! there, and nothing steps them.
 
 mod brain;
 mod engine;
+mod limits;
 mod outputs;
 mod tools;
 mod worktrees;
@@ -83,6 +85,8 @@ pub(crate) struct Rails {
     /// RAIL-085: each session's last `StopFailure`, until its next `Stop`
     /// or prompt.
     failures: Mutex<HashMap<String, TurnError>>,
+    /// RAIL-090…RAIL-093: the account's usage limit.
+    limits: limits::Limits,
 }
 
 /// RAIL-053: every board's rails, stepped every 5 s while the app is open.
@@ -156,19 +160,33 @@ impl Inner {
     }
 
     /// RAIL-053, RAIL-062, RAIL-064: a session working on a ticket changed
-    /// status. Its board's next step reads it, in order.
+    /// status. Its board's next step reads it, in order. RAIL-090: a rail's
+    /// session with no ticket (its brain, or its one session between
+    /// tickets) whose turn stopped at the usage limit pauses the rails.
     pub(crate) fn rail_status(self: &Arc<Self>, session_id: &str, status: SessionStatus, live: bool) {
         if self.hosted().is_some() {
             return;
         }
-        let project_id = self.store.read(|state| {
+        let found = self.store.read(|state| {
             let project_id = state.project_id_for_session(session_id)?;
             let node = state.board(project_id)?.nodes.get(session_id)?;
-            node.ticket().is_some().then(|| project_id.to_owned())
+            node.rail()
+                .is_some()
+                .then(|| (project_id.to_owned(), node.ticket().is_some()))
         });
-        let Some(project_id) = project_id else {
+        let Some((project_id, on_ticket)) = found else {
             return;
         };
+        if !on_ticket {
+            let limited = status == SessionStatus::Done
+                && self
+                    .take_failure(session_id)
+                    .is_some_and(|f| f.error == limits::RATE_LIMIT);
+            if limited {
+                self.limit_reached(None);
+            }
+            return;
+        }
         lock(&self.rails.signals).push(Signal {
             project_id: project_id.clone(),
             session_id: session_id.to_owned(),
@@ -180,10 +198,12 @@ impl Inner {
 
     /// RAIL-085: a hook from a session's own thread (not an agent's), before
     /// the status machine takes it: a `StopFailure` is kept for its turn's
-    /// end; a `Stop` or a prompt forgets the last one.
+    /// end; a `Stop` or a prompt forgets the last one. RAIL-091: a status
+    /// line's usage limits are kept.
     pub(crate) fn turn_hook(&self, event: &str, session_id: &str, payload: &Value) {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
         match event {
+            nodus_sessions::hooks::STATUS_LINE_EVENT => self.keep_rate_limits(payload),
             "StopFailure" => {
                 lock(&self.rails.failures).insert(
                     session_id.to_owned(),
@@ -203,6 +223,12 @@ impl Inner {
     /// RAIL-085: how a session's last turn ended on an error, taken.
     fn take_failure(&self, session_id: &str) -> Option<TurnError> {
         lock(&self.rails.failures).remove(session_id)
+    }
+
+    /// Whether a session did something its board's next step is still to
+    /// read.
+    fn has_signal(&self, session_id: &str) -> bool {
+        lock(&self.rails.signals).iter().any(|s| s.session_id == session_id)
     }
 
     /// The signals for a board's step, in order, taken.
@@ -267,7 +293,14 @@ impl RailsApi<'_> {
             .nodus
             .on_core(async {
                 let _step = self.nodus.inner.rails.step.lock().await;
+                let was = board.rail(project_id, rail_id).and_then(|r| r.paused);
                 let rail = board.change_rail(project_id, rail_id, patch).on(CHANNEL)?;
+                // RAIL-093, RAIL-094: `Go on`, and `Go on now` at the limit.
+                if patch.paused == Some(false)
+                    && let Some(was) = was
+                {
+                    self.nodus.rail_went_on(project_id, rail_id, was.why).await;
+                }
                 // RAIL-120: while it starts, the rail is `brain` with no
                 // `brainId`; one that can't start leaves it simple.
                 if board.wants_brain(project_id, rail_id)

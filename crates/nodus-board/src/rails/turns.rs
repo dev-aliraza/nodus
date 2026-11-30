@@ -1,11 +1,13 @@
 //! A ticket's tries, the board's side (RAIL-060…RAIL-069, RAIL-080…RAIL-084,
 //! RAIL-137): claimed before its session starts, started in a session of its
 //! own, its session waiting for the user, and its turn ending done or
-//! failed. The core decides when, as it steps the rails.
+//! failed; and rails pausing at the usage limit and going on (RAIL-090…
+//! RAIL-093). The core decides when, as it steps the rails.
 
 use nodus_domain::js::{slice_utf16, trim};
 use nodus_domain::{
-    BoardTicket, CreateSessionOptions, RailEventKind, SessionCard, TicketReport, TicketStatus, TicketWorktree, Worktree,
+    BoardTicket, CreateSessionOptions, PauseWhy, RailEventKind, RailPause, SessionCard, TicketReport, TicketStatus,
+    TicketWorktree, Worktree,
 };
 
 use super::order::{Tickets, WAITING_FOR_YOU};
@@ -253,5 +255,61 @@ impl Board {
     /// goes on.
     pub fn ticket_finished(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
         self.finish(project_id, ticket_id, false)
+    }
+
+    /// RAIL-090, RAIL-092: a board's rails paused at the usage limit until
+    /// `until` (ms). A rail the user paused stays theirs, and one paused at
+    /// the limit already only goes on later, never sooner.
+    pub fn pause_at_limit(&self, project_id: &str, until: f64) {
+        let changed = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let mut changed = false;
+            for rail in board.rails.values_mut() {
+                let later = match &rail.paused {
+                    None => until,
+                    Some(RailPause {
+                        why: PauseWhy::Limit,
+                        until: was,
+                    }) => was.map_or(until, |was| was.max(until)),
+                    Some(_) => continue,
+                };
+                let pause = Some(RailPause {
+                    why: PauseWhy::Limit,
+                    until: Some(later),
+                });
+                if rail.paused != pause {
+                    rail.paused = pause;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            self.rails_changed(project_id);
+        }
+    }
+
+    /// RAIL-093: a board's rails paused at the usage limit go on: those whose
+    /// `until` has come by `now`, or every one with none (`Go on now`).
+    /// Their ids.
+    pub fn lift_limit(&self, project_id: &str, now: Option<f64>) -> Vec<String> {
+        let lifted: Vec<String> = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let mut lifted = Vec::new();
+            for rail in board.rails.values_mut() {
+                let Some(pause) = rail.paused.as_ref().filter(|p| p.why == PauseWhy::Limit) else {
+                    continue;
+                };
+                if now.is_none_or(|now| pause.until.is_none_or(|until| until <= now)) {
+                    rail.paused = None;
+                    lifted.push(rail.id.clone());
+                }
+            }
+            lifted
+        });
+        if !lifted.is_empty() {
+            self.rails_changed(project_id);
+        }
+        lifted
     }
 }

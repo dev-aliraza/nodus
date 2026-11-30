@@ -13,8 +13,11 @@ use nodus_board::BoardError;
 use nodus_board::rails::brain_on_board;
 use nodus_board::rails::order::{self, Tickets};
 use nodus_board::rails::text::{self, TryFailure};
-use nodus_domain::{BoardRail, BoardTicket, RailMode, RailProcessor, SessionStatus, TicketReport, TicketWorktree};
+use nodus_domain::{
+    BoardRail, BoardTicket, PauseWhy, RailMode, RailProcessor, SessionStatus, TicketReport, TicketWorktree,
+};
 
+use super::limits::RATE_LIMIT;
 use super::{Signal, TurnError};
 use crate::Nodus;
 use crate::wiring::CoreLauncher;
@@ -35,6 +38,9 @@ enum Outcome {
     Failed(TryFailure),
     /// RAIL-083: the user's at once, with why.
     NeedsYou(String),
+    /// RAIL-090: stopped at the usage limit: the rails pause, and it goes on
+    /// working; that try doesn't count.
+    Limit,
 }
 
 impl TurnError {
@@ -48,15 +54,14 @@ impl TurnError {
     }
 }
 
-/// RAIL-064, RAIL-080, RAIL-083, RAIL-137: how a ticket's turn went, from
+/// RAIL-064, RAIL-080, RAIL-083, RAIL-090, RAIL-137: how a ticket's turn went, from
 /// the error it ended on (RAIL-085), whether its process still runs, and
 /// its report from that turn. A dropped session's ticket, with no report
 /// to give, is done by a turn that ended well.
 fn outcome(ticket: &BoardTicket, failure: Option<&TurnError>, live: bool) -> Outcome {
     match failure {
         Some(failure) if ACCOUNT_ERRORS.contains(&failure.error.as_str()) => Outcome::NeedsYou(failure.said()),
-        // RAIL-090's pause at the usage limit is still to come: until then
-        // the limit is an ordinary failed try.
+        Some(failure) if failure.error == RATE_LIMIT => Outcome::Limit,
         Some(failure) => Outcome::Failed(TryFailure::Error(failure.said())),
         None if !live && ticket.report.is_none() => Outcome::Failed(TryFailure::Stopped),
         None if ticket.step.is_some() && ticket.report.is_none() => Outcome::Done,
@@ -83,6 +88,8 @@ impl Nodus {
         for signal in signals {
             self.on_signal(project_id, &signal).await;
         }
+        // RAIL-093: rails whose usage limit has reset go on.
+        self.limit_over(project_id).await;
         // RAIL-129: a rail whose brain left the board is simple again.
         self.inner.board.brains_gone(project_id);
         self.check_working(project_id).await;
@@ -122,7 +129,12 @@ impl Nodus {
     async fn turn_ended(&self, project_id: &str, ticket: &BoardTicket, session_id: &str, live: bool) {
         let board = &self.inner.board;
         let failure = self.inner.take_failure(session_id);
-        match outcome(ticket, failure.as_ref(), live) {
+        let outcome = outcome(ticket, failure.as_ref(), live);
+        if outcome != Outcome::Limit {
+            self.inner.not_stopped_at_limit(&ticket.id);
+        }
+        match outcome {
+            Outcome::Limit => self.inner.limit_reached(Some((&ticket.id, session_id))),
             Outcome::Done => {
                 // RAIL-137: a dropped session's summary is its last words.
                 if ticket.step.is_some() && ticket.report.is_none() {
@@ -186,9 +198,11 @@ impl Nodus {
     /// RAIL-062, RAIL-067: working tickets whose sessions have gone. One
     /// archived or taken off the board needs the user; one whose process
     /// isn't running (the session host restarted, the app was closed while
-    /// it worked) has its turn treated as ended.
+    /// it worked) has its turn treated as ended, unless it waits for the
+    /// usage limit to reset (its turn stopped there, or its rail is paused
+    /// at it): going on resumes it (RAIL-093).
     async fn check_working(&self, project_id: &str) {
-        let working: Vec<(BoardTicket, Option<bool>)> = self.inner.store.read(|state| {
+        let working: Vec<(BoardTicket, Option<bool>, bool)> = self.inner.store.read(|state| {
             let Some(b) = state.board(project_id) else {
                 return Vec::new();
             };
@@ -197,19 +211,25 @@ impl Nodus {
                 .filter(|t| order::takes_a_place(t))
                 .filter_map(|t| {
                     let session = t.latest_session()?;
-                    Some((t.clone(), b.nodes.get(session).map(|n| n.archived)))
+                    let limited = b
+                        .rails
+                        .get(&t.rail)
+                        .and_then(|r| r.paused.as_ref())
+                        .is_some_and(|p| p.why == PauseWhy::Limit);
+                    Some((t.clone(), b.nodes.get(session).map(|n| n.archived), limited))
                 })
                 .collect()
         });
         let board = &self.inner.board;
-        for (ticket, archived) in working {
+        for (ticket, archived, limited) in working {
             let Some(session_id) = ticket.latest_session() else {
                 continue;
             };
+            let waits = limited || self.inner.stopped_at_limit(&ticket.id);
             match archived {
                 None => board.ticket_needs_you(project_id, &ticket.id, SESSION_REMOVED),
                 Some(true) => board.ticket_needs_you(project_id, &ticket.id, SESSION_ARCHIVED),
-                Some(false) if !self.inner.host.is_live(session_id) => {
+                Some(false) if !waits && !self.inner.host.is_live(session_id) => {
                     self.turn_ended(project_id, &ticket, session_id, false).await;
                 }
                 Some(false) => {}
@@ -484,6 +504,15 @@ mod tests {
                 Outcome::NeedsYou("Invalid API key · Please run /login".into())
             );
         }
+    }
+
+    #[test]
+    fn rail_090_a_turn_stopped_at_the_usage_limit_isnt_a_failed_try() {
+        let mut t = ticket();
+        let limit = error("rate_limit", "You've hit your limit · resets 2pm");
+        assert_eq!(outcome(&t, Some(&limit), true), Outcome::Limit);
+        t.report = Some(report(true, &[]));
+        assert_eq!(outcome(&t, Some(&limit), false), Outcome::Limit);
     }
 
     #[test]
