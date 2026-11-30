@@ -28,6 +28,7 @@ When you change a behavior, change its entry in the same commit, and say what 0.
 | `20-scheduled-actions.md` | actions that run on a schedule, their tiles on the board, and views' schedules on show |
 | `21-goals.md` | goals: one session pursued over days or weeks, its check-ins, how far along it is, and its tile |
 | `22-coordinators.md` | coordinators (beta): one session per board that the others report to without polling, the sessions it starts inside it, its playbook and ask rules, its mark and members' dots |
+| `23-rails.md` | rails: work queues on the board that run tickets, their dependency diagram and the order tickets run in, the session per ticket in its own worktree with stacked branches, failures and the usage limit, arrows that move or copy tickets on, a rail's brain, and Claude's rail tools |
 
 ## Compatibility with 0.9.4
 
