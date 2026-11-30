@@ -2547,3 +2547,109 @@ fn nodus_board_now() -> f64 {
         .unwrap()
         .as_millis() as f64
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_pass_tickets_on_or_take_them_in_one_session() {
+    use nodus_core::domain::{NodePatch, RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let triage = named_rail(&nodus, &project.id, "Triage", 2.0, RailProcessor::None).await;
+    let review = named_rail(&nodus, &project.id, "Review", 2.0, RailProcessor::Session).await;
+    arrow(&nodus, &project.id, "triage-review", &triage.id, &review.id).await;
+    let add = |rail: &str, title: &'static str| {
+        let rails = nodus.rails();
+        let (project_id, rail_id) = (project.id.clone(), rail.to_owned());
+        async move {
+            rails
+                .add_ticket(&project_id, &rail_id, &new_ticket(title, title, &[], &[]))
+                .await
+                .unwrap()
+        }
+    };
+    let one = add(&triage.id, "Add a CSV export").await;
+    let two = add(&triage.id, "Link it").await;
+
+    // RAIL-069: Triage has no session, so both pass straight on to Review.
+    let moved = ticket_until(&nodus, &project.id, &one.id, |t| {
+        t.rail == review.id && !t.sessions.is_empty()
+    })
+    .await;
+    assert_eq!(moved.passed, std::slice::from_ref(&triage.id));
+    // RAIL-068: Review's one session takes T-1, named after the rail, told
+    // it takes them in turn; T-2 waits, though the pace has room.
+    let session = moved.sessions[0].clone();
+    events.printed(&session, "stand-in ready").await;
+    let argv = &world.argvs(&session)[0];
+    assert!(has_pair(argv, "--permission-mode", "auto"), "{argv:?}");
+    assert_eq!(
+        argv[argv.len() - 1],
+        "[Nodus] Ticket T-1 on the rail “Review”: Add a CSV export\n\n\
+         Add a CSV export\n\n\
+         This session takes the rail’s tickets in turn: finish this one before the next comes.\n\n\
+         Check each “done when” yourself. Then call finish_ticket with done, a two- or three-sentence summary of what you did and checked, the pull request’s URL, and how each check went. If you can’t finish it, call finish_ticket with done false and say what’s in the way. Ask the user only when you can’t go on without them."
+    );
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let rail = board.rails.iter().find(|r| r.id == review.id).unwrap();
+    assert_eq!(rail.session_id.as_deref(), Some(session.as_str()));
+    let node = &board.cards.iter().find(|c| c.node.session_id == session).unwrap().node;
+    assert_eq!(node.title.as_deref(), Some("Review"));
+    assert_eq!(
+        (node.rail(), node.ticket()),
+        (Some(review.id.clone()), Some(one.id.clone()))
+    );
+    let waiting = ticket_until(&nodus, &project.id, &two.id, |t| t.rail == review.id).await;
+    assert_eq!((waiting.status, waiting.sessions.len()), (TicketStatus::Waiting, 0));
+
+    // RAIL-064, RAIL-068: its report and turn's end make T-1 done, and T-2
+    // is delivered into the same session, which goes on running.
+    let (port, token) = hook_target(&world.env_of(&session));
+    hook(port, &token, &session, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    let finished = tool(
+        port,
+        &token,
+        &session,
+        "finish_ticket",
+        json!({ "done": true, "summary": "Reviewed the export." }),
+    )
+    .await;
+    assert_eq!(finished, Ok(json!({ "ok": true, "ticket": "T-1" })));
+    hook(port, &token, &session, "Stop", &json!({})).await;
+    events.status(&session, SessionStatus::Done, true).await;
+    events
+        .printed(&session, "[Nodus] Ticket T-2 on the rail “Review”: Link it")
+        .await;
+    let done = ticket_until(&nodus, &project.id, &one.id, |t| t.status == TicketStatus::Done).await;
+    assert_eq!(done.passed, vec![triage.id.clone(), review.id.clone()]);
+    let next = ticket_until(&nodus, &project.id, &two.id, |t| t.status == TicketStatus::Working).await;
+    assert_eq!(next.sessions, std::slice::from_ref(&session));
+    let node = nodus.board().load(&project.id).await.unwrap();
+    let node = &node.cards.iter().find(|c| c.node.session_id == session).unwrap().node;
+    assert_eq!(node.ticket(), Some(two.id.clone()));
+
+    // RAIL-068: a rail whose session was archived starts a new one at its
+    // next ticket.
+    rails.mark_done(&project.id, &two.id).await.unwrap();
+    nodus
+        .board()
+        .save_nodes(
+            &project.id,
+            &[NodePatch {
+                session_id: session.clone(),
+                archived: Some(true),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    let three = add(&review.id, "Fix the footer").await;
+    let started = ticket_until(&nodus, &project.id, &three.id, |t| !t.sessions.is_empty()).await;
+    assert_ne!(started.sessions[0], session);
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let rail = board.rails.iter().find(|r| r.id == review.id).unwrap();
+    assert_eq!(rail.session_id.as_deref(), Some(started.sessions[0].as_str()));
+
+    world.stop(nodus).await;
+}

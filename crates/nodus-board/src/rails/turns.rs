@@ -6,17 +6,54 @@
 
 use nodus_domain::js::{slice_utf16, trim};
 use nodus_domain::{
-    BoardTicket, CreateSessionOptions, PauseWhy, RailEventKind, RailPause, SessionCard, TicketReport, TicketStatus,
-    TicketWorktree, Worktree,
+    BoardRail, BoardTicket, CreateSessionOptions, PauseWhy, RailEventKind, RailPause, SessionCard, TicketReport,
+    TicketStatus, TicketWorktree, Worktree,
 };
+
+use nodus_store::BoardState;
 
 use super::order::{Tickets, WAITING_FOR_YOU};
 use super::text::{self, Checkout, TryFailure};
 use super::{Retry, diagram};
 use crate::board::Board;
-use crate::geometry::{GAP, card_size, dock_rect, find_spot_beside};
+use crate::geometry::{GAP, Point, card_size, dock_rect, find_spot_beside};
 use crate::notes::obstacles;
 use crate::{BoardError, Launcher};
+
+/// RAIL-061, RAIL-068: what a ticket starts with: itself, its rail, its
+/// first prompt (with `checkout`'s sentences), and the spot beside its rail
+/// as it's drawn, clear of the rest, for a new session.
+fn ticket_start(
+    board: &BoardState,
+    ticket_id: &str,
+    checkout: Checkout<'_>,
+) -> Option<(BoardTicket, BoardRail, String, Point)> {
+    let ticket = board.tickets.get(ticket_id)?.clone();
+    let rail = board.rails.get(&ticket.rail)?.clone();
+    let earlier = text::earlier_rail(&ticket)
+        .and_then(|id| board.rails.get(id))
+        .map(|r| r.name.clone())
+        .or_else(|| ticket.copied_from.as_ref().and(ticket.source.title.clone()));
+    let needs: Vec<&BoardTicket> = ticket.needs.iter().filter_map(|n| board.tickets.get(n)).collect();
+    let prompt = text::first_prompt(&ticket, &rail, earlier.as_deref(), &needs, checkout);
+    let at = beside_rail(board, &rail);
+    Some((ticket, rail, prompt, at))
+}
+
+/// Where a rail's hidden session is put: beside the rail as it's drawn,
+/// clear of the rest (RAIL-060, RAIL-068, RAIL-121).
+pub(super) fn beside_rail(board: &BoardState, rail: &BoardRail) -> Point {
+    let tickets = Tickets::new(board.tickets.values());
+    let mut around = obstacles(board, None);
+    around.extend(super::rail_rects(board).into_iter().map(|(_, r)| r));
+    find_spot_beside(
+        diagram::drawn_rect(rail, &tickets),
+        card_size(None),
+        &around,
+        Some(dock_rect(board.archive)),
+        GAP,
+    )
+}
 
 impl Board {
     /// RAIL-053, RAIL-060: a waiting ticket made `working`, with one more
@@ -66,36 +103,13 @@ impl Board {
         launcher: &dyn Launcher,
     ) -> Result<SessionCard, BoardError> {
         let found = self.read_board(project_id, |_, board| {
-            let ticket = board.tickets.get(ticket_id)?.clone();
-            let rail = board.rails.get(&ticket.rail)?.clone();
-            let tickets = Tickets::new(board.tickets.values());
-            let earlier = text::earlier_rail(&ticket)
-                .and_then(|id| board.rails.get(id))
-                .map(|r| r.name.clone())
-                .or_else(|| ticket.copied_from.as_ref().and(ticket.source.title.clone()));
-            let needs: Vec<BoardTicket> = ticket
-                .needs
-                .iter()
-                .filter_map(|n| board.tickets.get(n).cloned())
-                .collect();
-            let needs: Vec<&BoardTicket> = needs.iter().collect();
+            let ticket = board.tickets.get(ticket_id)?;
             let checkout = match (&ticket.worktree, start) {
                 (Some(_), Some(start)) => Checkout::Worktree { start },
                 (Some(w), None) => Checkout::Worktree { start: &w.base },
                 (None, _) => Checkout::Folder,
             };
-            let prompt = text::first_prompt(&ticket, &rail, earlier.as_deref(), &needs, checkout);
-            // Beside the rail as it's drawn, clear of the rest.
-            let mut around = obstacles(board, None);
-            around.extend(super::rail_rects(board).into_iter().map(|(_, r)| r));
-            let at = find_spot_beside(
-                diagram::drawn_rect(&rail, &tickets),
-                card_size(None),
-                &around,
-                Some(dock_rect(board.archive)),
-                GAP,
-            );
-            Some((ticket, rail, prompt, at))
+            ticket_start(board, ticket_id, checkout)
         });
         let Some((ticket, rail, prompt, at)) = found else {
             return Err(BoardError::Invalid(super::TICKET_GONE.into()));
@@ -123,6 +137,85 @@ impl Board {
                 }
             })
             .await;
+        self.started(project_id, ticket_id, session_id, made)
+    }
+
+    /// RAIL-068: a claimed ticket on a `session` rail, in the rail's one
+    /// session, which takes its tickets in turn. While that session is on
+    /// the board, its node works on this ticket from now, and what to
+    /// deliver into it comes back for the core (16 QUEUE-013). Otherwise a
+    /// new one starts, kept in the rail's `sessionId`: in auto mode, named
+    /// after the rail, beside it though it isn't drawn, in the project's
+    /// folder (or the worktree SESS-217 gives it), on the ticket's prompt.
+    /// One that can't start leaves the ticket needing the user.
+    pub async fn start_in_one_session(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        launcher: &dyn Launcher,
+    ) -> Result<Option<Retry>, BoardError> {
+        let now_in = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let (_, rail, prompt, _) = ticket_start(board, ticket_id, Checkout::OneSession)?;
+            let session_id = rail.session_id.clone().filter(|s| {
+                board
+                    .nodes
+                    .get(s)
+                    .is_some_and(|n| !n.archived && n.rail().as_deref() == Some(rail.id.as_str()))
+            })?;
+            if let Some(node) = board.nodes.get_mut(&session_id) {
+                node.set_ticket(Some(ticket_id));
+            }
+            if let Some(t) = board.tickets.get_mut(ticket_id)
+                && t.latest_session() != Some(session_id.as_str())
+            {
+                t.sessions.push(session_id.clone());
+            }
+            Some(Retry { session_id, prompt })
+        });
+        if let Some(delivery) = now_in {
+            self.rails_changed(project_id);
+            return Ok(Some(delivery));
+        }
+        let found = self.read_board(project_id, |_, board| {
+            ticket_start(board, ticket_id, Checkout::OneSession)
+        });
+        let Some((_, rail, prompt, at)) = found else {
+            return Err(BoardError::Invalid(super::TICKET_GONE.into()));
+        };
+        let opts = CreateSessionOptions {
+            x: at.x.round(),
+            y: at.y.round(),
+            name: Some(slice_utf16(&rail.name, 0, BoardRail::NAME_MAX)),
+            initial_prompt: Some(prompt),
+            auto_mode: Some(true),
+            ..Default::default()
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let made = self
+            .create_session_as(project_id, &session_id, &opts, None, launcher, &|board, node| {
+                node.set_rail(Some(&rail.id));
+                node.set_ticket(Some(ticket_id));
+                if let Some(r) = board.rails.get_mut(&rail.id) {
+                    r.session_id = Some(node.session_id.clone());
+                }
+                if let Some(t) = board.tickets.get_mut(ticket_id) {
+                    t.sessions.push(node.session_id.clone());
+                }
+            })
+            .await;
+        self.started(project_id, ticket_id, &session_id, made).map(|_| None)
+    }
+
+    /// A ticket's new session made, or not: one that couldn't start is
+    /// taken off the ticket, which needs the user (RAIL-060).
+    fn started(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        session_id: &str,
+        made: Result<SessionCard, BoardError>,
+    ) -> Result<SessionCard, BoardError> {
         match made {
             Ok(card) => {
                 self.rails_changed(project_id);

@@ -18,11 +18,9 @@ use serde_json::{Map, Value, json};
 use super::order::{self, Tickets};
 use super::text::{self, TryFailure};
 use super::tools::{strings, text as arg};
-use super::{NewTicket, PACE_RANGE, RAIL_GONE, RailPatch, Retry, brain_on_board, delete_ticket, diagram, put};
+use super::{NewTicket, PACE_RANGE, RAIL_GONE, RailPatch, Retry, brain_on_board, delete_ticket, put};
 use crate::board::Board;
 use crate::coordinator::{local_day, time_label};
-use crate::geometry::{GAP, card_size, dock_rect, find_spot_beside};
-use crate::notes::obstacles;
 use crate::{BoardError, Effects, Launcher};
 
 /// RAIL-124: the first line of a report to a rail's brain.
@@ -180,16 +178,7 @@ impl Board {
     ) -> Result<SessionCard, BoardError> {
         let found = self.read_board(project_id, |_, board| {
             let rail = board.rails.get(rail_id)?.clone();
-            let tickets = Tickets::new(board.tickets.values());
-            let mut around = obstacles(board, None);
-            around.extend(super::rail_rects(board).into_iter().map(|(_, r)| r));
-            let at = find_spot_beside(
-                diagram::drawn_rect(&rail, &tickets),
-                card_size(None),
-                &around,
-                Some(dock_rect(board.archive)),
-                GAP,
-            );
+            let at = super::turns::beside_rail(board, &rail);
             Some((rail, at))
         });
         let Some((rail, at)) = found else {

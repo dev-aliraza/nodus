@@ -260,13 +260,44 @@ impl Nodus {
             };
             tried.insert(ticket.id.clone());
             match processor {
-                // RAIL-069: no session: done at once.
+                // RAIL-069: no session: done at once, and its rail's arrows
+                // act straight away.
                 RailProcessor::None => self.ticket_done(project_id, &ticket.id).await,
-                // RAIL-068's one session taking them in turn is still to
-                // come: until then such a rail starts a fresh one for each,
-                // one at a time.
-                RailProcessor::Fresh | RailProcessor::Session => self.start_fresh(project_id, &ticket).await,
+                RailProcessor::Session => self.start_in_one_session(project_id, &ticket).await,
+                RailProcessor::Fresh => self.start_fresh(project_id, &ticket).await,
             }
+        }
+    }
+
+    /// RAIL-068: a ready ticket on a `session` rail, worked in the rail's
+    /// one session, which takes them in turn (one at a time, whatever the
+    /// pace): delivered into it (16 QUEUE-013), or a new one started on it
+    /// when the rail has none on the board. It's `working` first, so it
+    /// never starts twice.
+    async fn start_in_one_session(&self, project_id: &str, ticket: &BoardTicket) {
+        let board = &self.inner.board;
+        let Some(ticket) = board.claim_ticket(project_id, &ticket.id) else {
+            return;
+        };
+        // RAIL-137: a dropped session's ticket goes on in it, with its step.
+        if let Some(step) = ticket.step.clone() {
+            return self.deliver_step(project_id, &ticket, &step).await;
+        }
+        self.env().await;
+        let launcher = CoreLauncher(Arc::downgrade(&self.inner));
+        match board.start_in_one_session(project_id, &ticket.id, &launcher).await {
+            Ok(Some(next)) => {
+                if let Err(err) = self
+                    .sessions()
+                    .deliver(project_id, &next.session_id, &next.prompt)
+                    .await
+                {
+                    let why = format!("Couldn’t start its session: {}", err.message());
+                    board.ticket_needs_you(project_id, &ticket.id, &why);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "[rails] {} couldn't start", ticket.label()),
         }
     }
 
