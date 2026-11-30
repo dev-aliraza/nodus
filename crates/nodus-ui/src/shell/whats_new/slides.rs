@@ -38,18 +38,18 @@ pub const SLIDES: &[Slide] = &[
         dark: shot!("1.0.38-shape-bar-dark"),
     },
     Slide {
+        version: "1.0.38",
+        title: "Make things where you are",
+        text: "Hold the board and flick to a session, note or shape, or keep holding to speak.",
+        light: shot!("1.0.38-ring-light"),
+        dark: shot!("1.0.38-ring-dark"),
+    },
+    Slide {
         version: "1.0.35",
         title: "Calmer shapes, tidy arrows",
         text: "Shapes have soft colours of their own, and new ones start plain.",
         light: shot!("1.0.35-shapes-light"),
         dark: shot!("1.0.35-shapes-dark"),
-    },
-    Slide {
-        version: "1.0.32",
-        title: "A loupe for the board",
-        text: "Zoomed out, tap {L} and move the lens over cards, chats and pages to read them. Click to zoom in.",
-        light: shot!("1.0.32-loupe-light"),
-        dark: shot!("1.0.32-loupe-dark"),
     },
     Slide {
         version: "1.0.27",

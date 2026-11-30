@@ -78,13 +78,6 @@ impl BoardCanvas {
     /// lets go of the selected stroke.
     pub(crate) fn ink_set_tool(&mut self, tool: InkTool, window: Option<&mut Window>, cx: &mut Context<'_, Self>) {
         self.ink_finish_label(window, cx);
-        // BUBBLE-003, BUBBLE-044: what the tool left behind goes with it.
-        if tool != InkTool::Bubble {
-            self.close_empty_bubble(cx);
-        }
-        if tool != InkTool::Mic {
-            self.voice_cancel(cx);
-        }
         self.ink_finish_link_label(None, cx);
         if self.overlays.ink.picker.is_some_and(|p| p != tool) {
             self.overlays.ink.picker = None;

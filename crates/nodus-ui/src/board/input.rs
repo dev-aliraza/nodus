@@ -269,6 +269,9 @@ impl BoardCanvas {
                         start: e.position,
                         click_count: e.click_count,
                     };
+                    // RING-001: held still, it opens the ring.
+                    let plain = !e.modifiers.modified() && e.click_count == 1;
+                    self.ring_arm(e.position, plain, cx);
                 }
             }
             _ => {}
@@ -279,6 +282,8 @@ impl BoardCanvas {
     /// BOARD-076: a press anywhere on the board but the archive and its
     /// cards folds the open stack (capture phase).
     pub(crate) fn capture_mouse_down(&mut self, e: &MouseDownEvent, cx: &mut Context<'_, Self>) {
+        // RING-005: a press outside the open ring closes it.
+        self.ring_press_outside(e.position, cx);
         if !self.stack_open() || !self.bounds.contains(&e.position) {
             return;
         }
@@ -299,10 +304,10 @@ impl BoardCanvas {
     /// Every pointer move over the window.
     pub(crate) fn pointer_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<'_, Self>) {
         self.pointer = Some(e.position);
-        // LOUPE-003: the lens follows the pointer.
-        self.loupe_moved(cx);
         // SRV-180: where the pointer is, for the others on a server board.
         self.share_presence(cx);
+        // RING-004: the wedge pointed at, held or not.
+        self.ring_move(e.position, cx);
         // BOARD-074: hovering the stack, with no button down.
         if e.pressed_button.is_none() {
             if self.bounds.contains(&e.position) {
@@ -338,9 +343,11 @@ impl BoardCanvas {
             }
             Gesture::PanePress { start, .. } => {
                 if distance(start, e.position) > DRAG_THRESHOLD {
+                    self.ring_disarm();
                     self.start_marquee(start, e.position, cx);
                 }
             }
+            Gesture::Ring | Gesture::Talk => {}
             Gesture::Marquee { from, .. } => {
                 self.gesture = Gesture::Marquee {
                     from,
@@ -392,8 +399,13 @@ impl BoardCanvas {
             Gesture::Idle => {}
             Gesture::Pan { .. } | Gesture::MinimapPan { .. } => self.move_ends_in(150, cx),
             Gesture::PanePress { click_count, .. } if e.button == MouseButton::Left => {
+                self.ring_disarm();
                 self.pane_click(e.position, click_count, cx);
             }
+            // RING-004: over a wedge, that's made; in the middle, it stays.
+            Gesture::Ring if e.button == MouseButton::Left => self.ring_let_go(cx),
+            // RING-011: what was said is sent.
+            Gesture::Talk if e.button == MouseButton::Left => self.voice_let_go(cx),
             Gesture::Marquee { .. } => {
                 // React Flow swallows the click that ends a marquee.
                 if self.nodes.iter().any(|n| n.selected) {
@@ -1382,6 +1394,10 @@ impl BoardCanvas {
         match key.as_str() {
             // BOARD-160.
             "escape" => {
+                // RING-007: the ring closes first.
+                if self.ring_close(cx) {
+                    return true;
+                }
                 // SRV-182: Esc stops following first.
                 if self.stop_following(cx) {
                     return true;
@@ -1510,17 +1526,9 @@ impl BoardCanvas {
                     self.bar_focus_from_board(Some("/".to_owned()), cx);
                     true
                 }
-                "p" | "a" | "r" | "x" | "b" | "m" => {
+                "p" | "a" | "r" | "x" => {
                     if let Some(tool) = super::overlays::ink::tool_for_key(&ch) {
                         self.ink_set_tool(tool, None, cx);
-                    }
-                    true
-                }
-                // LOUPE-002: a tap takes the loupe up or puts it down; held,
-                // it's out until the key comes up.
-                "l" => {
-                    if !e.is_held {
-                        self.loupe_key_down(cx);
                     }
                     true
                 }
@@ -1555,16 +1563,13 @@ impl BoardCanvas {
             self.space = false;
             cx.notify();
         }
-        if e.keystroke.key == "l" {
-            self.loupe_key_up(cx);
-        }
     }
 
     /// Window blur and any context menu let go of held keys.
-    pub fn release_keys(&mut self) {
+    pub fn release_keys(&mut self, cx: &mut Context<'_, Self>) {
         self.space = false;
-        // LOUPE-002: the loupe held out goes back with the key.
-        self.loupe_release();
+        // The press the ring was opened with is lost.
+        self.ring_drop(cx);
         // INKUI-012, INKUI-020: a gesture the window lost goes.
         self.overlays.ink.drop_gesture();
     }

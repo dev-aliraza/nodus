@@ -183,14 +183,6 @@ impl BoardCanvas {
             return;
         }
         self.ink_take(window, cx);
-        // BUBBLE-001, BUBBLE-040: asking Claude on the spot.
-        match tool {
-            InkTool::Bubble => return self.bubble_press(e.position, window, cx),
-            InkTool::Mic => return self.voice_press(e.position, window, cx),
-            // LOUPE-007: a press dives in where the lens is.
-            InkTool::Loupe => return self.loupe_press(e.position, cx),
-            _ => {}
-        }
         let color = self.overlays.ink.color(cx);
         let scale = size_at(zoom);
         match tool {
@@ -259,7 +251,7 @@ impl BoardCanvas {
                 self.ink_set_tool(InkTool::Select, Some(window), cx);
                 self.add_shape(ShapeKind::Text, rect, String::new(), None, true, cx);
             }
-            InkTool::Select | InkTool::Loupe | InkTool::Bubble | InkTool::Mic => {}
+            InkTool::Select => {}
         }
         cx.notify();
     }

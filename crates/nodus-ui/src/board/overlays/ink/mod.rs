@@ -38,19 +38,12 @@ use crate::platform::keys;
 use crate::theme::tokens::{Tokens, inset_shadow};
 use crate::theme::{self, fonts, motion, tokens::DUR_FAST};
 
-/// The dock's tools: the pointer, the two that ask Claude on the spot
-/// (BUBBLE), the ink's pen and eraser, and the tools that put shapes and
-/// links on the board (spec 14).
+/// The dock's tools: the pointer, the ink's pen and eraser, and the tools
+/// that put shapes and links on the board (spec 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InkTool {
     #[default]
     Select,
-    /// A lens at the pointer that reads the board up close (LOUPE-001).
-    Loupe,
-    /// A click opens the bubble there (BUBBLE-001).
-    Bubble,
-    /// A click starts speaking there, the next one sends it (BUBBLE-040).
-    Mic,
     Pen,
     /// A rectangle, ellipse or diamond, of the kind picked (SHAPE-002).
     Shape,
@@ -62,11 +55,8 @@ pub enum InkTool {
 }
 
 /// The dock's tools: tool, name, its key.
-const TOOLS: [(InkTool, &str, Option<&str>); 9] = [
+const TOOLS: [(InkTool, &str, Option<&str>); 6] = [
     (InkTool::Select, "Pointer", Some("Esc")),
-    (InkTool::Loupe, "Loupe", Some("L")),
-    (InkTool::Bubble, "Ask Claude here", Some("B")),
-    (InkTool::Mic, "Speak to Claude here", Some("M")),
     (InkTool::Pen, "Pen", Some("P")),
     (InkTool::Shape, "Shape", Some("R")),
     (InkTool::Arrow, "Arrow", Some("A")),
@@ -84,12 +74,10 @@ pub const SHAPE_KINDS: [(ShapeKind, &str); 6] = [
     (ShapeKind::Hexagon, "Hexagon"),
 ];
 
-/// INKUI-002, INKUI-027, BUBBLE-001, BUBBLE-040, SHAPE-002: the board's
-/// single-key shortcuts for the tools.
+/// INKUI-002, INKUI-027, SHAPE-002: the board's single-key shortcuts for
+/// the tools.
 pub fn tool_for_key(key: &str) -> Option<InkTool> {
     match key {
-        "b" => Some(InkTool::Bubble),
-        "m" => Some(InkTool::Mic),
         "p" => Some(InkTool::Pen),
         "a" => Some(InkTool::Arrow),
         "r" => Some(InkTool::Shape),
@@ -295,11 +283,6 @@ pub(crate) struct LinkLabelDraft {
 }
 
 impl Ink {
-    /// The pointer is on the board's surface, not on its chrome (INKUI-006).
-    pub(crate) fn on_board(&self, window: &Window) -> bool {
-        self.hitbox.as_ref().is_some_and(|h| h.is_hovered(window))
-    }
-
     pub fn color(&self, _: &App) -> InkColor {
         self.color.unwrap_or(InkColor::Red)
     }
@@ -357,7 +340,7 @@ fn measurer(window: &Window) -> impl Fn(&str, f64) -> f64 + use<> {
     move |text: &str, size: f64| label_width(&ts, text, size)
 }
 
-// The bubble's cursor is drawn the eraser's way.
+// The eraser's cursor, drawn from an SVG.
 pub(crate) mod cursor;
 mod dock;
 mod draw;
