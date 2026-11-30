@@ -1062,6 +1062,7 @@ async fn lists_the_board_and_says_in_words_what_this_sessions_card_is_linked_to(
             color: InkColor::Red,
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: 1.0,
             style: Default::default(),
             extra: Default::default(),

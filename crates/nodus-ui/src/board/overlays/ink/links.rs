@@ -183,6 +183,7 @@ impl BoardCanvas {
                 color: ink.shape_color(),
                 label: String::new(),
                 by: None,
+                transfer: None,
                 created_at: 0.0,
                 style: Default::default(),
                 extra: serde_json::Map::new(),

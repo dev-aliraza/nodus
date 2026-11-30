@@ -674,6 +674,8 @@ mod tests {
             tiles: vec![],
             goals: vec![],
             coordinator: None,
+            rails: vec![],
+            tickets: vec![],
             viewport: None,
             offline: false,
         }

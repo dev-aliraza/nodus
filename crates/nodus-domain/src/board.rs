@@ -743,6 +743,10 @@ pub struct BoardLink {
     /// The session that drew it with its board tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// What it does with a ticket finished on the rail it starts from:
+    /// only a link from a rail to another rail has one (RAIL-004).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<crate::rail::Transfer>,
     pub created_at: f64,
     /// How it runs, its ends, its line and its other labels.
     #[serde(flatten)]
@@ -849,6 +853,12 @@ pub struct BoardSnapshot {
     /// The board's coordinator (spec 22).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<crate::coordinator::BoardCoordinator>,
+    /// Rails, oldest first (spec 23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
+    pub rails: Vec<crate::rail::BoardRail>,
+    /// Tickets, oldest first (spec 23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
+    pub tickets: Vec<crate::rail::BoardTicket>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Viewport>,
     /// A server board's last snapshot, given while the server can't be

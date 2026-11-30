@@ -132,6 +132,7 @@ pub fn clean_link(link: &BoardLink) -> Option<BoardLink> {
         color: link.color,
         label: String::new(),
         by: link.by.clone(),
+        transfer: link.transfer,
         created_at: link.created_at,
         style: LinkStyle {
             route: link.style.route.filter(|r| *r != nodus_domain::LinkRoute::Curved),
@@ -644,6 +645,7 @@ mod tests {
             color: InkColor::Graphite,
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: 0.0,
             style: Default::default(),
             extra: Map::new(),

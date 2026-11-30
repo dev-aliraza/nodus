@@ -4237,6 +4237,7 @@ dependencies = [
 name = "nodus-domain"
 version = "1.0.37"
 dependencies = [
+ "indexmap",
  "ryu",
  "serde",
  "serde_json",

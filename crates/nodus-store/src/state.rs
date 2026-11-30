@@ -2,9 +2,9 @@
 
 use indexmap::IndexMap;
 use nodus_domain::{
-    AppSettings, BoardCoordinator, BoardGoal, BoardGroup, BoardLink, BoardNode, BoardNote, BoardSection, BoardShape,
-    BoardTile, BoardView, CaptureKind, InkStroke, Project, ProjectAction, ProjectGroup, Rect, ThemePreference,
-    Viewport,
+    AppSettings, BoardCoordinator, BoardGoal, BoardGroup, BoardLink, BoardNode, BoardNote, BoardRail, BoardSection,
+    BoardShape, BoardTicket, BoardTile, BoardView, CaptureKind, InkStroke, Project, ProjectAction, ProjectGroup, Rect,
+    ThemePreference, Viewport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -140,9 +140,23 @@ pub struct BoardState {
     /// 22). Added after 1.0.26.
     #[serde(default, skip_serializing_if = "Records::is_empty")]
     pub coordinators: Records<BoardCoordinator>,
+    /// Rails, keyed by id (spec 23, RAIL-001). Added after 1.0.37.
+    #[serde(default, skip_serializing_if = "Records::is_empty")]
+    pub rails: Records<BoardRail>,
+    /// Tickets on the rails, keyed by id (TICKET-001).
+    #[serde(default, skip_serializing_if = "Records::is_empty")]
+    pub tickets: Records<BoardTicket>,
+    /// The last ticket number given, so a deleted ticket's is never given
+    /// again (TICKET-002).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_ticket: u32,
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Something made from the floating capture panel, and where it went.
@@ -217,6 +231,9 @@ impl Default for BoardState {
             tiles: Records::default(),
             goals: Records::default(),
             coordinators: Records::default(),
+            rails: Records::default(),
+            tickets: Records::default(),
+            last_ticket: 0,
             extra: Map::new(),
         }
     }
@@ -495,6 +512,38 @@ mod tests {
         assert!(state.panes.is_empty());
         let empty = serde_json::to_value(State::default()).unwrap();
         assert!(empty.get("panes").is_none());
+    }
+
+    #[test]
+    fn rail_001_keeps_rails_and_tickets_and_leaves_them_out_while_there_are_none() {
+        let empty = serde_json::to_value(BoardState::default()).unwrap();
+        for key in ["rails", "tickets", "lastTicket"] {
+            assert!(empty.get(key).is_none(), "{key}");
+        }
+        let mut board = empty.clone();
+        board["rails"] = json!({
+            "r1": { "id": "r1", "name": "Code", "x": 0, "y": 0, "w": 286, "h": 470, "mode": "simple",
+                    "pace": 2, "processor": "fresh", "createdAt": 1 },
+            "r2": { "id": "r2", "name": "Later", "mode": "teleport" }
+        });
+        board["tickets"] = json!({
+            "t1": { "id": "t1", "number": 1, "title": "T", "brief": "B", "source": { "kind": "you" },
+                    "rail": "r1", "status": "waiting", "since": 2, "createdAt": 2 },
+            "t2": { "id": "t2", "number": 2, "title": "T", "brief": "B", "source": { "kind": "you" },
+                    "rail": "r1", "status": "parked", "since": 2, "createdAt": 2 }
+        });
+        board["lastTicket"] = json!(2);
+        let read: BoardState = serde_json::from_value(board.clone()).unwrap();
+        assert_eq!(read.rails.values().count(), 1);
+        assert_eq!(
+            read.tickets.values().count(),
+            1,
+            "a status it doesn't know is kept unread"
+        );
+        assert!(read.tickets.contains_key("t2"));
+        assert_eq!(read.last_ticket, 2);
+        let text = |value: &Value| nodus_domain::json::to_string(value).unwrap();
+        assert_eq!(text(&serde_json::to_value(&read).unwrap()), text(&board));
     }
 
     #[test]

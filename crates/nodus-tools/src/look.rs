@@ -1362,6 +1362,7 @@ mod tests {
             color: InkColor::Graphite,
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: 1.0,
             style: nodus_domain::LinkStyle {
                 start_head: Some(LinkHead::Dot),

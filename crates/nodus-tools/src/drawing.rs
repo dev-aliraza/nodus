@@ -921,6 +921,7 @@ pub(crate) fn draw(
             color,
             label: String::new(),
             by: Some(by.to_owned()),
+            transfer: None,
             created_at: now,
             style,
             extra: Map::new(),

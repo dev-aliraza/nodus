@@ -240,6 +240,7 @@ impl BoardCanvas {
             color: self.overlays.ink.shape_color(),
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: now,
             style: Default::default(),
             extra: serde_json::Map::new(),
