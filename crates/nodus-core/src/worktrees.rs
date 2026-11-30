@@ -28,8 +28,9 @@ impl Inner {
         {
             return None;
         }
-        // RAIL-074: a ticket's session goes into the worktree Nodus made it.
-        if node.worktree().is_some() {
+        // RAIL-074: a ticket's session goes into the worktree Nodus made it;
+        // RAIL-121: a rail's brain stays in the project's folder.
+        if node.worktree().is_some() || (node.rail().is_some() && node.ticket().is_none()) {
             return None;
         }
         let folder = PathBuf::from(&project.repo_path);

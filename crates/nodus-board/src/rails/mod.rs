@@ -25,8 +25,8 @@ use std::collections::HashSet;
 
 use nodus_domain::js::{self, slice_utf16, trim};
 use nodus_domain::{
-    BoardNote, BoardRail, BoardTicket, Event, PauseWhy, RailMode, RailPause, RailProcessor, Rect, SessionKind,
-    TicketSource, TicketSourceKind, TicketStatus, TicketWorktree, Transfer,
+    BoardNote, BoardRail, BoardTicket, Event, PauseWhy, RailEventKind, RailMode, RailPause, RailProcessor, Rect,
+    SessionKind, TicketSource, TicketSourceKind, TicketStatus, TicketWorktree, Transfer,
 };
 use nodus_store::BoardState;
 use serde::Deserialize;
@@ -288,13 +288,24 @@ pub fn takes_session(board: &BoardState, session_id: &str) -> bool {
 /// TICKET-013, TICKET-017: tickets put on a rail in the order given, each
 /// waiting there from now with the board's next number. A need may be a
 /// ticket on the board or one given earlier in the same call (by the id the
-/// caller gave it). Nothing is added when one fails.
+/// caller gave it). Nothing is added when one fails. The rail's brain hears
+/// they arrived (RAIL-124).
 pub fn put_tickets(
     board: &mut BoardState,
     rail_id: &str,
     new: &[NewTicket],
     now: f64,
 ) -> Result<Vec<BoardTicket>, BoardError> {
+    let made = put(board, rail_id, new, now)?;
+    for t in &made {
+        brain::heard(board, rail_id, &t.id, RailEventKind::Arrived, "", now);
+    }
+    Ok(made)
+}
+
+/// [`put_tickets`], with nothing for the rail's brain to hear: its own
+/// split's parts (RAIL-125).
+fn put(board: &mut BoardState, rail_id: &str, new: &[NewTicket], now: f64) -> Result<Vec<BoardTicket>, BoardError> {
     if !board.rails.contains_key(rail_id) {
         return Err(BoardError::Invalid(RAIL_GONE.into()));
     }
@@ -478,8 +489,8 @@ impl Board {
     }
 
     /// RAIL-006 `rails:change`: renamed, moved, resized, its pace, processor,
-    /// job or mode changed, paused or going on. Its brain is started and
-    /// stopped by the core (RAIL-120, RAIL-129).
+    /// job or mode changed, paused or going on. Made simple, its brain goes
+    /// to the archive (RAIL-129); given one, the core starts it (RAIL-120).
     pub fn change_rail(&self, project_id: &str, rail_id: &str, patch: &RailPatch) -> Result<BoardRail, BoardError> {
         let pace = match patch.pace {
             Some(p) if p.fract() != 0.0 || !(1.0..=f64::from(BoardRail::MAX_PACE)).contains(&p) => {
@@ -488,12 +499,15 @@ impl Board {
             Some(p) => Some(p as u32),
             None => None,
         };
+        let now = self.now();
+        let mut effects = Effects::default();
         let rail = self.store.update(|state| {
-            let rail = state
-                .board_mut(project_id)
+            let board = state.board_mut(project_id);
+            let rail = board
                 .rails
                 .get_mut(rail_id)
                 .ok_or_else(|| BoardError::Invalid(RAIL_GONE.into()))?;
+            let mut brain_goes = None;
             if let Some(name) = &patch.name {
                 rail.name = rail_name(name);
             }
@@ -520,6 +534,12 @@ impl Board {
                 rail.job = Some(clip(job, BoardRail::JOB_MAX)).filter(|j| !j.is_empty());
             }
             if let Some(mode) = patch.mode {
+                // RAIL-129: `Make it simple` archives its brain; the needs
+                // it set stay. RAIL-120: a brain is started by the core.
+                if mode == RailMode::Simple && rail.mode == RailMode::Brain {
+                    brain_goes = rail.brain_id.take();
+                    rail.pending.clear();
+                }
                 rail.mode = mode;
             }
             match patch.paused {
@@ -532,8 +552,13 @@ impl Board {
                 Some(false) => rail.paused = None,
                 None => {}
             }
-            Ok::<_, BoardError>(rail.clone())
+            let rail = rail.clone();
+            if let Some(brain) = brain_goes {
+                archive_node(board, &brain, now, &mut effects);
+            }
+            Ok::<_, BoardError>(rail)
         })?;
+        self.apply(effects);
         self.rails_changed(project_id);
         Ok(rail)
     }
@@ -864,6 +889,9 @@ impl Board {
                 .collect();
             let working = ticket.status == TicketStatus::Working;
             outputs::ticket_done(&mut ticket, &card_prs, now);
+            // RAIL-124: and its rail's brain hears of it.
+            let summary = ticket.results.summary.clone().unwrap_or_default();
+            brain::heard(board, &ticket.rail, ticket_id, RailEventKind::Done, &summary, now);
             let rails_own = board
                 .rails
                 .get(&ticket.rail)

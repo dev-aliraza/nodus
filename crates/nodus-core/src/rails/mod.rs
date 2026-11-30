@@ -3,11 +3,14 @@
 //! starting the tickets that are ready in sessions of their own
 //! (`engine.rs`), each in a worktree of its own (`worktrees.rs`); it reads
 //! how their turns end, and has a rail's arrows act on what's finished
-//! (`outputs.rs`). The board tools' rail tools poke it (`tools.rs`).
+//! (`outputs.rs`). A rail with a brain has a session planning its tickets,
+//! told what happens to them (`brain.rs`). The board tools' rail tools poke
+//! it (`tools.rs`).
 //!
 //! A server's boards have no rails yet (RAIL-136): every command fails
 //! there, and nothing steps them.
 
+mod brain;
 mod engine;
 mod outputs;
 mod tools;
@@ -252,18 +255,27 @@ impl RailsApi<'_> {
     }
 
     /// `rails:change`: its name, box, pace, processor, job, mode or pause.
-    /// `paused: false` also goes on from the usage limit (RAIL-093).
+    /// `mode: brain` starts its brain, and `mode: simple` archives it
+    /// (RAIL-120, RAIL-129). `paused: false` also goes on from the usage
+    /// limit (RAIL-093). It waits for the step under way, and no step runs
+    /// while a brain starts, so no ticket slips past it.
     pub async fn change(&self, project_id: &str, rail_id: &str, patch: &RailPatch) -> CommandResult<BoardRail> {
         const CHANNEL: &str = "rails:change";
         self.local(CHANNEL, project_id)?;
+        let board = &self.nodus.inner.board;
         let rail = self
             .nodus
             .on_core(async {
-                self.nodus
-                    .inner
-                    .board
-                    .change_rail(project_id, rail_id, patch)
-                    .on(CHANNEL)
+                let _step = self.nodus.inner.rails.step.lock().await;
+                let rail = board.change_rail(project_id, rail_id, patch).on(CHANNEL)?;
+                // RAIL-120: while it starts, the rail is `brain` with no
+                // `brainId`; one that can't start leaves it simple.
+                if board.wants_brain(project_id, rail_id)
+                    && let Err(err) = self.nodus.start_brain(project_id, rail_id).await
+                {
+                    return Err(CommandError::new(CHANNEL, format!("Couldn’t start its brain: {err}")));
+                }
+                Ok(board.rail(project_id, rail_id).unwrap_or(rail))
             })
             .await?;
         self.changed(project_id);

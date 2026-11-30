@@ -852,7 +852,11 @@ impl Inner {
         // COORD-030, COORD-031, COORD-040: the board's coordinator starts
         // with its playbook and ask rules, and its members with a note.
         let coordination = self.coordination(&opts.project_id, &opts.session_id);
-        if let Some(note) = coordination.note {
+        // RAIL-122: and a rail's brain with its playbook.
+        let note = coordination
+            .note
+            .or_else(|| self.rail_note(&opts.project_id, &opts.session_id));
+        if let Some(note) = note {
             opts.extra_args
                 .get_or_insert_with(Vec::new)
                 .extend(["--append-system-prompt".to_owned(), note]);

@@ -126,7 +126,7 @@ pub fn time_label(ms: f64) -> String {
 }
 
 /// The local date, as days from the Common Era.
-fn local_day(ms: f64) -> i64 {
+pub(crate) fn local_day(ms: f64) -> i64 {
     Local
         .timestamp_millis_opt(ms as i64)
         .single()

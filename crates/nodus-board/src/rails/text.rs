@@ -230,15 +230,45 @@ impl TryFailure {
     /// What the user is told: the ticket's `reason`, up to 300 units.
     pub fn for_user(&self) -> String {
         let text = match self {
-            Self::NoReport => "Ended its turn without saying it’s done".to_owned(),
-            Self::NotDone(summary) => format!("Not done: {}", trim(summary)),
-            Self::ChecksFailed(checks) => format!("Checks failed: {}", checks.join("; ")),
-            Self::Error(message) => format!("Its turn ended on an error: {}", trim(message)),
-            Self::Stopped => "Its session stopped".to_owned(),
+            Self::NoReport => NO_REPORT.to_owned(),
+            Self::NotDone(summary) => format!("{NOT_DONE}{}", trim(summary)),
+            Self::ChecksFailed(checks) => format!("{CHECKS_FAILED}{}", checks.join("; ")),
+            Self::Error(message) => format!("{ERROR}{}", trim(message)),
+            Self::Stopped => STOPPED.to_owned(),
         };
         slice_utf16(&text, 0, BoardTicket::REASON_MAX)
     }
+
+    /// RAIL-134: a failed try again, from the reason the user was given
+    /// ([`Self::for_user`]), so a rail's brain can retry it with what its
+    /// session is told. None for a reason that isn't a failed try: the
+    /// account's own error (RAIL-083), a session waiting for the user, one
+    /// that couldn't start.
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        let reason = trim(reason);
+        match reason {
+            NO_REPORT => return Some(Self::NoReport),
+            STOPPED => return Some(Self::Stopped),
+            _ => {}
+        }
+        if let Some(summary) = reason.strip_prefix(NOT_DONE) {
+            return Some(Self::NotDone(summary.to_owned()));
+        }
+        if let Some(checks) = reason.strip_prefix(CHECKS_FAILED) {
+            return Some(Self::ChecksFailed(checks.split("; ").map(str::to_owned).collect()));
+        }
+        reason
+            .strip_prefix(ERROR)
+            .map(|message| Self::Error(message.to_owned()))
+    }
 }
+
+/// RAIL-080: the user's words for why a try failed.
+const NO_REPORT: &str = "Ended its turn without saying it’s done";
+const NOT_DONE: &str = "Not done: ";
+const CHECKS_FAILED: &str = "Checks failed: ";
+const ERROR: &str = "Its turn ended on an error: ";
+const STOPPED: &str = "Its session stopped";
 
 /// RAIL-064, RAIL-080: how a turn went, from the report its session made
 /// in that turn (none when it made none): done when it says so and no
@@ -456,6 +486,22 @@ mod tests {
             ("your session stopped".to_owned(), "Its session stopped".to_owned())
         );
         assert_eq!(TryFailure::NotDone("x".repeat(400)).for_user().chars().count(), 300);
+    }
+
+    #[test]
+    fn rail_134_reads_a_failed_try_back_from_its_reason() {
+        for failure in [
+            TryFailure::NoReport,
+            TryFailure::NotDone("The parser is half done.".into()),
+            TryFailure::ChecksFailed(vec!["a".into(), "c".into()]),
+            TryFailure::Error("Overloaded".into()),
+            TryFailure::Stopped,
+        ] {
+            assert_eq!(TryFailure::from_reason(&failure.for_user()), Some(failure));
+        }
+        assert_eq!(TryFailure::from_reason("Its session is waiting for you"), None);
+        assert_eq!(TryFailure::from_reason("Credit balance is too low"), None);
+        assert_eq!(TryFailure::from_reason("Couldn’t start its session: no claude"), None);
     }
 
     #[test]

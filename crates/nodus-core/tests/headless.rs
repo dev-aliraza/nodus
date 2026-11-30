@@ -2166,3 +2166,214 @@ async fn rails_take_tickets_from_claude_and_finish_them_when_it_reports() {
 
     world.stop(nodus).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_with_a_brain_wait_for_it_and_hear_from_it() {
+    use nodus_core::domain::{RailMode, RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let review = named_rail(&nodus, &project.id, "Review", 2.0, RailProcessor::Fresh).await;
+    let mode = |mode| nodus_core::RailPatch {
+        mode: Some(mode),
+        ..Default::default()
+    };
+
+    // RAIL-120…RAIL-122: `Give it a brain` starts its session, in auto
+    // mode, with its playbook, on its first prompt, off the board.
+    let given = rails
+        .change(&project.id, &review.id, &mode(RailMode::Brain))
+        .await
+        .unwrap();
+    assert_eq!(given.mode, RailMode::Brain);
+    let brain = given.brain_id.clone().expect("its brain");
+    events.printed(&brain, "stand-in ready").await;
+    let argv = &world.argvs(&brain)[0];
+    assert!(has_pair(argv, "--permission-mode", "auto"), "{argv:?}");
+    let playbook = arg_after(argv, "--append-system-prompt").unwrap();
+    assert!(
+        playbook.starts_with("You are the brain of the rail “Review” on this project's Nodus board."),
+        "{playbook}"
+    );
+    assert_eq!(
+        argv[argv.len() - 1],
+        "[Nodus] You’re the brain of the rail “Review”. Look at the tickets waiting on it now (list_rails), and for each let it through, set what it waits for, or split it."
+    );
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let node = &board.cards.iter().find(|c| c.node.session_id == brain).unwrap().node;
+    assert_eq!((node.rail(), node.ticket()), (Some(review.id.clone()), None));
+    assert_eq!(node.title.as_deref(), Some("Review brain"));
+    // Its first turn ends, so what it's sent next is typed in.
+    turn(&world, &mut events, &brain, "Stop", json!({})).await;
+    // RAIL-130: its tools end with its five.
+    let (port, token) = hook_target(&world.env_of(&brain));
+    let list = mcp(
+        port,
+        &token,
+        &brain,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.ends_with(&["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"]),
+        "{names:?}"
+    );
+
+    // RAIL-123: tickets wait for the brain.
+    let add = |title: &'static str| {
+        let rails = nodus.rails();
+        let project_id = project.id.clone();
+        let rail_id = review.id.clone();
+        async move {
+            rails
+                .add_ticket(&project_id, &rail_id, &new_ticket(title, title, &[], &[]))
+                .await
+                .unwrap()
+        }
+    };
+    let one = add("Add a CSV export").await;
+    let two = add("Link it").await;
+    let three = add("Export everything").await;
+    // RAIL-124: the three arrivals reach it as one report, once settled.
+    // The stand-in echoes each line it reads, `got: - <H:MM> · T-1 …`.
+    while events.output.get(&brain).map_or(0, |o| o.matches("got: - ").count()) < 3 {
+        events.next().await;
+    }
+    let out = &events.output[&brain];
+    // Each line the stand-in read, as it echoes it.
+    let read = |text: &str| {
+        out.split("got: ")
+            .skip(1)
+            .filter(|line| line.lines().next().unwrap_or_default().contains(text))
+            .count()
+    };
+    assert_eq!(read("[Nodus] Rail report"), 1, "{out}");
+    assert_eq!(read("arrived"), 3, "{out}");
+    for t in [&one, &two, &three] {
+        let t = ticket_now(&nodus, &project.id, &t.id).await.unwrap();
+        assert_eq!((t.status, t.sessions.len()), (TicketStatus::Waiting, 0));
+    }
+
+    // RAIL-134: let through, T-1 starts; T-2 waits for it now.
+    assert_eq!(
+        tool(port, &token, &brain, "let_through", json!({ "tickets": ["T-1"] })).await,
+        Ok(json!({ "ok": true }))
+    );
+    let started = ticket_until(&nodus, &project.id, &one.id, |t| !t.sessions.is_empty()).await;
+    let worker = started.sessions[0].clone();
+    assert_eq!(
+        tool(
+            port,
+            &token,
+            &brain,
+            "set_needs",
+            json!({ "ticket": "T-2", "needs": ["T-1"], "reason": "Both touch export.rs" })
+        )
+        .await,
+        Ok(json!({ "ok": true, "ticket": "T-2", "needs": ["T-1"] }))
+    );
+    // A ticket's session can't use them.
+    events.printed(&worker, "stand-in ready").await;
+    let (worker_port, worker_token) = hook_target(&world.env_of(&worker));
+    assert_eq!(
+        tool(
+            worker_port,
+            &worker_token,
+            &worker,
+            "let_through",
+            json!({ "tickets": ["T-2"] })
+        )
+        .await,
+        Err("let_through is only for a rail’s brain".to_owned())
+    );
+    // A split takes T-3's place; its first part starts at the pace's room.
+    let split = tool(
+        port,
+        &token,
+        &brain,
+        "split_ticket",
+        json!({ "ticket": "T-3", "into": [
+            { "key": "csv", "title": "Export to CSV", "brief": "The CSV half." },
+            { "title": "Export to PDF", "brief": "The PDF half.", "needs": ["csv"] }
+        ] }),
+    )
+    .await
+    .unwrap();
+    assert!(ticket_now(&nodus, &project.id, &three.id).await.is_none());
+    let csv = split["tickets"][0]["id"].as_str().unwrap().to_owned();
+    let pdf = split["tickets"][1]["id"].as_str().unwrap().to_owned();
+    ticket_until(&nodus, &project.id, &csv, |t| t.status == TicketStatus::Working).await;
+    for waits in [&two.id, &pdf] {
+        assert_eq!(
+            ticket_now(&nodus, &project.id, waits).await.unwrap().status,
+            TicketStatus::Waiting
+        );
+    }
+
+    // RAIL-126: a failed try isn't retried at once; the brain hears of it
+    // and gives it its second, with its note.
+    turn(&world, &mut events, &worker, "Stop", json!({})).await;
+    let failed = ticket_until(&nodus, &project.id, &one.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(
+        (failed.reason.as_deref(), failed.tries),
+        (Some("Ended its turn without saying it’s done"), 1)
+    );
+    events
+        .printed(
+            &brain,
+            "· T-1 · “Add a CSV export” failed a try: Ended its turn without saying it’s done",
+        )
+        .await;
+    assert_eq!(
+        tool(
+            port,
+            &token,
+            &brain,
+            "retry_ticket",
+            json!({ "ticket": "T-1", "note": "Run the tests first." })
+        )
+        .await,
+        Ok(json!({ "ok": true, "ticket": "T-1" }))
+    );
+    events
+        .printed(&worker, "The rail’s brain says: Run the tests first.")
+        .await;
+    let again = ticket_now(&nodus, &project.id, &one.id).await.unwrap();
+    assert_eq!((again.status, again.tries), (TicketStatus::Working, 2));
+    assert_eq!(
+        tool(
+            port,
+            &token,
+            &brain,
+            "retry_ticket",
+            json!({ "ticket": "T-1", "note": "x" })
+        )
+        .await,
+        Err("T-1 hasn’t failed a try".to_owned())
+    );
+
+    // RAIL-129: `Make it simple` archives the brain; what it set stays.
+    let simple = rails
+        .change(&project.id, &review.id, &mode(RailMode::Simple))
+        .await
+        .unwrap();
+    assert_eq!((simple.mode, simple.brain_id), (RailMode::Simple, None));
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let node = &board.cards.iter().find(|c| c.node.session_id == brain).unwrap().node;
+    assert!(node.archived && node.rail().is_none());
+    let two = ticket_now(&nodus, &project.id, &two.id).await.unwrap();
+    assert_eq!(
+        two.brain_needs.get(&one.id).map(String::as_str),
+        Some("Both touch export.rs")
+    );
+
+    world.stop(nodus).await;
+}

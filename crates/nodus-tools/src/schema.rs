@@ -53,6 +53,9 @@ pub const RAIL_TOOL_NAMES: [&str; 2] = ["list_rails", "add_tickets"];
 /// A ticket's session's own tool, at the end of its list (RAIL-130).
 pub const TICKET_TOOL_NAMES: [&str; 1] = ["finish_ticket"];
 
+/// A rail's brain's own tools, at the end of its list (RAIL-130, RAIL-134).
+pub const BRAIN_TOOL_NAMES: [&str; 5] = ["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"];
+
 /// Every session's view tools.
 pub const VIEW_TOOL_NAMES: [&str; 4] = ["create_view", "update_view", "get_view", "list_views"];
 
@@ -71,7 +74,7 @@ pub const COORDINATOR_TOOL_NAMES: [&str; 2] = ["start_session", "message_session
 /// Allow rules that let a session use every board tool it has without asking
 /// (TOOL-003): `--allowedTools`, one argument each, in the order the tools
 /// are listed.
-pub const BOARD_TOOL_RULES: [&str; 27] = [
+pub const BOARD_TOOL_RULES: [&str; 32] = [
     "mcp__nodus__create_note",
     "mcp__nodus__update_note",
     "mcp__nodus__list_notes",
@@ -99,6 +102,11 @@ pub const BOARD_TOOL_RULES: [&str; 27] = [
     "mcp__nodus__start_session",
     "mcp__nodus__message_session",
     "mcp__nodus__finish_ticket",
+    "mcp__nodus__set_needs",
+    "mcp__nodus__split_ticket",
+    "mcp__nodus__let_through",
+    "mcp__nodus__set_pace",
+    "mcp__nodus__retry_ticket",
 ];
 
 fn color_property(description: &str) -> Value {
@@ -773,9 +781,86 @@ fn ticket_tools() -> Vec<Value> {
     })]
 }
 
+/// A rail's brain's own tools (RAIL-134).
+fn brain_tools() -> Vec<Value> {
+    let ticket = json!({ "type": "string", "description": "A ticket on your rail, as T-41 or by its id." });
+    let tickets = json!({ "type": "array", "items": { "type": "string" }, "description": "Tickets on your rail, as T-41 or by their ids." });
+    vec![
+        json!({
+            "name": "set_needs",
+            "description": "Sets what a ticket on your rail waits for, so it doesn't change the same code as another at the same time, and lets it through once those are done. It replaces the needs you set for it before; the ones the user set stay. Say why in reason, in one line.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "needs": tickets,
+                    "reason": { "type": "string", "description": "Why it waits, in one line." }
+                },
+                "required": ["ticket", "needs", "reason"]
+            }
+        }),
+        json!({
+            "name": "split_ticket",
+            "description": "Splits a ticket on your rail that hasn't started into 2 to 8 parts that each make one pull request. The parts take its place, wait for what it waited for and for their own needs, and are let through; tickets that waited for it wait for every part. Returns each part's id and number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "into": {
+                        "type": "array",
+                        "description": "The parts, in the order they should run.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "A name for it in this call, for later parts' needs." },
+                                "title": { "type": "string", "description": "3 to 8 words that say what gets done." },
+                                "brief": { "type": "string", "description": "What to do and why, the files or areas involved, and what not to touch. The session that does it reads only this." },
+                                "done_when": { "type": "array", "items": { "type": "string" }, "description": "Checks the session can run or see for itself." },
+                                "needs": { "type": "array", "items": { "type": "string" }, "description": "Earlier parts it waits for, by key, or tickets on your rail, as T-41." }
+                            },
+                            "required": ["title", "brief"]
+                        }
+                    }
+                },
+                "required": ["ticket", "into"]
+            }
+        }),
+        json!({
+            "name": "let_through",
+            "description": "Lets tickets on your rail through as they are: each starts once what it waits for is done and the pace leaves room.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tickets": tickets },
+                "required": ["tickets"]
+            }
+        }),
+        json!({
+            "name": "set_pace",
+            "description": "Sets how many of your rail's tickets run at once, from 1 to 8: fewer when they touch the same areas, more when they're far apart.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pace": { "type": "integer", "minimum": 1, "maximum": 8 } },
+                "required": ["pace"]
+            }
+        }),
+        json!({
+            "name": "retry_ticket",
+            "description": "Gives a ticket on your rail that failed its first try a second one, in the same session, with your note on what to do differently. A ticket that has had two tries is the user's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "note": { "type": "string", "description": "What to do differently this time." }
+                },
+                "required": ["ticket", "note"]
+            }
+        }),
+    ]
+}
+
 /// The `tools/list` answers: an ordinary session's tools, an action run's,
-/// a goal's session's, the board coordinator's and a ticket's session's.
-/// A rail's brain's list joins them with its own five (RAIL-134).
+/// a goal's session's, the board coordinator's, a ticket's session's and a
+/// rail's brain's.
 #[derive(Debug, Clone)]
 pub(crate) struct ToolLists {
     pub(crate) session: Value,
@@ -783,6 +868,7 @@ pub(crate) struct ToolLists {
     pub(crate) goal: Value,
     pub(crate) coordinator: Value,
     pub(crate) ticket: Value,
+    pub(crate) brain: Value,
 }
 
 impl ToolLists {
@@ -800,12 +886,15 @@ impl ToolLists {
         coordinator.extend(coordinator_tools());
         let mut ticket = session.clone();
         ticket.extend(ticket_tools());
+        let mut brain = session.clone();
+        brain.extend(brain_tools());
         Self {
             session: Value::Array(session),
             run: Value::Array(run),
             goal: Value::Array(goal),
             coordinator: Value::Array(coordinator),
             ticket: Value::Array(ticket),
+            brain: Value::Array(brain),
         }
     }
 }

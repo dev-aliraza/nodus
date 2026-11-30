@@ -5,7 +5,7 @@
 
 use nodus_domain::js::{slice_utf16, trim};
 use nodus_domain::{
-    BoardTicket, CreateSessionOptions, SessionCard, TicketReport, TicketStatus, TicketWorktree, Worktree,
+    BoardTicket, CreateSessionOptions, RailEventKind, SessionCard, TicketReport, TicketStatus, TicketWorktree, Worktree,
 };
 
 use super::order::{Tickets, WAITING_FOR_YOU};
@@ -139,15 +139,36 @@ impl Board {
         }
     }
 
-    /// RAIL-082: a ticket needing the user, with why (up to 300 units).
+    /// RAIL-082: a ticket needing the user, with why (up to 300 units). Its
+    /// rail's brain hears of it (RAIL-124).
     pub fn ticket_needs_you(&self, project_id: &str, ticket_id: &str, reason: &str) {
+        self.needs_you_as(project_id, ticket_id, reason, RailEventKind::NeedsYou);
+    }
+
+    /// RAIL-126: a failed try on a rail with a brain: the ticket needs the
+    /// user with why, and the brain hears it failed a try, which it may
+    /// retry; or, after its second, that it needs the user.
+    pub fn ticket_try_failed(&self, project_id: &str, ticket_id: &str, reason: &str, retryable: bool) {
+        let kind = if retryable {
+            RailEventKind::Failed
+        } else {
+            RailEventKind::NeedsYou
+        };
+        self.needs_you_as(project_id, ticket_id, reason, kind);
+    }
+
+    fn needs_you_as(&self, project_id: &str, ticket_id: &str, reason: &str, kind: RailEventKind) {
         let reason = slice_utf16(trim(reason), 0, BoardTicket::REASON_MAX);
+        let now = self.now();
         let changed = self.store.update(|state| {
-            let Some(t) = state.board_mut(project_id).tickets.get_mut(ticket_id) else {
+            let board = state.board_mut(project_id);
+            let Some(t) = board.tickets.get_mut(ticket_id) else {
                 return false;
             };
             t.status = TicketStatus::NeedsYou;
-            t.reason = Some(reason);
+            t.reason = Some(reason.clone());
+            let rail = t.rail.clone();
+            super::brain::heard(board, &rail, ticket_id, kind, &reason, now);
             true
         });
         if changed {

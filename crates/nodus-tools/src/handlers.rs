@@ -73,9 +73,12 @@ pub trait CoordinatorTools: Send + Sync {
 }
 
 /// What the rail tools ask of nodus-core (RAIL-053): a step of the board's
-/// rails once tickets were put on one, so they start at once.
+/// rails once tickets were put on one, so they start at once; and a rail's
+/// brain's tools (RAIL-134), which step it too, and deliver a retry.
 pub trait RailTools: Send + Sync {
     fn tickets_added(&self, project_id: &str);
+    fn brain_tool<'a>(&'a self, brain: &'a str, tool: &'a str, args: &'a Value)
+    -> BoxFuture<'a, Result<Value, String>>;
 }
 
 pub struct StoreHandlers {
@@ -360,6 +363,25 @@ impl BoardToolHandlers for StoreHandlers {
     /// RAIL-133
     fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         Ok(self.board.finish_ticket_from(self_id, args)?)
+    }
+
+    fn is_rail_brain(&self, session_id: &str) -> bool {
+        !self.on_server && self.board.is_rail_brain(session_id)
+    }
+
+    /// RAIL-134
+    fn brain_tool<'a>(
+        &'a self,
+        self_id: &'a str,
+        tool: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            match &self.rails {
+                Some(rails) if !self.on_server => rails.brain_tool(self_id, tool, args).await.map_err(ToolError::from),
+                _ => Err(nodus_board::rails::brain::only_for_brain(tool).into()),
+            }
+        })
     }
 
     /// COORD-033

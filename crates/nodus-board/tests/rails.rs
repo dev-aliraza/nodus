@@ -570,3 +570,304 @@ async fn rail_084_retry_and_mark_done() {
         "RAIL-066: its node stays"
     );
 }
+
+/// A rail with a brain: `B`, a session on the board working for it.
+fn brain_rail(f: &Fixture) -> BoardRail {
+    let r = rail(f);
+    f.put(node(B, json!({ "rail": r.id, "createdByApp": true })));
+    f.store.update(|s| {
+        let rail = s.board_mut("p").rails.get_mut(&r.id).unwrap();
+        rail.mode = nodus_domain::RailMode::Brain;
+        rail.brain_id = Some(B.into());
+    });
+    f.board.rail("p", &r.id).unwrap()
+}
+
+fn brain_err(result: Result<serde_json::Value, String>) -> String {
+    result.unwrap_err()
+}
+
+#[tokio::test]
+async fn rail_124_a_brain_hears_what_happens_on_its_rail_in_one_report() {
+    let f = Fixture::new();
+    // A simple rail keeps nothing for a brain.
+    let simple = rail(&f);
+    add(&f, &simple.id, "Elsewhere");
+    assert!(f.board.rail("p", &simple.id).unwrap().pending.is_empty());
+
+    let r = brain_rail(&f);
+    assert!(f.board.is_rail_brain(B));
+    assert!(!f.board.is_rail_brain(A));
+    let one = add(&f, &r.id, "Add a CSV export");
+    let two = add(&f, &r.id, "Link it");
+    f.board
+        .ticket_try_failed("p", &one.id, "Checks failed: the export test passes", true);
+    f.board.ticket_needs_you("p", &two.id, "Its session was archived");
+    let pending = f.board.rail("p", &r.id).unwrap().pending;
+    let said: Vec<(&str, &str)> = pending
+        .iter()
+        .map(|e| (e.ticket_id.as_str(), e.text.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (one.id.as_str(), "arrived"),
+            (two.id.as_str(), "arrived"),
+            (one.id.as_str(), "failed a try: Checks failed: the export test passes"),
+            (two.id.as_str(), "needs the user: Its session was archived"),
+        ]
+    );
+    // Not until the oldest is 3 s old.
+    assert!(f.board.due_brain_reports("p", NOW + 2_999.0).is_empty());
+    let due = f.board.due_brain_reports("p", NOW + 3_000.0);
+    assert_eq!(due.len(), 1);
+    let (brain, text) = &due[0];
+    assert_eq!(brain, B);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "[Nodus] Rail report");
+    assert!(lines[1].ends_with(" · T-2 · “Add a CSV export” arrived"), "{text}");
+    assert!(lines[4].ends_with(" · T-3 · “Link it” needs the user: Its session was archived"));
+    let after = f.board.rail("p", &r.id).unwrap();
+    assert!(after.pending.is_empty());
+    assert_eq!(after.today.map(|t| t.count), Some(1));
+    // At most 200 reports a day.
+    f.board.mark_done("p", &one.id).unwrap();
+    f.store.update(|s| {
+        let rail = s.board_mut("p").rails.get_mut(&r.id).unwrap();
+        rail.today.as_mut().unwrap().count = 200;
+    });
+    assert!(f.board.due_brain_reports("p", NOW + 10_000.0).is_empty());
+    let pending = f.board.rail("p", &r.id).unwrap().pending;
+    assert_eq!(pending[0].text, "is done");
+}
+
+#[tokio::test]
+async fn rail_134_set_needs_replaces_only_the_brains_own() {
+    let f = Fixture::new();
+    let r = brain_rail(&f);
+    let other = rail(&f);
+    let one = add(&f, &r.id, "Orders API");
+    let two = add(&f, &r.id, "Export");
+    let three = needing(&f, &r.id, "Export page", &[&one.id]);
+    let away = add(&f, &other.id, "Elsewhere");
+    assert_eq!(
+        brain_err(f.board.set_needs_from(A, &json!({ "ticket": "T-3", "needs": [] }))),
+        "set_needs is only for a rail’s brain"
+    );
+    assert_eq!(
+        brain_err(f.board.set_needs_from(B, &json!({ "ticket": "T-4", "needs": [] }))),
+        "T-4 isn’t on this rail"
+    );
+    assert_eq!(
+        brain_err(f.board.set_needs_from(B, &json!({ "ticket": "T-9", "needs": [] }))),
+        "There’s no ticket T-9 on this board"
+    );
+    assert_eq!(
+        brain_err(f.board.set_needs_from(B, &json!({ "ticket": "T-3", "needs": ["T-2"] }))),
+        "Say why it waits in reason"
+    );
+    let answer = f
+        .board
+        .set_needs_from(
+            B,
+            &json!({ "ticket": "T-3", "needs": ["t-2", "T-1"], "reason": " Both touch export.rs " }),
+        )
+        .unwrap();
+    assert_eq!(answer, json!({ "ok": true, "ticket": "T-3", "needs": ["T-1", "T-2"] }));
+    let t3 = f.board.ticket("p", &three.id).unwrap();
+    assert!(t3.looked);
+    // RAIL-128: T-1 was the user's, and stays theirs.
+    assert_eq!(t3.brain_needs.keys().collect::<Vec<_>>(), [&two.id]);
+    assert_eq!(t3.brain_needs[&two.id], "Both touch export.rs");
+    // Again with none: the brain's go, the user's stay.
+    f.board
+        .set_needs_from(B, &json!({ "ticket": three.id, "needs": [], "reason": "" }))
+        .unwrap();
+    let t3 = f.board.ticket("p", &three.id).unwrap();
+    assert_eq!(
+        (t3.needs.clone(), t3.brain_needs.is_empty()),
+        (vec![one.id.clone()], true)
+    );
+    // TICKET-024: a loop is refused.
+    assert_eq!(
+        brain_err(
+            f.board
+                .set_needs_from(B, &json!({ "ticket": "T-1", "needs": ["T-3"], "reason": "r" }))
+        ),
+        "That would make a loop: T-3 already waits for T-1"
+    );
+    // let_through marks them looked at; set_pace sets the pace.
+    assert_eq!(
+        f.board
+            .let_through_from(B, &json!({ "tickets": ["T-1", two.id] }))
+            .unwrap(),
+        json!({ "ok": true })
+    );
+    assert!(f.board.ticket("p", &one.id).unwrap().looked && f.board.ticket("p", &two.id).unwrap().looked);
+    assert!(!f.board.ticket("p", &away.id).unwrap().looked);
+    assert_eq!(
+        brain_err(f.board.set_pace_from(B, &json!({ "pace": 9 }))),
+        "The pace is a whole number from 1 to 8"
+    );
+    assert_eq!(
+        f.board.set_pace_from(B, &json!({ "pace": 3 })).unwrap(),
+        json!({ "ok": true, "pace": 3 })
+    );
+    assert_eq!(f.board.rail("p", &r.id).unwrap().pace, 3);
+}
+
+#[tokio::test]
+async fn rail_134_a_split_takes_the_place_of_a_waiting_ticket() {
+    let f = Fixture::new();
+    let r = brain_rail(&f);
+    let base = add(&f, &r.id, "Orders API");
+    let big = needing(&f, &r.id, "Export everything", &[&base.id]);
+    let after = needing(&f, &r.id, "Announce it", &[&big.id]);
+    f.store.update(|s| {
+        let t = s.board_mut("p").tickets.get_mut(&after.id).unwrap();
+        t.brain_needs.insert(big.id.clone(), "It announces the export".into());
+    });
+    assert_eq!(
+        brain_err(
+            f.board
+                .split_ticket_from(B, &json!({ "ticket": "T-2", "into": [{ "title": "a", "brief": "b" }] }))
+        ),
+        "Split it into 2 to 8 parts"
+    );
+    f.store
+        .update(|s| s.board_mut("p").tickets.get_mut(&base.id).unwrap().status = TicketStatus::Working);
+    let parts = json!([{ "title": "x", "brief": "y" }, { "title": "x", "brief": "y" }]);
+    assert_eq!(
+        brain_err(f.board.split_ticket_from(B, &json!({ "ticket": "T-1", "into": parts }))),
+        "Only a ticket that hasn’t started can be split"
+    );
+    let answer = f
+        .board
+        .split_ticket_from(
+            B,
+            &json!({ "ticket": "T-2", "into": [
+                { "key": "csv", "title": "CSV export", "brief": "The CSV half.", "done_when": ["csv test"] },
+                { "title": "PDF export", "brief": "The PDF half.", "needs": ["csv"] }
+            ] }),
+        )
+        .unwrap();
+    let made = answer["tickets"].as_array().unwrap();
+    assert_eq!(made[0]["key"], "csv");
+    assert_eq!(
+        (made[0]["number"].as_str(), made[1]["number"].as_str()),
+        (Some("T-4"), Some("T-5"))
+    );
+    assert!(made[1].get("key").is_none());
+    let csv = f.board.ticket("p", made[0]["id"].as_str().unwrap()).unwrap();
+    let pdf = f.board.ticket("p", made[1]["id"].as_str().unwrap()).unwrap();
+    assert!(f.board.ticket("p", &big.id).is_none(), "the ticket itself goes");
+    assert!(csv.looked && pdf.looked);
+    assert_eq!((csv.since, pdf.since), (big.since, big.since));
+    assert_eq!(csv.needs, std::slice::from_ref(&base.id));
+    assert_eq!(pdf.needs, [base.id.clone(), csv.id.clone()]);
+    assert_eq!(csv.done_when, ["csv test"]);
+    assert_eq!(
+        (csv.source.kind, csv.source.id.as_deref()),
+        (TicketSourceKind::Rail, Some(r.id.as_str()))
+    );
+    // What needed it needs every part, with the brain's reason.
+    let after = f.board.ticket("p", &after.id).unwrap();
+    assert_eq!(after.needs, [csv.id.clone(), pdf.id.clone()]);
+    assert_eq!(after.brain_needs[&pdf.id], "It announces the export");
+    // RAIL-125: its own split makes no events.
+    let pending = f.board.rail("p", &r.id).unwrap().pending;
+    assert!(pending.iter().all(|e| e.ticket_id != csv.id && e.ticket_id != pdf.id));
+}
+
+#[tokio::test]
+async fn rail_134_the_brain_retries_a_first_failed_try_only() {
+    let f = Fixture::new();
+    let r = brain_rail(&f);
+    let t = add(&f, &r.id, "Export");
+    assert_eq!(
+        brain_err(
+            f.board
+                .brain_retry_from(B, &json!({ "ticket": "T-1", "note": "n" }))
+                .map(|(v, _)| v)
+        ),
+        "T-1 hasn’t failed a try"
+    );
+    f.put(node(A, json!({ "rail": r.id, "ticket": t.id, "createdByApp": true })));
+    f.store.update(|s| {
+        let ticket = s.board_mut("p").tickets.get_mut(&t.id).unwrap();
+        ticket.status = TicketStatus::Working;
+        ticket.tries = 1;
+        ticket.sessions = vec![A.into()];
+    });
+    f.board
+        .ticket_try_failed("p", &t.id, "Ended its turn without saying it’s done", true);
+    let (answer, retry) = f
+        .board
+        .brain_retry_from(B, &json!({ "ticket": "T-1", "note": "Run the tests first." }))
+        .unwrap();
+    assert_eq!(answer, json!({ "ok": true, "ticket": "T-1" }));
+    let retry = retry.unwrap();
+    assert_eq!(retry.session_id, A);
+    assert_eq!(
+        retry.prompt,
+        "[Nodus] T-1 isn’t finished: you ended your turn without calling finish_ticket. Have one more go: fix what failed, check each “done when” again, then call finish_ticket.\n\nThe rail’s brain says: Run the tests first."
+    );
+    let working = f.board.ticket("p", &t.id).unwrap();
+    assert_eq!(
+        (working.status, working.tries, working.reason),
+        (TicketStatus::Working, 2, None)
+    );
+    // A second failure is the user's.
+    f.board.ticket_try_failed("p", &t.id, "Its session stopped", false);
+    assert_eq!(
+        brain_err(
+            f.board
+                .brain_retry_from(B, &json!({ "ticket": "T-1", "note": "n" }))
+                .map(|(v, _)| v)
+        ),
+        "T-1 has had its two tries; it’s the user’s now"
+    );
+    assert_eq!(
+        f.board.rail("p", &r.id).unwrap().pending.last().unwrap().text,
+        "needs the user: Its session stopped"
+    );
+}
+
+#[tokio::test]
+async fn rail_129_a_brain_goes_when_the_rail_is_made_simple_or_its_session_leaves() {
+    let f = Fixture::new();
+    let r = brain_rail(&f);
+    let t = add(&f, &r.id, "Export");
+    f.board
+        .set_needs_from(B, &json!({ "ticket": "T-1", "needs": [], "reason": "" }))
+        .unwrap();
+    let simple = f
+        .board
+        .change_rail(
+            "p",
+            &r.id,
+            &RailPatch {
+                mode: Some(nodus_domain::RailMode::Simple),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (simple.mode, simple.brain_id.clone()),
+        (nodus_domain::RailMode::Simple, None)
+    );
+    assert!(simple.pending.is_empty());
+    let brain = f.node(B).unwrap();
+    assert!(brain.archived && brain.rail().is_none(), "RAIL-142");
+    assert!(f.sessions.log().contains(&format!("stop:{B}")));
+    assert!(f.board.ticket("p", &t.id).unwrap().looked);
+    // A rail whose brain was archived elsewhere is simple at its next step.
+    let r = brain_rail(&f);
+    assert!(!f.board.wants_brain("p", &r.id));
+    f.store
+        .update(|s| s.board_mut("p").nodes.get_mut(B).unwrap().archived = true);
+    assert!(f.board.wants_brain("p", &r.id));
+    f.board.brains_gone("p");
+    let rail = f.board.rail("p", &r.id).unwrap();
+    assert_eq!((rail.mode, rail.brain_id), (nodus_domain::RailMode::Simple, None));
+}

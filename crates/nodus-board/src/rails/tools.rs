@@ -23,12 +23,12 @@ const MAX_AT_ONCE: usize = 50;
 pub const NOT_ON_A_TICKET: &str = "finish_ticket is only for a session working on a ticket";
 
 /// A text field of a tool's arguments, trimmed; None when it isn't a string.
-fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str).map(trim)
 }
 
 /// A list of strings from a tool's arguments; what isn't a string is left out.
-fn strings(args: &Value, key: &str) -> Vec<String> {
+pub(super) fn strings(args: &Value, key: &str) -> Vec<String> {
     match args.get(key) {
         Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
         _ => Vec::new(),

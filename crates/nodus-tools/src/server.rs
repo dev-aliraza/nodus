@@ -95,6 +95,20 @@ pub trait BoardToolHandlers: Send + Sync {
     fn finish_ticket(&self, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
         Err(nodus_board::rails::NOT_ON_A_TICKET.into())
     }
+    /// RAIL-130: whether the session is a rail's brain, which gets its five
+    /// tools.
+    fn is_rail_brain(&self, _session_id: &str) -> bool {
+        false
+    }
+    /// RAIL-134: one of a rail's brain's tools, `tool` by name.
+    fn brain_tool<'a>(
+        &'a self,
+        _self_id: &'a str,
+        tool: &'a str,
+        _args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Err(nodus_board::rails::brain::only_for_brain(tool).into()) })
+    }
     /// Every project, saying which one `own` is.
     fn list_projects(&self, own: &str) -> Result<Value, ToolError>;
     /// Adds a folder as a project, making the folder if it isn't there.
@@ -179,6 +193,17 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
     }
     fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         (**self).finish_ticket(self_id, args)
+    }
+    fn is_rail_brain(&self, session_id: &str) -> bool {
+        (**self).is_rail_brain(session_id)
+    }
+    fn brain_tool<'a>(
+        &'a self,
+        self_id: &'a str,
+        tool: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        (**self).brain_tool(self_id, tool, args)
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         (**self).list_projects(own)
@@ -310,10 +335,16 @@ impl<H: BoardToolHandlers> McpServer<H> {
                 let goal = !run && self.handlers.as_ref().is_some_and(|h| h.is_goal(session_id));
                 // COORD-032: the board's coordinator looks after the others.
                 let coordinator = !run && !goal && self.handlers.as_ref().is_some_and(|h| h.is_coordinator(session_id));
-                // RAIL-130: a ticket's session reports on it.
+                // RAIL-130: a rail's brain plans its tickets; a ticket's
+                // session reports on its own.
+                let brain = !run
+                    && !goal
+                    && !coordinator
+                    && self.handlers.as_ref().is_some_and(|h| h.is_rail_brain(session_id));
                 let ticket = !run
                     && !goal
                     && !coordinator
+                    && !brain
                     && self.handlers.as_ref().is_some_and(|h| h.is_ticket_session(session_id));
                 let tools = if run {
                     &self.tools.run
@@ -321,6 +352,8 @@ impl<H: BoardToolHandlers> McpServer<H> {
                     &self.tools.goal
                 } else if coordinator {
                     &self.tools.coordinator
+                } else if brain {
+                    &self.tools.brain
                 } else if ticket {
                     &self.tools.ticket
                 } else {
@@ -451,6 +484,13 @@ impl<H: BoardToolHandlers> McpServer<H> {
                     return Err(nodus_board::rails::NOT_ON_A_TICKET.into());
                 }
                 handlers.finish_ticket(session_id, args)
+            }
+            // RAIL-134
+            name if crate::schema::BRAIN_TOOL_NAMES.contains(&name) => {
+                if !handlers.is_rail_brain(session_id) {
+                    return Err(nodus_board::rails::brain::only_for_brain(tool).into());
+                }
+                handlers.brain_tool(session_id, tool, args).await
             }
             // TOOLCHAT-001…003: what shows in the session's chat.
             "show_visual" => crate::chat::show_visual(args),

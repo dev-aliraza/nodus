@@ -1,8 +1,10 @@
 //! Stepping a board's rails (RAIL-050…RAIL-069, RAIL-080…RAIL-085). A step
 //! reads what tickets' sessions did since the last one, in order (their
-//! waits and their turns' ends), then the working tickets whose sessions
-//! are gone, then starts what's ready, oldest rails first. Steps never run
-//! two at once, and `Retry` and `Mark done` wait for the one under way.
+//! waits and their turns' ends), lets rails whose brains have gone be
+//! simple, checks the working tickets whose sessions are gone, then starts
+//! what's ready, oldest rails first, and last sends brains their reports
+//! (RAIL-124). Steps never run two at once, and `Retry`, `Mark done` and
+//! `rails:change` wait for the one under way.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -81,8 +83,12 @@ impl Nodus {
         for signal in signals {
             self.on_signal(project_id, &signal).await;
         }
+        // RAIL-129: a rail whose brain left the board is simple again.
+        self.inner.board.brains_gone(project_id);
         self.check_working(project_id).await;
         self.start_ready(project_id).await;
+        // RAIL-124
+        self.send_brain_reports(project_id).await;
     }
 
     /// The ticket a session works on now: while it's that ticket's latest
@@ -146,9 +152,9 @@ impl Nodus {
     }
 
     /// RAIL-081, RAIL-082, RAIL-126: a failed try. The first on a simple
-    /// rail gets one more in the same session; a second, or one on a rail
-    /// whose brain is on the board (the brain decides), leaves the ticket
-    /// needing the user.
+    /// rail gets one more in the same session; a second leaves the ticket
+    /// needing the user. On a rail whose brain is on the board, it needs
+    /// the user at once and the brain hears of it: it may retry the first.
     async fn try_failed(&self, project_id: &str, ticket: &BoardTicket, failure: &TryFailure) {
         let board = &self.inner.board;
         let brain = self.inner.store.read(|state| {
@@ -158,7 +164,12 @@ impl Nodus {
                     .is_some_and(|rail| rail.mode == RailMode::Brain && brain_on_board(b, rail))
             })
         });
-        if !brain && let Some(retry) = board.retry_after_failure(project_id, &ticket.id, failure) {
+        if brain {
+            let latest = board.ticket(project_id, &ticket.id).unwrap_or_else(|| ticket.clone());
+            board.ticket_try_failed(project_id, &ticket.id, &failure.for_user(), latest.tries < 2);
+            return;
+        }
+        if let Some(retry) = board.retry_after_failure(project_id, &ticket.id, failure) {
             if let Err(err) = self
                 .sessions()
                 .deliver(project_id, &retry.session_id, &retry.prompt)

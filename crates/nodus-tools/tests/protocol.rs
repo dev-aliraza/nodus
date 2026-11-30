@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 const RUN: &str = "run-session";
 const TICKET: &str = "ticket-session";
+const BRAIN: &str = "brain-session";
 
 /// Every call the server made, as `[name, args…]`, and what to answer.
 #[derive(Default)]
@@ -53,6 +54,18 @@ impl BoardToolHandlers for Mock {
     fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         self.record(json!(["finishTicket", self_id, args]));
         Ok(json!({ "ok": true, "ticket": "T-1" }))
+    }
+    fn is_rail_brain(&self, session_id: &str) -> bool {
+        session_id == BRAIN
+    }
+    fn brain_tool<'a>(
+        &'a self,
+        self_id: &'a str,
+        tool: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        self.record(json!(["brainTool", self_id, tool, args]));
+        Box::pin(async { Ok(json!({ "ok": true })) })
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         self.record(json!(["listProjects", own]));
@@ -290,6 +303,27 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
     let mut ticket = common.to_vec();
     ticket.push("finish_ticket");
     assert_eq!(tool_names(&server, TICKET).await, ticket);
+    // RAIL-130: a rail's brain has its five, last.
+    let mut brain = common.to_vec();
+    brain.extend(["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"]);
+    assert_eq!(tool_names(&server, BRAIN).await, brain);
+}
+
+#[tokio::test]
+async fn tools_keep_the_brains_tools_to_a_rails_brain() {
+    let server = server(Mock::default());
+    for tool in ["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"] {
+        let reply = call(&server, TICKET, tool, Some(json!({ "ticket": "T-1" }))).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(text(&reply), format!("{tool} is only for a rail’s brain"));
+    }
+    assert!(mock(&server).called("brainTool").is_empty());
+    let reply = call(&server, BRAIN, "let_through", Some(json!({ "tickets": ["T-1"] }))).await;
+    assert_eq!(parsed(&reply), json!({ "ok": true }));
+    assert_eq!(
+        mock(&server).called("brainTool"),
+        vec![json!(["brainTool", BRAIN, "let_through", { "tickets": ["T-1"] }])]
+    );
 }
 
 #[tokio::test]
@@ -354,6 +388,11 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__start_session",
             "mcp__nodus__message_session",
             "mcp__nodus__finish_ticket",
+            "mcp__nodus__set_needs",
+            "mcp__nodus__split_ticket",
+            "mcp__nodus__let_through",
+            "mcp__nodus__set_pace",
+            "mcp__nodus__retry_ticket",
         ]
     );
     let config: Value = serde_json::from_str(BOARD_MCP_CONFIG).unwrap();

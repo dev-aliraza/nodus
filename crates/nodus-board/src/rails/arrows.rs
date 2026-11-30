@@ -3,10 +3,10 @@
 //! sticky note, and the messages a linked Claude card is to get, which the
 //! core delivers.
 
-use nodus_domain::{SessionKind, Transfer};
+use nodus_domain::{RailEventKind, SessionKind, Transfer};
 
-use super::outputs::{Moved, add_line, copy_ticket, move_ticket, note_line, outputs_of};
-use super::text;
+use super::outputs::{GONE_ROUND, Moved, add_line, copy_ticket, move_ticket, note_line, outputs_of};
+use super::{brain, text};
 use crate::board::Board;
 use crate::cards::set;
 
@@ -48,14 +48,24 @@ impl Board {
                 };
                 if board.rails.contains_key(to) {
                     changed = true;
+                    // RAIL-124: the next rail's brain hears what arrived.
                     match link.transfer.unwrap_or(Transfer::Move) {
                         // A ticket can't be in two places: only one move.
-                        Transfer::Move if !moved => {
-                            moved = move_ticket(board, ticket_id, to, now) == Some(Moved::On);
-                        }
+                        Transfer::Move if !moved => match move_ticket(board, ticket_id, to, now) {
+                            Some(Moved::On) => {
+                                moved = true;
+                                brain::heard(board, to, ticket_id, RailEventKind::Arrived, "", now);
+                            }
+                            Some(Moved::GoneRound) => {
+                                brain::heard(board, &rail.id, ticket_id, RailEventKind::NeedsYou, GONE_ROUND, now);
+                            }
+                            None => {}
+                        },
                         Transfer::Move => {}
                         Transfer::Copy => {
-                            copy_ticket(board, ticket_id, to, now);
+                            if let Some(copy) = copy_ticket(board, ticket_id, to, now) {
+                                brain::heard(board, to, &copy.id, RailEventKind::Arrived, "", now);
+                            }
                         }
                     }
                 } else if let Some(node) = board.nodes.get(to) {
