@@ -1,9 +1,10 @@
 //! Rails on the canvas (spec 23), the board's side of them: making one and
 //! writing its name (RAIL-010…RAIL-013), moving and resizing it (RAIL-027,
 //! RAIL-028), its menus and what they do (RAIL-023, RAIL-030…RAIL-033), its
-//! tickets' clicks, menu, card and add field (TICKET-010, TICKET-020…
-//! TICKET-025), sticky notes dropped on it (TICKET-014), links drawn from
-//! its ports (RAIL-024) and its arrows' transfers (RAIL-102). A rail is
+//! tickets' clicks, menu, card and add field, and Claude's drafts
+//! (TICKET-010…TICKET-012, TICKET-020…TICKET-025), sticky notes dropped on
+//! it (TICKET-014), links drawn from its ports (RAIL-024) and its arrows'
+//! transfers (RAIL-102). A rail is
 //! drawn by `cards/rail.rs` and a ticket by `cards/ticket.rs`; the dialogs
 //! are `rail_dialogs.rs`.
 
@@ -14,7 +15,7 @@ use gpui::{Context, Entity, Pixels, Point as GPoint, Subscription, Task, WeakEnt
 use nodus_board::geometry::{Point, Size};
 use nodus_board::rails::order::Tickets;
 use nodus_board::rails::{NewTicket, RailPatch, TicketPatch, diagram, outputs};
-use nodus_core::{CommandResult, Nodus};
+use nodus_core::{CommandResult, Nodus, TicketDraft};
 use nodus_domain::{
     BoardRail, BoardSnapshot, BoardTicket, PauseWhy, RailMode, RailProcessor, Rect, TicketStatus, Transfer, js,
 };
@@ -47,6 +48,62 @@ pub(crate) struct RenameField {
     _sub: Subscription,
 }
 
+/// TICKET-010: a rail's add row while Claude drafts its sentence.
+pub(crate) struct Drafting {
+    pub rail: String,
+    _task: Task<()>,
+}
+
+/// TICKET-012: a ticket Claude drafted (or couldn't), up in the ticket card
+/// for the user to check before it's added.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DraftCard {
+    /// Which draft this is, so a new one gets fields of its own.
+    pub key: u64,
+    pub rail: String,
+    /// The rail's name when it was drafted, for the card's title.
+    pub rail_name: String,
+    pub title: String,
+    pub brief: String,
+    pub done_when: Vec<String>,
+    pub links: Vec<String>,
+    /// Why the draft failed, under the fields.
+    pub error: Option<String>,
+}
+
+impl DraftCard {
+    /// TICKET-012: Claude's title, brief, checks and links; or, when the
+    /// draft failed, the sentence as the title (its first line, cut to 80)
+    /// and the brief, with the failure.
+    pub fn of(key: u64, rail: &BoardRail, sentence: &str, draft: Result<TicketDraft, String>) -> Self {
+        let (title, brief, done_when, links, error) = match draft {
+            Ok(d) => (d.title, d.brief, d.done_when, d.links, None),
+            Err(err) => (
+                nodus_board::rails::first_line(sentence),
+                sentence.to_owned(),
+                Vec::new(),
+                Vec::new(),
+                Some(err),
+            ),
+        };
+        Self {
+            key,
+            rail: rail.id.clone(),
+            rail_name: rail.name.clone(),
+            title,
+            brief,
+            done_when,
+            links,
+            error,
+        }
+    }
+
+    /// TICKET-012: the card's title.
+    pub fn heading(&self) -> String {
+        format!("New ticket on “{}”", self.rail_name)
+    }
+}
+
 /// TICKET-020: the ticket the pointer rests on, and its card.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Hover {
@@ -70,6 +127,11 @@ pub(crate) struct RailsUi {
     pub job: Option<String>,
     /// TICKET-023: the ticket card up for this ticket.
     pub edit: Option<String>,
+    /// TICKET-010: the add row whose sentence Claude is drafting.
+    pub drafting: Option<Drafting>,
+    /// TICKET-012: a draft up in the ticket card, and how many there have been.
+    pub draft: Option<DraftCard>,
+    drafts: u64,
     /// RAIL-084: `Retry with a note…` up for this ticket.
     pub retry_note: Option<String>,
     /// RAIL-048: a chip ringed after its place was clicked, and since when.
@@ -87,7 +149,7 @@ pub(crate) struct RailsUi {
 impl RailsUi {
     /// One of the rails' dialogs is up: the board's keys wait.
     pub fn dialog_open(&self) -> bool {
-        self.job.is_some() || self.edit.is_some() || self.retry_note.is_some()
+        self.job.is_some() || self.edit.is_some() || self.retry_note.is_some() || self.draft.is_some()
     }
 
     /// How far through its ring a ticket's chip is (RAIL-048).
@@ -826,16 +888,23 @@ impl BoardCanvas {
         let input = crate::components::text_field::new_input("", "What needs doing? One sentence.", false, window, cx);
         let id = rail.to_owned();
         let sub = cx.subscribe_in(&input, window, move |c, field, e: &InputEvent, window, cx| match e {
-            // TICKET-010, TICKET-013: Return (until Claude drafts) and
-            // ⌘Return add it as written.
-            InputEvent::PressEnter { .. } => {
+            // TICKET-010: Return drafts it with Claude; ⌘Return adds it as
+            // written (TICKET-013). Empty, Return does nothing.
+            InputEvent::PressEnter { secondary, .. } => {
                 let value = field.read(cx).value().to_string();
                 let sentence = js::trim(&value).to_owned();
-                if sentence.is_empty() {
+                if sentence.is_empty() || c.rails.drafting.is_some() {
                     return;
                 }
-                field.update(cx, |f, cx| f.set_value("", window, cx));
-                c.add_ticket(&id, &sentence, cx);
+                if *secondary {
+                    field.update(cx, |f, cx| f.set_value("", window, cx));
+                    c.add_ticket(&id, &sentence, cx);
+                } else {
+                    // The field is off while Claude drafts, and the board
+                    // has the keyboard.
+                    window.focus(&c.focus, cx);
+                    c.draft_ticket(&id, &sentence, cx);
+                }
             }
             // Leaving an empty field closes it.
             InputEvent::Blur if js::trim(&field.read(cx).value()).is_empty() => {
@@ -858,8 +927,11 @@ impl BoardCanvas {
         Some(input)
     }
 
-    /// Esc closes the add field.
+    /// Esc closes the add field (not while it drafts).
     pub(crate) fn close_add_field(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.rails.drafting.is_some() {
+            return;
+        }
         if self.rails.add.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();
@@ -874,6 +946,64 @@ impl BoardCanvas {
             move |n, p| async move { n.rails().add_ticket(&p, &rail, &new).await },
             |_, _, _| {},
         );
+    }
+
+    /// TICKET-011, TICKET-012: Claude drafts a ticket from the sentence; the
+    /// add row says so until the draft comes, then the ticket card opens
+    /// with it (or with the sentence and why it failed).
+    fn draft_ticket(&mut self, rail: &str, sentence: &str, cx: &mut Context<'_, Self>) {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, rail_id, text) = (self.project_id.clone(), rail.to_owned(), sentence.to_owned());
+        let task = cx.spawn(async move |this, cx| {
+            let (r, t) = (rail_id.clone(), text.clone());
+            let draft = crate::board::on_core(
+                &rt,
+                async move { nodus.rails().draft_ticket(&project_id, &r, &t).await },
+            )
+            .await
+            .map_err(|err| err.message().to_owned());
+            let _ = this.update(cx, |c, cx| {
+                c.rails.drafting = None;
+                // Its field goes; another rail's opened meanwhile stays.
+                if c.rails.add.as_ref().is_some_and(|f| f.rail == rail_id) {
+                    c.rails.add = None;
+                }
+                c.rails.drafts += 1;
+                let rail = c
+                    .rail(&rail_id)
+                    .cloned()
+                    .unwrap_or_else(|| BoardRail::new(&rail_id, "", 0.0, 0.0, 0.0));
+                c.rails.draft = Some(DraftCard::of(c.rails.drafts, &rail, &text, draft));
+                cx.notify();
+            });
+        });
+        self.rails.drafting = Some(Drafting {
+            rail: rail.to_owned(),
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    /// TICKET-012: `Add ticket` on a draft's card: the ticket with the
+    /// card's fields. The card closes on success, and says why not on a
+    /// failure.
+    pub(crate) fn add_drafted_ticket(
+        &mut self,
+        rail: &str,
+        new: NewTicket,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, rail) = (self.project_id.clone(), rail.to_owned());
+        cx.spawn(async move |_, _| {
+            crate::board::on_core(
+                &rt,
+                async move { nodus.rails().add_ticket(&project_id, &rail, &new).await },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.message().to_owned())
+        })
     }
 
     /// TICKET-021: a ticket's latest session in the session window, or its
@@ -1292,6 +1422,38 @@ mod tests {
         // A second arrow after `a`: `copies` can't be switched back.
         board.links.push(link("ac", "a", "c", Some("copy")));
         assert!(!BoardCanvas::transfer_switchable(&board, &board.links[0]));
+    }
+
+    #[test]
+    fn ticket_012_a_draft_fills_the_card_or_says_why_not() {
+        let rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
+        let drafted = TicketDraft {
+            title: "Export orders as CSV".into(),
+            brief: "Add a CSV export to the orders page.".into(),
+            done_when: vec!["the export test passes".into()],
+            links: vec!["src/export.rs".into()],
+        };
+        let card = DraftCard::of(1, &rail, "csv export for orders", Ok(drafted));
+        assert_eq!(card.heading(), "New ticket on “Code”");
+        assert_eq!(
+            (card.title.as_str(), card.done_when.len(), card.links.len(), card.error),
+            ("Export orders as CSV", 1, 1, None)
+        );
+        // A failure: the sentence's first line, cut to 80, and all of it.
+        let long = format!("{}\nand the rest", "x".repeat(90));
+        let card = DraftCard::of(
+            2,
+            &rail,
+            &long,
+            Err("Claude couldn’t draft it: Drafting the ticket took too long".into()),
+        );
+        assert_eq!(card.title, "x".repeat(80));
+        assert_eq!(card.brief, long);
+        assert!(card.done_when.is_empty() && card.links.is_empty());
+        assert_eq!(
+            card.error.as_deref(),
+            Some("Claude couldn’t draft it: Drafting the ticket took too long")
+        );
     }
 
     #[test]

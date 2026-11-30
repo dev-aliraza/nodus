@@ -409,14 +409,36 @@ impl BoardCanvas {
                     .child(pace),
             );
 
-        // TICKET-010: the add row, or its field.
+        // TICKET-010: the add row, or its field; `Drafting…` while Claude
+        // drafts its sentence (TICKET-011), with the field off.
         let add_y = layout.add_row_y() as f32;
-        let field = if interactive {
+        let drafting = self.rails.drafting.as_ref().is_some_and(|d| d.rail == rid);
+        let field = if interactive && !drafting {
             self.rail_add_field(&rid, window, cx)
         } else {
             None
         };
         let add: Option<AnyElement> = match field {
+            None if drafting => Some(
+                div()
+                    .absolute()
+                    .left(fu(INSET as f32))
+                    .top(fu(add_y))
+                    .h(fu(16.))
+                    .flex()
+                    .items_center()
+                    .gap(fu(5.))
+                    .text_size(fu(12.))
+                    .line_height(fu(16.))
+                    .text_color(t.text_secondary)
+                    .child(crate::views::card::spinning(
+                        icon(Icon::Loader2, 12.0 * zoom, 2.0, t.text_secondary),
+                        ElementId::Name(format!("rail-drafting-{rid}").into()),
+                        cx,
+                    ))
+                    .child("Drafting…")
+                    .into_any_element(),
+            ),
             Some(field) => Some(
                 div()
                     .absolute()

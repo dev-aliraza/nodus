@@ -1,6 +1,7 @@
 //! Rails' dialogs (spec 23): `What it does…` (RAIL-031), the ticket card
-//! for editing a ticket (TICKET-023, TICKET-024) and `Retry with a note…`
-//! (RAIL-084), each up while the canvas's `rails` says so.
+//! for editing a ticket or checking Claude's draft of one (TICKET-012,
+//! TICKET-023, TICKET-024) and `Retry with a note…` (RAIL-084), each up
+//! while the canvas's `rails` says so.
 
 use gpui::Focusable as _;
 use gpui::component::Sizable as _;
@@ -11,8 +12,8 @@ use gpui::{
     KeyDownEvent, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
     div, px,
 };
-use nodus_board::rails::TicketPatch;
 use nodus_board::rails::order::{self, Tickets};
+use nodus_board::rails::{NewTicket, TicketPatch};
 use nodus_domain::{BoardTicket, js, label};
 
 use super::canvas::BoardCanvas;
@@ -338,12 +339,14 @@ fn job_dialog(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
 
 // ---- the ticket card (TICKET-023, TICKET-024) -------------------------------------------
 
-/// TICKET-023: `Save`: the card's fields on the ticket; it closes once the
-/// core has them, and says why not when it refuses them.
+/// TICKET-023: `Save`: the card's fields on the ticket; TICKET-012: `Add
+/// ticket`: a ticket of them on the draft's rail. It closes once the core
+/// has them, and says why not when it refuses them.
 fn save_card(me: &WeakEntity<BoardCanvas>, state: &Entity<Option<CardUi>>, window: &mut Window, cx: &mut App) {
-    let Some((id, title, brief, checks, links, needs)) = state.read(cx).as_ref().filter(|c| !c.saving).map(|c| {
+    let Some((of, rail, title, brief, checks, links, needs)) = state.read(cx).as_ref().filter(|c| !c.saving).map(|c| {
         (
-            c.ticket.clone(),
+            c.of.clone(),
+            c.rail.clone(),
             c.title.clone(),
             c.brief.clone(),
             c.checks.clone(),
@@ -364,13 +367,8 @@ fn save_card(me: &WeakEntity<BoardCanvas>, state: &Entity<Option<CardUi>>, windo
         });
         return;
     }
-    let patch = TicketPatch {
-        title: Some(title),
-        brief: Some(brief),
-        done_when: Some(lines(&checks.read(cx).value())),
-        needs: Some(needs),
-        links: Some(links_of(&links.read(cx).value())),
-    };
+    let done_when = lines(&checks.read(cx).value());
+    let links = links_of(&links.read(cx).value());
     let Some(canvas) = me.upgrade() else { return };
     state.update(cx, |s, cx| {
         if let Some(s) = s {
@@ -379,8 +377,29 @@ fn save_card(me: &WeakEntity<BoardCanvas>, state: &Entity<Option<CardUi>>, windo
         }
         cx.notify();
     });
-    let task = canvas.update(cx, |c, cx| c.save_ticket(&id, patch, cx));
-    let (state, close) = (state.clone(), closer(me, |r| r.edit = None));
+    let task = match &of {
+        CardFor::Edit(id) => {
+            let patch = TicketPatch {
+                title: Some(title),
+                brief: Some(brief),
+                done_when: Some(done_when),
+                needs: Some(needs),
+                links: Some(links),
+            };
+            canvas.update(cx, |c, cx| c.save_ticket(id, patch, cx))
+        }
+        CardFor::Draft(_) => {
+            let new = NewTicket {
+                title: Some(title),
+                done_when,
+                needs,
+                links,
+                ..NewTicket::from_you(&brief)
+            };
+            canvas.update(cx, |c, cx| c.add_drafted_ticket(&rail, new, cx))
+        }
+    };
+    let (state, close) = (state.clone(), card_closer(me, &of));
     let window_handle = window.window_handle();
     cx.spawn(async move |cx| {
         let result = task.await;
@@ -398,8 +417,79 @@ fn save_card(me: &WeakEntity<BoardCanvas>, state: &Entity<Option<CardUi>>, windo
     .detach();
 }
 
+/// What the ticket card is up for: a ticket to edit (TICKET-023), or a
+/// draft of Claude's to check and add (TICKET-012).
+#[derive(Debug, Clone, PartialEq)]
+enum CardFor {
+    Edit(String),
+    Draft(u64),
+}
+
+/// Closes the ticket card, whichever it's up for.
+fn card_closer(me: &WeakEntity<BoardCanvas>, of: &CardFor) -> impl Fn(&mut Window, &mut App) + Clone + 'static {
+    closer(
+        me,
+        match of {
+            CardFor::Edit(_) => |r: &mut RailsUi| r.edit = None,
+            CardFor::Draft(_) => |r: &mut RailsUi| r.draft = None,
+        },
+    )
+}
+
+/// What the ticket card starts with.
+struct CardSeed {
+    of: CardFor,
+    /// The ticket's rail, or the draft's.
+    rail: String,
+    /// The ticket's id, so it isn't among its own needs.
+    own: Option<String>,
+    heading: String,
+    action: &'static str,
+    title: String,
+    brief: String,
+    done_when: Vec<String>,
+    links: Vec<String>,
+    needs: Vec<String>,
+    error: Option<String>,
+}
+
+impl CardSeed {
+    fn of(canvas: &BoardCanvas) -> Option<Self> {
+        if let Some(tk) = canvas.rails.edit.as_deref().and_then(|id| canvas.ticket(id)) {
+            return Some(Self {
+                of: CardFor::Edit(tk.id.clone()),
+                rail: tk.rail.clone(),
+                own: Some(tk.id.clone()),
+                heading: format!("Edit {}", tk.label()),
+                action: "Save",
+                title: tk.title.clone(),
+                brief: tk.brief.clone(),
+                done_when: tk.done_when.clone(),
+                links: tk.links.clone(),
+                needs: tk.needs.clone(),
+                error: None,
+            });
+        }
+        let d = canvas.rails.draft.as_ref()?;
+        Some(Self {
+            of: CardFor::Draft(d.key),
+            rail: d.rail.clone(),
+            own: None,
+            heading: d.heading(),
+            action: "Add ticket",
+            title: d.title.clone(),
+            brief: d.brief.clone(),
+            done_when: d.done_when.clone(),
+            links: d.links.clone(),
+            needs: Vec::new(),
+            error: d.error.clone(),
+        })
+    }
+}
+
 struct CardUi {
-    ticket: String,
+    of: CardFor,
+    rail: String,
     title: Entity<InputState>,
     brief: Entity<TextareaState>,
     checks: Entity<TextareaState>,
@@ -412,7 +502,7 @@ struct CardUi {
 
 fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, BoardCanvas>) -> Option<AnyElement> {
     let state = window.use_keyed_state(ElementId::Name("rail-ticket-card".into()), cx, |_, _| None::<CardUi>);
-    let Some(tk) = canvas.rails.edit.as_deref().and_then(|id| canvas.ticket(id)).cloned() else {
+    let Some(seed) = CardSeed::of(canvas) else {
         if state.read(cx).is_some() {
             state.update(cx, |s, _| *s = None);
         }
@@ -420,12 +510,12 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
     };
     let t = theme::tokens(cx);
     let me = cx.entity().downgrade();
-    if state.read(cx).as_ref().is_none_or(|c| c.ticket != tk.id) {
-        let title = new_input(&tk.title, "", false, window, cx);
-        let brief = new_textarea(&tk.brief, 6, window, cx);
-        let checks = new_textarea(&tk.done_when.join("\n"), 3, window, cx);
+    if state.read(cx).as_ref().is_none_or(|c| c.of != seed.of) {
+        let title = new_input(&seed.title, "", false, window, cx);
+        let brief = new_textarea(&seed.brief, 6, window, cx);
+        let checks = new_textarea(&seed.done_when.join("\n"), 3, window, cx);
         let links = new_input(
-            &tk.links.join(", "),
+            &seed.links.join(", "),
             "Spec IDs or files, like RAIL-061, src/export.rs",
             false,
             window,
@@ -457,16 +547,16 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
                 move |_, e: &InputEvent, window, cx| f(e, window, cx)
             }),
         ];
-        let needs = tk.needs.clone();
         state.update(cx, |s, _| {
             *s = Some(CardUi {
-                ticket: tk.id.clone(),
+                of: seed.of.clone(),
+                rail: seed.rail.clone(),
                 title,
                 brief,
                 checks,
                 links,
-                needs,
-                error: None,
+                needs: seed.needs.clone(),
+                error: seed.error.clone(),
                 saving: false,
                 _subs: subs,
             });
@@ -485,15 +575,14 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
         )
     };
     let handle = title.read(cx).focus_handle(cx);
-    crate::views::inputs::focus_once(
-        ElementId::Name(format!("rail-card-focus-{}", tk.id).into()),
-        &handle,
-        window,
-        cx,
-    );
+    let focus_key = match &seed.of {
+        CardFor::Edit(id) => format!("rail-card-focus-{id}"),
+        CardFor::Draft(key) => format!("rail-card-focus-draft-{key}"),
+    };
+    crate::views::inputs::focus_once(ElementId::Name(focus_key.into()), &handle, window, cx);
     let board = canvas.board()?;
     let tickets = Tickets::new(&board.tickets);
-    let close = closer(&me, |r| r.edit = None);
+    let close = card_closer(&me, &seed.of);
     let save = {
         let (me, state) = (me.clone(), state.clone());
         move |window: &mut Window, cx: &mut App| save_card(&me, &state, window, cx)
@@ -554,7 +643,7 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
         })
         .collect();
     let add_need = {
-        let (state, me, tk) = (state.clone(), me.clone(), tk.clone());
+        let (state, me, own, rail) = (state.clone(), me.clone(), seed.own.clone(), seed.rail.clone());
         div()
             .id("rail-card-need-add")
             .flex()
@@ -572,7 +661,7 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
             .child("Add…")
             .on_click(move |e, _, cx| {
                 let at = e.position();
-                let items = need_menu(&tk, &state, cx, &me);
+                let items = need_menu(own.as_deref(), &rail, &state, cx, &me);
                 if let Some(c) = me.upgrade() {
                     c.update(cx, |c, cx| c.open_menu(at, items, cx));
                 }
@@ -581,7 +670,7 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
 
     let content = keys(div().flex().flex_col().min_h_0(), save.clone(), close.clone())
         .max_h(px((f32::from(window.viewport_size().height) * 0.86).min(760.)))
-        .child(head(format!("Edit {}", tk.label()), &t))
+        .child(head(seed.heading.clone(), &t))
         .child(
             div()
                 .id("rail-card-body")
@@ -647,15 +736,17 @@ fn ticket_card(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, B
                         .child(one_line(&links, window, cx)),
                 ),
         )
-        .child(foot("rail-card", error, "Save", saving, close.clone(), save, &t));
+        .child(foot("rail-card", error, seed.action, saving, close.clone(), save, &t));
     let width = px(560.0_f32.min(f32::from(window.viewport_size().width) - 48.));
     Some(Modal::new(ElementId::Name("rail-card-modal".into()), width, close).render(content, window, cx))
 }
 
 /// TICKET-024: `Add…`: the board's other tickets, this rail's first, as
-/// `T-40 · <title>`; one that would make a loop is refused in the card.
+/// `T-40 · <title>`; one that would make a loop is refused in the card. A
+/// draft (`own` none) can't make one: nothing needs it yet.
 fn need_menu(
-    tk: &BoardTicket,
+    own: Option<&str>,
+    rail: &str,
     state: &Entity<Option<CardUi>>,
     cx: &App,
     me: &WeakEntity<BoardCanvas>,
@@ -667,13 +758,13 @@ fn need_menu(
     let mut others: Vec<&BoardTicket> = board
         .tickets
         .iter()
-        .filter(|o| o.id != tk.id && !have.contains(&o.id))
+        .filter(|o| Some(o.id.as_str()) != own && !have.contains(&o.id))
         .collect();
-    others.sort_by_key(|o| (o.rail != tk.rail, o.number));
+    others.sort_by_key(|o| (o.rail != rail, o.number));
     others
         .into_iter()
         .map(|o| {
-            let (state, need, me, id) = (state.clone(), o.id.clone(), me.clone(), tk.id.clone());
+            let (state, need, me, own) = (state.clone(), o.id.clone(), me.clone(), own.map(str::to_owned));
             MenuItem::Item {
                 label: format!("{} · {}", label(o.number), o.title).into(),
                 icon: None,
@@ -682,11 +773,12 @@ fn need_menu(
                 disabled: false,
                 on_select: std::rc::Rc::new(move |_, cx| {
                     let refused = me.upgrade().and_then(|c| {
+                        let id = own.as_deref()?;
                         let board = c.read(cx).board()?.clone();
                         let tickets = Tickets::new(&board.tickets);
                         let mut needs = state.read(cx).as_ref()?.needs.clone();
                         needs.push(need.clone());
-                        order::check_loops(&tickets, &id, &needs).err()
+                        order::check_loops(&tickets, id, &needs).err()
                     });
                     state.update(cx, |s, cx| {
                         if let Some(s) = s {
