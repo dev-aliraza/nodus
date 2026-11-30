@@ -9,10 +9,12 @@
 //! there, and nothing steps them.
 
 mod engine;
+#[expect(dead_code, reason = "the engine starts tickets in them next")]
+mod worktrees;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nodus_board::geometry::Point;
 use nodus_board::rails::{NOT_ON_SERVERS, NewTicket, RailPatch, TicketPatch};
@@ -44,6 +46,8 @@ pub(crate) struct Rails {
     step: tokio::sync::Mutex<()>,
     /// Boards waiting for a step, and whether a stepper is taking them.
     wanted: Mutex<(HashSet<String>, bool)>,
+    /// RAIL-073: when each project's repository was last fetched.
+    fetched: Mutex<HashMap<String, Instant>>,
 }
 
 /// RAIL-053: every board's rails, stepped every 5 s while the app is open.

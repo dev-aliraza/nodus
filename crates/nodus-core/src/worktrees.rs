@@ -28,6 +28,10 @@ impl Inner {
         {
             return None;
         }
+        // RAIL-074: a ticket's session goes into the worktree Nodus made it.
+        if node.worktree().is_some() {
+            return None;
+        }
         let folder = PathBuf::from(&project.repo_path);
         let root = worktree::git_root(&folder)?;
         let env = self.env().await;
@@ -149,7 +153,7 @@ impl Inner {
 
 /// Whether Claude Code trusts `folder` (SESS-218), from its `.claude.json`,
 /// for the folder as the project names it or as the disk does.
-async fn claude_trusts(env: &Env, folder: &Path, root: &Path) -> bool {
+pub(crate) async fn claude_trusts(env: &Env, folder: &Path, root: &Path) -> bool {
     let home = env.var("HOME").map(PathBuf::from).or_else(std::env::home_dir);
     let Some(config) = worktree::claude_config(env.var("CLAUDE_CONFIG_DIR"), home.as_deref()) else {
         return false;

@@ -3,7 +3,7 @@
 //! and starting what's ready.
 
 use nodus_board::BoardError;
-use nodus_domain::BoardTicket;
+use nodus_domain::{BoardTicket, TicketWorktree};
 
 use crate::Nodus;
 
@@ -33,10 +33,26 @@ impl Nodus {
                 rest = Some(queue);
             }
         }
+        // RAIL-071: with the card's worktree, its pull request going into
+        // the repository's base.
+        let project = self.inner.store.read(|state| state.project(project_id).cloned())?;
+        let worktree = match self
+            .inner
+            .board
+            .read_node(project_id, session_id)
+            .and_then(|n| n.worktree())
+        {
+            Some(own) => self.inner.base_branch(&project).await.map(|base| TicketWorktree {
+                path: own.path,
+                branch: own.branch,
+                base,
+            }),
+            None => None,
+        };
         let ticket = self
             .inner
             .board
-            .take_session(project_id, rail_id, session_id, &step, None)?;
+            .take_session(project_id, rail_id, session_id, &step, worktree)?;
         if let Some(rest) = rest
             && let Err(err) = self.sessions().set_queue(session_id, rest).await
         {
