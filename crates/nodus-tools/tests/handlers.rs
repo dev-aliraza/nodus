@@ -1,6 +1,6 @@
 //! The handlers ipc.ts gives the board tools, on a real store and board with
 //! fake session processes (TOOL-026 to TOOL-039), and the drawing tools
-//! added since (TOOL-101 to TOOL-110).
+//! added since (TOOL-101 to TOOL-115).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,8 +10,9 @@ use nodus_board::geometry::{GAP, intersects};
 use nodus_board::notes::NotePatch;
 use nodus_board::{Board, BoardSessions, BoxFuture as BoardFuture};
 use nodus_domain::{
-    BoardLink, BoardNode, BoardNote, BoardShape, BoardView, Event, EventSink, FolderColor, InkColor, LinkEnd, Project,
-    RecordingSink, Rect, SessionCard, SessionStatus, SessionUsage, ShapeKind,
+    BoardLink, BoardNode, BoardNote, BoardShape, BoardView, Event, EventSink, FolderColor, InkColor, LinkEnd, LinkHead,
+    LinkLabel, LinkRoute, Project, RecordingSink, Rect, SessionCard, SessionStatus, SessionUsage, ShapeEdge, ShapeFill,
+    ShapeKind, ShapeStyle, TextSize,
 };
 use nodus_store::Store;
 use nodus_tools::{
@@ -861,7 +862,7 @@ async fn refuses_a_drawing_it_cant_make_and_draws_none_of_it() {
         (json!({ "shapes": "box" }), "shapes must be a list"),
         (
             json!({ "shapes": [{ "kind": "star" }] }),
-            "shapes[0]: kind must be rect, ellipse, diamond, text or image",
+            "shapes[0]: kind must be rect, ellipse, diamond, cylinder, parallelogram, hexagon, text or image",
         ),
         (
             json!({ "shapes": [{ "kind": "rect" }, { "kind": "image" }] }),
@@ -914,7 +915,60 @@ async fn refuses_a_drawing_it_cant_make_and_draws_none_of_it() {
         // Emoji stickers were taken out (SHAPE-005).
         (
             json!({ "shapes": [{ "kind": "sticker", "text": "👍" }] }),
-            "shapes[0]: kind must be rect, ellipse, diamond, text or image",
+            "shapes[0]: kind must be rect, ellipse, diamond, cylinder, parallelogram, hexagon, text or image",
+        ),
+        // TOOL-115: styles, and what a shape of each kind takes.
+        (
+            json!({ "shapes": [{ "kind": "rect", "fill": "solid" }] }),
+            "shapes[0]: fill must be soft or none",
+        ),
+        (
+            json!({ "shapes": [{ "kind": "hexagon", "edge": "dotted" }] }),
+            "shapes[0]: edge must be solid, dashed or none",
+        ),
+        (
+            json!({ "shapes": [{ "kind": "cylinder", "text_size": "xl" }] }),
+            "shapes[0]: text_size must be s, m or l",
+        ),
+        (
+            json!({ "shapes": [{ "kind": "parallelogram", "bold": "yes" }] }),
+            "shapes[0]: bold must be true or false",
+        ),
+        (
+            json!({ "shapes": [{ "kind": "text", "text": "Hi", "text_size": "l", "edge": "none" }] }),
+            "shapes[0]: a text shape takes no edge",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "route": "zigzag" }] }),
+            "links[0]: route must be curved, elbow or straight",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "end": "diamond" }] }),
+            "links[0]: end must be none, arrow, open, dot or bar",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "dashed": 1 }] }),
+            "links[0]: dashed must be true or false",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "labels": "reads" }] }),
+            "links[0]: labels must be a list of {\"text\": …, \"at\": …}",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "labels": ["reads"] }] }),
+            "links[0]: labels[0] must be an object",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "labels": [{ "text": "a" }, { "text": " ", "at": 0.5 }] }] }),
+            "links[0]: labels[1] needs some text",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "labels": [{ "text": "a", "at": 1.5 }] }] }),
+            "links[0]: labels[0]: at must be between 0 and 1",
+        ),
+        (
+            json!({ "links": [{ "from": "self", "to": "s2", "label": "x", "labels": vec![json!({ "text": "a" }); 12] }] }),
+            "links[0]: a link holds at most 12 labels",
         ),
         (
             json!({ "shapes": [{ "kind": "rect", "color": "yellow" }] }),
@@ -1009,6 +1063,7 @@ async fn lists_the_board_and_says_in_words_what_this_sessions_card_is_linked_to(
             label: String::new(),
             by: None,
             created_at: 1.0,
+            style: Default::default(),
             extra: Default::default(),
         };
         board.links.insert("hidden".into(), hidden);
@@ -1175,7 +1230,10 @@ async fn changes_shapes_and_links_and_moves_cards_notes_and_views_as_dragging_wo
             json!({ "items": [{ "id": "nope", "x": 0 }] }),
             "items[0]: there’s nothing with the id “nope” on this board; list_board lists what’s there".to_owned(),
         ),
-        (json!({ "items": [{ "id": a }] }), "items[0]: nothing to change; give x, y, w, h, text or color".to_owned()),
+        (
+            json!({ "items": [{ "id": a }] }),
+            "items[0]: nothing to change; give x, y, w, h, text, color, kind, fill, edge, text_size or bold".to_owned(),
+        ),
         (json!({ "items": [{ "x": 1 }] }), "items[0]: id is required".to_owned()),
         (
             json!({ "items": [{ "id": words, "text": "" }] }),
@@ -1198,6 +1256,304 @@ async fn changes_shapes_and_links_and_moves_cards_notes_and_views_as_dragging_wo
         assert_eq!(err(f.handlers.update_drawing("p1", "s1", &args)), message, "{args}");
     }
     assert_eq!(f.shape(&a).unwrap().x, 10.0);
+    assert!(f.events.take().is_empty());
+}
+
+fn label(text: &str, at: f64) -> LinkLabel {
+    LinkLabel { text: text.into(), at }
+}
+
+#[tokio::test]
+async fn draws_databases_inputs_and_hexagons_in_their_styles_and_links_with_routes_heads_and_labels() {
+    // TOOL-115
+    let f = Fixture::new();
+    f.furnish();
+    let drawn = f
+        .handlers
+        .draw_on_board(
+            "p1",
+            "s1",
+            &json!({
+                "shapes": [
+                    { "key": "db", "kind": "cylinder", "text": "Orders", "fill": "none", "edge": "dashed", "text_size": "l", "bold": false },
+                    { "key": "io", "kind": "parallelogram", "text": "CSV in", "fill": "soft", "edge": "solid", "text_size": "m", "bold": true },
+                    { "key": "hex", "kind": "hexagon", "text": "Prepare" },
+                    { "key": "note", "kind": "text", "text": "Nightly", "text_size": "s", "bold": false }
+                ],
+                "links": [
+                    {
+                        "from": "io", "to": "db", "route": "elbow", "start": "dot", "end": "open", "dashed": true,
+                        "label": "writes", "labels": [{ "text": "1", "at": 0.1 }, { "text": " n " }]
+                    },
+                    { "from": "hex", "to": "io", "labels": [{ "text": "a" }, { "text": "b" }] },
+                    { "from": "self", "to": "db", "route": "straight", "start": "bar", "end": "none", "label": "reads" },
+                    { "from": "db", "to": "hex" }
+                ]
+            }),
+        )
+        .unwrap();
+    let shape = |name: &str| f.shape(drawn["shapes"][name].as_str().unwrap()).unwrap();
+    let (db, io, hex, note) = (shape("db"), shape("io"), shape("hex"), shape("note"));
+    // TOOL-104: each kind's own size.
+    assert_eq!((db.kind, db.w, db.h), (ShapeKind::Cylinder, 150.0, 100.0));
+    assert_eq!((io.kind, io.w, io.h), (ShapeKind::Parallelogram, 180.0, 90.0));
+    assert_eq!((hex.kind, hex.w, hex.h), (ShapeKind::Hexagon, 180.0, 90.0));
+    assert_eq!(
+        db.style,
+        ShapeStyle {
+            fill: Some(ShapeFill::None),
+            edge: Some(ShapeEdge::Dashed),
+            text_size: Some(TextSize::Large),
+            bold: Some(false)
+        }
+    );
+    // The usual values aren't kept.
+    assert_eq!(io.style, ShapeStyle::default());
+    assert_eq!(
+        note.style,
+        ShapeStyle {
+            text_size: Some(TextSize::Small),
+            bold: Some(false),
+            ..ShapeStyle::default()
+        }
+    );
+
+    let links: Vec<BoardLink> = ids(&drawn["links"]).iter().map(|id| f.link(id).unwrap()).collect();
+    let writes = &links[0];
+    assert_eq!(
+        (
+            writes.route(),
+            writes.start_head(),
+            writes.end_head(),
+            writes.style.dashed
+        ),
+        (LinkRoute::Elbow, LinkHead::Dot, LinkHead::Open, true)
+    );
+    // label goes first; the labels without at are spread evenly along it.
+    assert_eq!(
+        writes.labels(),
+        [label("writes", 0.25), label("1", 0.1), label("n", 0.75)]
+    );
+    assert_eq!(writes.label, "writes");
+    assert_eq!(links[1].labels(), [label("a", 0.333), label("b", 0.667)]);
+    // Curved, with an arrow at its end, unless it says otherwise.
+    let plain = &links[3];
+    assert_eq!(
+        (plain.route(), plain.start_head(), plain.end_head(), plain.style.dashed),
+        (LinkRoute::Curved, LinkHead::None, LinkHead::Arrow, false)
+    );
+    assert_eq!(plain.style, Default::default());
+
+    // list_board says what isn't the usual.
+    let listed = f.handlers.list_board("p1", "s1").unwrap();
+    let listed_shape = |id: &str| {
+        listed["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        listed_shape(&db.id),
+        json!({
+            "id": db.id, "kind": "cylinder", "text": "Orders", "color": "graphite",
+            "fill": "none", "edge": "dashed", "text_size": "l", "bold": false,
+            "x": db.x, "y": db.y, "w": 150.0, "h": 100.0, "yours": true
+        })
+    );
+    assert_eq!(
+        listed_shape(&io.id),
+        json!({
+            "id": io.id, "kind": "parallelogram", "text": "CSV in", "color": "graphite",
+            "x": io.x, "y": io.y, "w": 180.0, "h": 90.0, "yours": true
+        })
+    );
+    assert_eq!(listed_shape(&note.id)["text_size"], "s");
+    let listed_links = listed["links"].as_array().unwrap();
+    assert_eq!(
+        listed_links[0],
+        json!({
+            "id": writes.id,
+            "from": { "id": io.id, "kind": "shape", "name": "CSV in" },
+            "to": { "id": db.id, "kind": "shape", "name": "Orders" },
+            "label": "writes",
+            "labels": [{ "text": "writes", "at": 0.25 }, { "text": "1", "at": 0.1 }, { "text": "n", "at": 0.75 }],
+            "color": "graphite",
+            "route": "elbow",
+            "start": "dot",
+            "end": "open",
+            "dashed": true,
+            "yours": true
+        })
+    );
+    assert_eq!(
+        listed_links[2],
+        json!({
+            "id": links[2].id,
+            "from": { "id": "s1", "kind": "card", "name": "New session" },
+            "to": { "id": db.id, "kind": "shape", "name": "Orders" },
+            "label": "reads",
+            "color": "graphite",
+            "route": "straight",
+            "start": "bar",
+            "end": "none",
+            "yours": true
+        })
+    );
+    assert_eq!(
+        listed_links[3],
+        json!({
+            "id": plain.id,
+            "from": { "id": db.id, "kind": "shape", "name": "Orders" },
+            "to": { "id": hex.id, "kind": "shape", "name": "Prepare" },
+            "color": "graphite",
+            "yours": true
+        })
+    );
+    assert_eq!(
+        listed["linked_to_this_session"],
+        json!(["→ shape “Orders” (label: reads)"])
+    );
+}
+
+#[tokio::test]
+async fn changes_a_shapes_kind_and_style_and_a_links_route_heads_and_labels() {
+    // TOOL-115
+    let f = Fixture::new();
+    f.furnish();
+    let drawn = f
+        .handlers
+        .draw_on_board(
+            "p1",
+            "s1",
+            &json!({
+                "shapes": [{ "key": "a", "kind": "rect", "text": "API" }, { "key": "s", "kind": "text", "text": "Ship it" }],
+                "links": [{ "from": "a", "to": "self", "labels": [{ "text": "calls", "at": 0.2 }, { "text": "async", "at": 0.8 }] }]
+            }),
+        )
+        .unwrap();
+    let (a, words) = (
+        drawn["shapes"]["a"].as_str().unwrap().to_owned(),
+        drawn["shapes"]["s"].as_str().unwrap().to_owned(),
+    );
+    let link = ids(&drawn["links"])[0].clone();
+    let update = |args: Value| f.handlers.update_drawing("p1", "s1", &args);
+
+    let updated = update(json!({
+        "items": [
+            { "id": a, "kind": "cylinder", "fill": "none", "bold": false },
+            { "id": a, "edge": "dashed", "text_size": "l" },
+            { "id": words, "kind": "text", "text_size": "l" }
+        ],
+        "links": [{ "id": link, "label": "invokes", "route": "elbow", "start": "arrow", "end": "dot", "dashed": true }]
+    }))
+    .unwrap();
+    assert_eq!(updated, json!({ "updated": [a, words, link] }));
+    let shape = f.shape(&a).unwrap();
+    assert_eq!(
+        (shape.kind, shape.style),
+        (
+            ShapeKind::Cylinder,
+            ShapeStyle {
+                fill: Some(ShapeFill::None),
+                edge: Some(ShapeEdge::Dashed),
+                text_size: Some(TextSize::Large),
+                bold: Some(false)
+            }
+        )
+    );
+    // Its box and words stay.
+    assert_eq!((shape.w, shape.h, shape.text.as_str()), (180.0, 90.0, "API"));
+    assert_eq!(f.shape(&words).unwrap().style.text_size, Some(TextSize::Large));
+    let changed = f.link(&link).unwrap();
+    // label changes the first label only, where it is.
+    assert_eq!(changed.labels(), [label("invokes", 0.2), label("async", 0.8)]);
+    assert_eq!(
+        (
+            changed.route(),
+            changed.start_head(),
+            changed.end_head(),
+            changed.style.dashed
+        ),
+        (LinkRoute::Elbow, LinkHead::Arrow, LinkHead::Dot, true)
+    );
+
+    // Back to the usual, which isn't kept; an empty label takes the first
+    // one off and leaves the rest.
+    update(json!({
+        "items": [{ "id": a, "fill": "soft", "edge": "solid", "text_size": "m", "bold": true }],
+        "links": [{ "id": link, "route": "curved", "start": "none", "end": "arrow", "dashed": false, "label": "" }]
+    }))
+    .unwrap();
+    assert_eq!(f.shape(&a).unwrap().style, ShapeStyle::default());
+    let changed = f.link(&link).unwrap();
+    assert_eq!(changed.labels(), [label("async", 0.8)]);
+    assert_eq!(
+        (
+            changed.style.route,
+            changed.style.start_head,
+            changed.style.end_head,
+            changed.style.dashed
+        ),
+        (None, None, None, false)
+    );
+    // labels replace them all, label first; an empty list takes them off.
+    update(json!({ "links": [{ "id": link, "label": "first", "labels": [{ "text": "second" }] }] })).unwrap();
+    assert_eq!(
+        f.link(&link).unwrap().labels(),
+        [label("first", 0.333), label("second", 0.667)]
+    );
+    update(json!({ "links": [{ "id": link, "labels": [] }] })).unwrap();
+    let cleared = f.link(&link).unwrap();
+    assert!(cleared.labels().is_empty() && cleared.label.is_empty());
+    // A label on a link with none goes at its middle.
+    update(json!({ "links": [{ "id": link, "label": "again" }] })).unwrap();
+    assert_eq!(f.link(&link).unwrap().labels(), [label("again", 0.5)]);
+    f.events.take();
+
+    let body_kinds = "kind must be rect, ellipse, diamond, cylinder, parallelogram or hexagon";
+    let cases = [
+        (
+            json!({ "items": [{ "id": words, "kind": "rect" }] }),
+            "items[0]: a text shape’s kind can’t change; erase it and draw another".to_owned(),
+        ),
+        (json!({ "items": [{ "id": a, "kind": "text" }] }), format!("items[0]: {body_kinds}")),
+        (json!({ "items": [{ "id": a, "kind": "star" }] }), format!("items[0]: {body_kinds}")),
+        (
+            json!({ "items": [{ "id": words, "fill": "none" }] }),
+            "items[0]: a text shape takes no fill".to_owned(),
+        ),
+        (
+            json!({ "items": [{ "id": a, "edge": "thick" }] }),
+            "items[0]: edge must be solid, dashed or none".to_owned(),
+        ),
+        (
+            json!({ "items": [{ "id": "s2", "fill": "none" }] }),
+            "items[0]: “s2” is a card, which update_drawing only moves, so it takes x and y but not fill".to_owned(),
+        ),
+        (
+            json!({ "items": [{ "id": "n1", "kind": "rect" }] }),
+            "items[0]: “n1” is a note, which update_drawing only moves, so it takes x and y but not kind; update_note changes its text and colour".to_owned(),
+        ),
+        (
+            json!({ "links": [{ "id": link }] }),
+            "links[0]: nothing to change; give label, labels, color, from, to, route, start, end or dashed".to_owned(),
+        ),
+        (
+            json!({ "links": [{ "id": link, "start": "circle" }] }),
+            "links[0]: start must be none, arrow, open, dot or bar".to_owned(),
+        ),
+        (
+            json!({ "links": [{ "id": link, "labels": [{ "text": "x", "at": -1 }] }] }),
+            "links[0]: labels[0]: at must be between 0 and 1".to_owned(),
+        ),
+    ];
+    for (args, message) in cases {
+        assert_eq!(err(update(args.clone())), message, "{args}");
+    }
+    assert_eq!(f.shape(&a).unwrap().kind, ShapeKind::Cylinder);
     assert!(f.events.take().is_empty());
 }
 
@@ -1386,6 +1742,24 @@ async fn puts_up_a_picture_from_a_file_at_its_own_proportions() {
     );
     assert!(failed.is_err());
     assert_eq!(f.pictures_kept(), 2);
+
+    // TOOL-115: a picture has no style, and keeps its kind.
+    assert_eq!(
+        err(f.handlers.draw_on_board(
+            "p1",
+            "s1",
+            &json!({ "shapes": [{ "kind": "image", "path": wide, "edge": "none" }] })
+        )),
+        "shapes[0]: a picture takes no edge"
+    );
+    assert_eq!(f.pictures_kept(), 2);
+    let shot = drawn["shapes"]["shot"].as_str().unwrap();
+    assert_eq!(
+        err(f
+            .handlers
+            .update_drawing("p1", "s1", &json!({ "items": [{ "id": shot, "kind": "rect" }] }))),
+        "items[0]: a picture’s kind can’t change; erase it and draw another"
+    );
 }
 
 #[tokio::test]
@@ -1571,4 +1945,55 @@ async fn looks_at_the_board_as_a_picture_tagging_what_is_on_it() {
     for (args, message) in cases {
         assert_eq!(err(f.handlers.look_at_board("p1", "s1", &args)), message, "{args}");
     }
+}
+
+#[tokio::test]
+async fn looks_at_shapes_of_every_kind_and_style_and_links_with_their_heads_and_labels() {
+    // TOOL-115
+    let f = Fixture::new();
+    let mut shapes = Vec::new();
+    for (i, kind) in ["rect", "ellipse", "diamond", "cylinder", "parallelogram", "hexagon"]
+        .into_iter()
+        .enumerate()
+    {
+        let x = i * 220;
+        shapes.push(json!({ "key": kind, "kind": kind, "text": kind, "x": x, "y": 0 }));
+        shapes.push(json!({
+            "kind": kind, "text": "light", "x": x, "y": 160,
+            "fill": "none", "edge": "dashed", "text_size": "s", "bold": false
+        }));
+        shapes.push(json!({ "kind": kind, "text": "big", "x": x, "y": 320, "edge": "none", "text_size": "l" }));
+    }
+    shapes.push(json!({ "kind": "text", "text": "Big words", "text_size": "l", "x": 0, "y": 480 }));
+    let drawn = f
+        .handlers
+        .draw_on_board(
+            "p1",
+            "s1",
+            &json!({
+                "at": { "x": 0, "y": 600 },
+                "shapes": shapes,
+                "links": [
+                    { "from": "rect", "to": "ellipse", "labels": [{ "text": "one" }, { "text": "two" }] },
+                    { "from": "ellipse", "to": "diamond", "route": "elbow", "start": "open", "end": "dot", "dashed": true },
+                    { "from": "diamond", "to": "cylinder", "route": "straight", "start": "bar", "end": "none", "label": "reads" },
+                    { "from": "cylinder", "to": "parallelogram", "start": "arrow" }
+                ]
+            }),
+        )
+        .unwrap();
+    let look = f
+        .handlers
+        .look_at_board("p1", "s1", &json!({ "area": drawn["area"] }))
+        .unwrap();
+    assert!(look.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let tags = look.key["tags"].as_object().unwrap();
+    assert_eq!(tags.keys().filter(|t| t.starts_with('s')).count(), 19);
+    // A link's tag is named by its first label.
+    let links = ids(&drawn["links"]);
+    let named = |id: &str| tags.values().find(|t| t["id"] == id).map(|t| t.get("name").cloned());
+    assert_eq!(named(&links[0]), Some(Some(json!("one"))));
+    assert_eq!(named(&links[1]), Some(None));
+    assert_eq!(named(&links[2]), Some(Some(json!("reads"))));
+    assert!(named(&links[3]).is_some());
 }

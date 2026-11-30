@@ -75,10 +75,13 @@ const TOOLS: [(InkTool, &str, Option<&str>); 9] = [
 ];
 
 /// The shapes the Shape tool draws, in the picker's order.
-pub const SHAPE_KINDS: [(ShapeKind, &str); 3] = [
+pub const SHAPE_KINDS: [(ShapeKind, &str); 6] = [
     (ShapeKind::Rect, "Rectangle"),
     (ShapeKind::Ellipse, "Ellipse"),
     (ShapeKind::Diamond, "Diamond"),
+    (ShapeKind::Cylinder, "Database"),
+    (ShapeKind::Parallelogram, "Input / output"),
+    (ShapeKind::Hexagon, "Hexagon"),
 ];
 
 /// INKUI-002, INKUI-027, BUBBLE-001, BUBBLE-040, SHAPE-002: the board's
@@ -187,6 +190,24 @@ enum InkGesture {
         target: Option<String>,
         zoom: f64,
     },
+    /// A link drawn from a thing's edge dot (SHAPE-062): let go where it
+    /// was pressed, a click (SHAPE-061).
+    Edge {
+        from: String,
+        side: nodus_board::routes::Side,
+        start: Pt,
+        end: Pt,
+        target: Option<String>,
+        moved: bool,
+    },
+    /// One of a link's labels being taken along it.
+    LabelMove {
+        id: String,
+        index: usize,
+        at: f64,
+        start: Pt,
+        moved: bool,
+    },
     /// The selected link's end being taken somewhere else (LINK-014).
     Reattach {
         id: String,
@@ -246,6 +267,14 @@ pub(crate) struct Ink {
     hover: bool,
     /// The pointer tool is over a link (LINK-012).
     hover_link: bool,
+    /// The thing whose edge dots show, and the dot under the pointer
+    /// (SHAPE-060).
+    pub(crate) edge: Option<String>,
+    pub(crate) edge_dot: Option<nodus_board::routes::Side>,
+    /// The menu of shapes out for a card, note or view (SHAPE-063).
+    pub(crate) menu: Option<edges::ShapeMenu>,
+    /// The selection bar's pop-out (SHAPE-070, LINK-030).
+    pub(crate) bar_pop: Option<toolbar::BarPop>,
     /// The colour button and its palette, for the outside press.
     color_area: Vec<Bounds<Pixels>>,
     /// The picker, for the outside press.
@@ -255,9 +284,12 @@ pub(crate) struct Ink {
     label_key: u64,
 }
 
-/// A link's label being written, at the link's middle.
+/// A link's label being written: one of its labels (`index`), or a new
+/// one after them, `at` (0…1) of the way along it.
 pub(crate) struct LinkLabelDraft {
     id: String,
+    index: usize,
+    at: f64,
     input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -329,10 +361,13 @@ fn measurer(window: &Window) -> impl Fn(&str, f64) -> f64 + use<> {
 pub(crate) mod cursor;
 mod dock;
 mod draw;
+// Making things from an edge (SHAPE-060…SHAPE-066).
+pub(crate) mod edges;
 mod input;
 mod links;
 mod ops;
+// The bar over the selected shape or link (SHAPE-070, LINK-030).
+mod toolbar;
 // What views draw over their live pages (spec 04, D3).
 mod overlay;
-pub(crate) use links::shape_path;
 pub use overlay::{InkMark, InkScene};

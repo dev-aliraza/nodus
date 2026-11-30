@@ -316,6 +316,28 @@ impl BoardActions {
         self.with(cx, BoardCanvas::show_coordinator);
     }
 
+    /// SHAPE-050: a shape's words need it `h` tall. It's drawn first, so the
+    /// board hears it after the frame.
+    pub fn fit_shape(&self, shape_id: &str, h: f64, cx: &mut App) {
+        let (id, canvas) = (shape_id.to_owned(), self.canvas.clone());
+        cx.defer(move |cx| {
+            if let Some(canvas) = canvas.upgrade() {
+                canvas.update(cx, |c, cx| c.fit_shape(&id, h, cx));
+            }
+        });
+    }
+
+    /// SHAPE-064: a new shape from a side of this one, after the words
+    /// written in it are put in.
+    pub fn edge_add(&self, shape_id: &str, side: nodus_board::routes::Side, cx: &mut App) {
+        let (id, canvas) = (shape_id.to_owned(), self.canvas.clone());
+        cx.defer(move |cx| {
+            if let Some(canvas) = canvas.upgrade() {
+                canvas.update(cx, |c, cx| c.edge_add(&id, side, cx));
+            }
+        });
+    }
+
     /// Puts words in a shape (SHAPE-012).
     pub fn edit_shape(&self, shape_id: &str, text: &str, cx: &mut App) {
         let (id, text) = (shape_id.to_owned(), text.to_owned());

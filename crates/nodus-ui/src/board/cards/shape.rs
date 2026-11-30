@@ -1,8 +1,9 @@
 //! Shapes on the board (spec 14, SHAPE-001, SHAPE-012…SHAPE-016): a
-//! rectangle, ellipse or diamond filled with its colour's tint and edged
-//! in its tone, words centred in it; words on their own; a picture.
-//! Selected, a shape shows an accent ring and resizes from its edges; a
-//! double-click writes in it.
+//! rectangle, ellipse, diamond, database, input/output or hexagon filled
+//! with its colour's tint and edged in its tone, words centred in it; words
+//! on their own; a picture. Selected, a shape shows an accent ring and
+//! resizes from its edges; a double-click writes in it. A shape grows with
+//! its words (SHAPE-050).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,27 +13,133 @@ use gpui::component::input::{InputEvent, Position, Textarea, TextareaState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, CursorStyle, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathBuilder, PathStyle, Rgba, StatefulInteractiveElement,
-    Styled, StyledImage as _, Subscription, Window, canvas, div, img, point, px,
+    KeyBinding, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathBuilder, PathStyle, Pixels, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, TextRun, Window, actions, canvas,
+    div, img, point, px,
 };
 use lyon::tessellation::{LineCap, LineJoin, StrokeOptions};
-use nodus_domain::ShapeKind;
+use nodus_board::geometry::Point;
+use nodus_board::routes::Side;
+use nodus_board::shapes::{fitted_height, outline, words_box};
+use nodus_domain::{BoardShape, Rect, ShapeEdge, ShapeFill, ShapeKind, TextSize};
 
 use super::note::WithCaret;
 use super::resize::{Handles, resize_zones};
 use super::{BoardEnv, Resized, anim};
 use crate::board::nodes::ShapeNode;
-use crate::board::overlays::ink::{shape_path, shape_tone};
+use crate::board::overlays::ink::shape_tone;
 use crate::board::shapes;
 use crate::theme::{self, fonts, motion};
 
 /// The smallest a shape resizes to, in board units.
 pub const SHAPE_MIN: f32 = 16.0;
-/// Words in a shape: 15 units on lines of 21; on their own, 18 on 24.
-const TEXT: (f32, f32) = (15.0, 21.0);
-const WORDS: (f32, f32) = (18.0, 24.0);
-/// How far words keep in from a box's edges.
-const INSET: f32 = 12.0;
+
+/// Going on to a new shape on a side (SHAPE-064).
+type NextShape = Rc<dyn Fn(Side, &mut Window, &mut App)>;
+
+actions!(shape_text, [NextLeft, NextRight, NextUp, NextDown]);
+
+/// A shape's field's key context: ⌥ and the arrows go on to a new shape
+/// there, over the field's own moves by word (SHAPE-064).
+const KEY_CONTEXT: &str = "ShapeText";
+
+pub fn bind_keys(cx: &mut App) {
+    let field = Some("ShapeText > Input");
+    cx.bind_keys([
+        KeyBinding::new("alt-left", NextLeft, field),
+        KeyBinding::new("alt-right", NextRight, field),
+        KeyBinding::new("alt-up", NextUp, field),
+        KeyBinding::new("alt-down", NextDown, field),
+    ]);
+}
+
+/// A shape's words: their size and line, by its text size; words on their
+/// own are bigger (SHAPE-012, SHAPE-051).
+pub fn words_size(shape: &BoardShape) -> (f32, f32) {
+    let text = shape.kind == ShapeKind::Text;
+    match (shape.style.text_size(), text) {
+        (TextSize::Small, false) => (13.0, 18.0),
+        (TextSize::Medium, false) => (15.0, 21.0),
+        (TextSize::Large, false) => (20.0, 27.0),
+        (TextSize::Small, true) => (14.0, 19.0),
+        (TextSize::Medium, true) => (18.0, 24.0),
+        (TextSize::Large, true) => (24.0, 31.0),
+    }
+}
+
+/// A shape's words' weight: semibold unless it's set plain.
+pub fn words_weight(shape: &BoardShape) -> FontWeight {
+    if shape.style.bold() {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::NORMAL
+    }
+}
+
+/// How tall words are when wrapped `w` wide, in board units.
+fn words_height(text: &str, (size, line): (f32, f32), weight: FontWeight, w: f32, window: &Window) -> f32 {
+    let text = if text.is_empty() { " " } else { text };
+    let run = TextRun {
+        len: text.len(),
+        font: gpui::Font {
+            weight,
+            ..gpui::font(fonts::UI)
+        },
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let rows = window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_owned()),
+            px(size),
+            &[run],
+            Some(px(w.max(1.0))),
+            None,
+        )
+        .map_or(1, |lines| {
+            lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum::<usize>()
+        });
+    rows.max(1) as f32 * line
+}
+
+/// SHAPE-050: a shape is as tall as its words need, never less than it was
+/// made; the board grows it about its middle.
+fn fit(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, text: &str, window: &Window, cx: &mut App) {
+    let shape = node.shape;
+    if shape.kind == ShapeKind::Image {
+        return;
+    }
+    let (w, h) = (node.node.size.width, node.node.size.height);
+    let room = words_box(
+        shape.kind,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: f64::from(w),
+            h: f64::from(h),
+        },
+    );
+    let words = words_height(text, words_size(shape), words_weight(shape), room.w as f32, window);
+    let need = fitted_height(shape.kind, shape.h, f64::from(words));
+    if (need - f64::from(h)).abs() > 0.5 {
+        env.actions.fit_shape(&shape.id, need, cx);
+    }
+}
+
+/// Strokes or fills a closed outline, in a canvas's bounds.
+fn outline_path(line: &[Point], at: &dyn Fn(Point) -> gpui::Point<Pixels>, mut path: PathBuilder) -> PathBuilder {
+    let mut pts = line.iter();
+    if let Some(&first) = pts.next() {
+        path.move_to(at(first));
+        for &q in pts {
+            path.line_to(at(q));
+        }
+    }
+    path
+}
 
 /// A shape node.
 pub fn render(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -48,59 +155,82 @@ pub fn render(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, window: &mut Window, cx:
     // the words; words on their own typed; a picture coming into focus.
     let drawing = node.drawing.filter(|_| !editing);
     let body: AnyElement = match shape.kind {
-        ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Diamond => {
+        ShapeKind::Rect
+        | ShapeKind::Ellipse
+        | ShapeKind::Diamond
+        | ShapeKind::Cylinder
+        | ShapeKind::Parallelogram
+        | ShapeKind::Hexagon => {
             let kind = shape.kind;
             let share = drawing.map(shapes::drawn_share);
             let mut fill = tint;
+            if shape.style.fill() == ShapeFill::None {
+                fill.a = 0.0;
+            }
             if let Some((_, f, _)) = share {
                 fill.a *= f;
             }
             let stroke = z.f(2.0);
+            let line_style = shape.style.edge();
             let frame = canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
                     let o = bounds.origin;
-                    let r = nodus_domain::Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: f64::from(f32::from(bounds.size.width)),
-                        h: f64::from(f32::from(bounds.size.height)),
-                    };
-                    let at = |p: [f64; 2]| point(o.x + px(p[0] as f32), o.y + px(p[1] as f32));
+                    let bw = f64::from(f32::from(bounds.size.width));
+                    let bh = f64::from(f32::from(bounds.size.height));
+                    let at = |p: Point| point(o.x + px(p.x as f32), o.y + px(p.y as f32));
                     if fill.a > 0.0 {
-                        let mut body = PathBuilder::fill();
-                        shape_path(&mut body, kind, r, &at);
-                        if let Ok(body) = body.build() {
+                        let (body, _) = outline(
+                            kind,
+                            Rect {
+                                x: 0.0,
+                                y: 0.0,
+                                w: bw,
+                                h: bh,
+                            },
+                        );
+                        if let Ok(body) = outline_path(&body, &at, PathBuilder::fill()).build() {
                             window.paint_path(body, fill);
                         }
                     }
+                    if line_style == ShapeEdge::None {
+                        return;
+                    }
                     // The outline inside the box, so its edge is the box's.
                     let half = f64::from(stroke) / 2.0;
-                    let inner = nodus_domain::Rect {
+                    let inner = Rect {
                         x: half,
                         y: half,
-                        w: (r.w - 2.0 * half).max(0.0),
-                        h: (r.h - 2.0 * half).max(0.0),
+                        w: (bw - 2.0 * half).max(0.0),
+                        h: (bh - 2.0 * half).max(0.0),
                     };
+                    let (line, lid) = outline(kind, inner);
                     let options = StrokeOptions::default()
                         .with_line_width(stroke)
                         .with_line_join(LineJoin::Round)
                         .with_line_cap(LineCap::Round);
-                    let mut line = PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(options));
+                    let builder = || {
+                        let b = PathBuilder::stroke(px(stroke)).with_style(PathStyle::Stroke(options));
+                        if line_style == ShapeEdge::Dashed {
+                            b.dash_array(&[px(stroke * 3.0), px(stroke * 2.5)])
+                        } else {
+                            b
+                        }
+                    };
                     match share {
                         Some((traced, _, _)) => {
-                            let (part, _) = shapes::line_part(&shapes::outline_line(kind, inner), f64::from(traced));
-                            let mut points = part.into_iter().map(|p| at([p.x, p.y]));
-                            let Some(first) = points.next() else { return };
-                            line.move_to(first);
-                            for p in points {
-                                line.line_to(p);
+                            let (part, _) = shapes::line_part(&line, f64::from(traced));
+                            if let Ok(path) = outline_path(&part, &at, builder()).build() {
+                                window.paint_path(path, edge);
                             }
                         }
-                        None => shape_path(&mut line, kind, inner, &at),
-                    }
-                    if let Ok(line) = line.build() {
-                        window.paint_path(line, edge);
+                        None => {
+                            for part in std::iter::once(&line).chain(lid.as_ref()) {
+                                if let Ok(path) = outline_path(part, &at, builder()).build() {
+                                    window.paint_path(path, edge);
+                                }
+                            }
+                        }
                     }
                 },
             )
@@ -108,18 +238,22 @@ pub fn render(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, window: &mut Window, cx:
             .top_0()
             .left_0()
             .size_full();
-            // A diamond's words keep to its middle half.
-            let (iw, ih) = match kind {
-                ShapeKind::Diamond => (w / 2.0, h / 2.0),
-                _ => ((w - 2.0 * INSET).max(0.0), (h - 2.0 * INSET).max(0.0)),
-            };
+            let room = words_box(
+                kind,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: f64::from(w),
+                    h: f64::from(h),
+                },
+            );
             let words = words(
                 env,
                 node,
-                TEXT,
-                FontWeight::SEMIBOLD,
+                words_size(shape),
+                words_weight(shape),
                 t.text_primary,
-                (iw, ih),
+                (room.w as f32, room.h as f32),
                 editing,
                 share.map(|(_, _, w)| w),
                 window,
@@ -132,9 +266,10 @@ pub fn render(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, window: &mut Window, cx:
                 .child(
                     div()
                         .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
+                        .left(z.px(room.x as f32))
+                        .top(z.px(room.y as f32))
+                        .w(z.px(room.w as f32))
+                        .h(z.px(room.h as f32))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -146,8 +281,8 @@ pub fn render(env: &Rc<BoardEnv>, node: &ShapeNode<'_>, window: &mut Window, cx:
             let words = words(
                 env,
                 node,
-                WORDS,
-                FontWeight::SEMIBOLD,
+                words_size(shape),
+                words_weight(shape),
                 word_color,
                 (w, h),
                 editing,
@@ -268,8 +403,11 @@ fn words(
     if editing {
         return editor(env, node, (size, line), weight, color, (w, h), window, cx);
     }
+    if typed.is_none() {
+        fit(env, node, &shape.text, window, cx);
+    }
     // MOTION-021: Claude typing them.
-    let text: gpui::SharedString = match typed {
+    let text: SharedString = match typed {
         Some(share) => {
             let n = (shape.text.chars().count() as f32 * share).ceil() as usize;
             shape.text.chars().take(n).collect::<String>().into()
@@ -353,10 +491,25 @@ fn editor(
         let e = editor.read(cx);
         (e.field.clone(), e.done.clone())
     };
+    // SHAPE-050: it grows as the words are written.
+    let text = field.read(cx).value().to_string();
+    fit(env, node, &text, window, cx);
     let finish_field = field.clone();
     let env2 = env.clone();
     let platform = env.platform;
     let finish_id = id.clone();
+    let next: NextShape = {
+        let (field, env, done, id) = (field.clone(), env.clone(), done.clone(), id.clone());
+        Rc::new(move |side, window, cx| {
+            if !done.replace(true) {
+                let text = field.read(cx).value().to_string();
+                env.actions.edit_shape(&id, &text, cx);
+                env.actions.set_renaming(None, cx);
+            }
+            env.actions.focus_board(window, cx);
+            env.actions.edge_add(&id, side, cx);
+        })
+    };
     div()
         .id(anim::key(&id, "shape-field"))
         .relative()
@@ -381,6 +534,22 @@ fn editor(
                 env2.actions.focus_board(window, cx);
             }
         })
+        // SHAPE-064: ⌥ and an arrow key put the words in and go on to a new
+        // shape on that side (bound over the field's word moves).
+        .key_context(KEY_CONTEXT)
+        .on_action({
+            let next = next.clone();
+            move |_: &NextLeft, window, cx| next(Side::Left, window, cx)
+        })
+        .on_action({
+            let next = next.clone();
+            move |_: &NextRight, window, cx| next(Side::Right, window, cx)
+        })
+        .on_action({
+            let next = next.clone();
+            move |_: &NextUp, window, cx| next(Side::Top, window, cx)
+        })
+        .on_action(move |_: &NextDown, window, cx| next(Side::Bottom, window, cx))
         // Keys, presses and the wheel stay in the field (NOTEUI-016's way).
         .on_key_down(|_, window, _| window.prevent_default())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

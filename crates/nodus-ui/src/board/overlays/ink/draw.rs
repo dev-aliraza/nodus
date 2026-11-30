@@ -45,7 +45,7 @@ impl BoardCanvas {
     pub(crate) fn render_ink_hitbox(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let tool = self.overlays.ink.tool;
         let hover = self.overlays.ink.hover;
-        let hover_link = self.overlays.ink.hover_link;
+        let hover_link = self.overlays.ink.hover_link || self.overlays.ink.edge_dot.is_some();
         let me = cx.entity();
         canvas(
             move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -117,6 +117,10 @@ impl BoardCanvas {
         // Spec 14: links under the strokes, the box a new end would hold,
         // and a shape being drawn.
         let (links, target) = self.link_paints(&t);
+        // SHAPE-060: the dots out from a thing's sides, and where a new
+        // shape would go.
+        let edge_paint = self.edge_paint();
+        let dot_fill = t.bg_elevated;
         let drawing_shape = match &ink.gesture {
             Some(InkGesture::Shape {
                 kind,
@@ -168,6 +172,7 @@ impl BoardCanvas {
                 if let Some(r) = target {
                     links::paint_target(r, z, accent, &at, window);
                 }
+                edges::paint_edges(&edge_paint, z, accent, dot_fill, &at, window);
                 if let Some((kind, r, color)) = drawing_shape {
                     links::paint_shape_outline(kind, r, z, color, &at, window);
                 }

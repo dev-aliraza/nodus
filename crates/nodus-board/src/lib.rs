@@ -23,6 +23,7 @@ pub mod drawing;
 pub mod frames;
 pub mod geometry;
 pub mod goals;
+pub mod guides;
 mod handlers;
 pub mod ink;
 pub mod ink_draw;

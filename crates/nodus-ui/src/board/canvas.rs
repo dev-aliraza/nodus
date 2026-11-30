@@ -216,6 +216,11 @@ pub struct BoardCanvas {
     pub(crate) last_archive_pos: Option<Point>,
     pub(crate) section_drag: Option<SectionDrag>,
     pub(crate) held: HashMap<String, Rect>,
+    /// Shapes held at the height their words need while they're written in
+    /// (SHAPE-050), apart from ones held by a resize.
+    pub(crate) fitting: HashSet<String>,
+    /// BOARD-190: the guides what's dragged snapped to, in board units.
+    pub(crate) guides: Vec<(Point, Point)>,
     pub(crate) raised: HashSet<String>,
     pub(crate) glides: HashMap<String, Glide>,
     /// What just happened that motion marks: arrivals, Claude drawing, runs
@@ -348,6 +353,8 @@ impl BoardCanvas {
             last_archive_pos: None,
             section_drag: None,
             held: HashMap::new(),
+            fitting: HashSet::new(),
+            guides: Vec::new(),
             raised: HashSet::new(),
             glides: HashMap::new(),
             moments: super::moments::Moments::default(),

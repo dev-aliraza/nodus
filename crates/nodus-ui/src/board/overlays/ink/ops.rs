@@ -121,6 +121,11 @@ impl BoardCanvas {
             cx.notify();
             return true;
         }
+        // SHAPE-063, SHAPE-070: the shape menu, then the bar's pop-out.
+        if self.close_shape_menu(cx) || self.overlays.ink.bar_pop.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.overlays.ink.selected.take().is_some() || self.overlays.ink.link.take().is_some() {
             cx.notify();
             return true;

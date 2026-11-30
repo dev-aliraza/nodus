@@ -12,6 +12,12 @@ fn pt(p: Pt) -> Point {
     Point { x: p[0], y: p[1] }
 }
 
+/// Where a label may sit along its link: not on its ends.
+fn label_place(t: f64) -> f64 {
+    let room = nodus_board::shapes::LABEL_END_ROOM;
+    (js::round(t * 1000.0) / 1000.0).clamp(room, 1.0 - room)
+}
+
 impl BoardCanvas {
     // ---- the pointer ------------------------------------------------------------------
 
@@ -60,6 +66,11 @@ impl BoardCanvas {
         if self.overlays.ink.tool != InkTool::Select || e.pressed_button.is_some() {
             return;
         }
+        // SHAPE-060: the dots out from what's under the pointer.
+        let on_board = self.overlays.ink.hitbox.as_ref().is_some_and(|h| h.is_hovered(window));
+        if self.ink_edge_hover(self.ink_point(e.position), on_board) {
+            cx.notify();
+        }
         let strokes = self.ink_strokes();
         let over = !strokes.is_empty() && self.overlays.ink.hitbox.as_ref().is_some_and(|h| h.is_hovered(window)) && {
             let p = self.ink_point(e.position);
@@ -100,13 +111,38 @@ impl BoardCanvas {
             return;
         }
         let on_board = self.overlays.ink.hitbox.as_ref().is_some_and(|h| h.is_hovered(window));
+        // SHAPE-070: the bar's pop-out goes on a press on the board.
+        if on_board && self.overlays.ink.bar_pop.take().is_some() {
+            cx.notify();
+        }
         if !on_board || self.on_label_input(e.position, window, cx) {
             return;
         }
         let p = self.ink_point(e.position);
         let zoom = self.viewport.zoom;
         let tool = self.overlays.ink.tool;
+        // SHAPE-063: the shape menu goes on a press anywhere else.
+        if self.close_shape_menu(cx) {
+            self.ink_take(window, cx);
+            return;
+        }
         if tool == InkTool::Select {
+            // SHAPE-061, SHAPE-062: a thing's edge dot: a click or a link.
+            if let Some(side) = self.edge_dot_at(p)
+                && let Some(from) = self.overlays.ink.edge.clone()
+            {
+                self.ink_take(window, cx);
+                self.overlays.ink.gesture = Some(InkGesture::Edge {
+                    from,
+                    side,
+                    start: p,
+                    end: p,
+                    target: None,
+                    moved: false,
+                });
+                cx.notify();
+                return;
+            }
             let strokes = self.ink_strokes();
             let hit = {
                 let measure = measurer(window);
@@ -246,15 +282,44 @@ impl BoardCanvas {
             return true;
         }
         let measure = links::link_label_measure(window);
-        let Some(id) = self.link_label_at(p, &measure).or_else(|| self.link_at(pt(p), tol)) else {
+        let label = self.link_label_at(p, &measure);
+        let Some(id) = label
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.link_at(pt(p), tol))
+        else {
             return false;
         };
         self.ink_take(window, cx);
         self.overlays.ink.selected = None;
         self.clear_selection(cx);
         self.overlays.ink.link = Some(id.clone());
-        if clicks >= 2 {
-            self.ink_open_link_label(id, window, cx);
+        match label {
+            // LINK-020: twice on a label writes in it; once, it can be
+            // taken along its link.
+            Some((_, index)) if clicks >= 2 => self.ink_open_link_label(id, Some(index), 0.5, window, cx),
+            Some((_, index)) => {
+                let at = self
+                    .link(&id)
+                    .and_then(|l| l.labels().get(index).map(|l| l.at))
+                    .unwrap_or(0.5);
+                self.overlays.ink.gesture = Some(InkGesture::LabelMove {
+                    id,
+                    index,
+                    at,
+                    start: p,
+                    moved: false,
+                });
+            }
+            // Twice on the line, a new label there.
+            None if clicks >= 2 => {
+                let at = self
+                    .link(&id)
+                    .and_then(|l| self.link_line(l))
+                    .map_or(0.5, |line| label_place(shapes::nearest(&line, pt(p))));
+                self.ink_open_link_label(id, None, at, window, cx);
+            }
+            None => {}
         }
         cx.notify();
         true
@@ -354,12 +419,18 @@ impl BoardCanvas {
         let q = self.ink_point(e.position);
         let link_from = match &self.overlays.ink.gesture {
             Some(InkGesture::Link { from, .. }) => from.node.clone(),
+            Some(InkGesture::Edge { from, .. }) => Some(from.clone()),
             Some(InkGesture::Reattach { id, head, .. }) => self
                 .link(id)
                 .and_then(|l| if *head { l.from.node.clone() } else { l.to.node.clone() }),
             _ => None,
         };
         let over = self.attachable_at(pt(q), link_from.as_deref());
+        let label_line = match &self.overlays.ink.gesture {
+            Some(InkGesture::LabelMove { id, .. }) => self.link(id).and_then(|l| self.link_line(l)),
+            _ => None,
+        };
+        let zoom_now = self.viewport.zoom;
         match &mut self.overlays.ink.gesture {
             Some(InkGesture::Shape { end, square, .. }) => {
                 *end = q;
@@ -389,6 +460,27 @@ impl BoardCanvas {
             Some(InkGesture::Erase { last, .. }) => {
                 let from = std::mem::replace(last, q);
                 self.ink_erase_along(from, q, window, cx);
+            }
+            Some(InkGesture::Edge {
+                start,
+                end,
+                target,
+                moved,
+                ..
+            }) => {
+                *end = q;
+                if !*moved && distance(*start, q) * zoom_now >= MOVE_PX {
+                    *moved = true;
+                }
+                *target = over;
+            }
+            Some(InkGesture::LabelMove { at, start, moved, .. }) => {
+                if !*moved && distance(*start, q) * zoom_now >= MOVE_PX {
+                    *moved = true;
+                }
+                if *moved && let Some(line) = &label_line {
+                    *at = label_place(shapes::nearest(line, pt(q)));
+                }
             }
             Some(InkGesture::Move {
                 start,
@@ -471,6 +563,7 @@ impl BoardCanvas {
                     label: String::new(),
                     by: None,
                     created_at: crate::parity::now_ms(cx),
+                    style: Default::default(),
                     extra: serde_json::Map::new(),
                 };
                 let mut change = nodus_board::drawing::Change::default();
@@ -548,6 +641,48 @@ impl BoardCanvas {
                 }
                 let next = current.into_iter().filter(|s| !gone.contains(&s.id)).collect();
                 self.ink_commit_with(next, change, cx);
+            }
+            InkGesture::Edge {
+                from,
+                side,
+                end,
+                target,
+                moved,
+                ..
+            } => match (moved, target) {
+                (false, _) => self.edge_add(&from, side, cx),
+                // A link from the thing to what it was let go on, selected.
+                (true, Some(to)) => {
+                    let link = nodus_domain::BoardLink {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        from: LinkEnd::on(from),
+                        to: LinkEnd::on(to),
+                        color: self.overlays.ink.shape_color(),
+                        label: String::new(),
+                        by: None,
+                        created_at: crate::parity::now_ms(cx),
+                        style: Default::default(),
+                        extra: serde_json::Map::new(),
+                    };
+                    let id = link.id.clone();
+                    let mut change = nodus_board::drawing::Change::default();
+                    change.link(None, Some(link));
+                    self.commit_change(change, cx);
+                    self.clear_selection(cx);
+                    self.overlays.ink.link = Some(id);
+                }
+                (true, None) => self.edge_drop(&from, end, cx),
+            },
+            InkGesture::LabelMove {
+                id, index, at, moved, ..
+            } => {
+                if moved && let Some(link) = self.link(&id) {
+                    let mut labels = link.labels();
+                    if let Some(label) = labels.get_mut(index) {
+                        label.at = at;
+                        self.set_link_labels(&id, labels, cx);
+                    }
+                }
             }
             InkGesture::Move { id, dx, dy, moved, .. } => {
                 if !moved {

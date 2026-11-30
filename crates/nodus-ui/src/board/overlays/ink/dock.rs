@@ -283,17 +283,34 @@ fn swatch_rgba(t: &Tokens, color: InkColor, for_shapes: bool) -> Rgba {
 }
 
 /// The Shape tool's icon for each kind.
-fn shape_icon(kind: ShapeKind) -> OvIcon {
+pub(crate) fn shape_icon(kind: ShapeKind) -> OvIcon {
     match kind {
         ShapeKind::Ellipse => OvIcon::Circle,
         ShapeKind::Diamond => OvIcon::Diamond,
+        ShapeKind::Cylinder => OvIcon::Database,
+        ShapeKind::Parallelogram => OvIcon::Parallelogram,
+        ShapeKind::Hexagon => OvIcon::Hexagon,
         _ => OvIcon::Square,
     }
 }
 
+/// A shape kind's name, as menus and tooltips show it.
+pub(crate) fn shape_name(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Rect => "Rectangle",
+        ShapeKind::Ellipse => "Ellipse",
+        ShapeKind::Diamond => "Diamond",
+        ShapeKind::Cylinder => "Database",
+        ShapeKind::Parallelogram => "Input / output",
+        ShapeKind::Hexagon => "Hexagon",
+        ShapeKind::Text => "Text",
+        ShapeKind::Image => "Picture",
+    }
+}
+
 impl BoardCanvas {
-    /// SHAPE-003: rectangle, ellipse and diamond, to the right of the
-    /// Shape button.
+    /// SHAPE-003: rectangle, ellipse, diamond, database, input/output and
+    /// hexagon, to the right of the Shape button.
     fn render_shape_picker(
         &mut self,
         t: &Tokens,

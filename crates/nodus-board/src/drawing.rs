@@ -218,6 +218,7 @@ mod tests {
             image: None,
             by: None,
             created_at: 1.0,
+            style: Default::default(),
             extra: Map::new(),
         }
     }
