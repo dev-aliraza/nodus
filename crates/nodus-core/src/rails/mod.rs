@@ -9,10 +9,10 @@
 //! there, and nothing steps them.
 
 mod engine;
-#[expect(dead_code, reason = "the engine starts tickets in them next")]
 mod worktrees;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use nodus_board::geometry::Point;
 use nodus_board::rails::{NOT_ON_SERVERS, NewTicket, RailPatch, TicketPatch};
 use nodus_domain::{BoardRail, BoardTicket, SessionStatus, Transfer};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::OnChannel;
 use crate::nodus::{Inner, Nodus, lock};
@@ -39,15 +40,42 @@ pub struct TicketDraft {
     pub links: Vec<String>,
 }
 
+/// How a session's turn ended on an API error (RAIL-085): its
+/// `StopFailure`'s `error` and `last_assistant_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnError {
+    pub(crate) error: String,
+    pub(crate) message: String,
+}
+
+/// A status change of a session working on a ticket, for its board's next
+/// step, in the order they came.
+#[derive(Debug, Clone)]
+struct Signal {
+    project_id: String,
+    session_id: String,
+    status: SessionStatus,
+    live: bool,
+}
+
 /// What the core keeps in memory for rails.
 #[derive(Default)]
 pub(crate) struct Rails {
     /// RAIL-053: steps never run two at once.
     step: tokio::sync::Mutex<()>,
+    /// Whether the sessions a running host has were adopted (PLAT-010 step
+    /// 8): until then, a ticket's session isn't live because it isn't known
+    /// yet (RAIL-067), so nothing is stepped.
+    launched: AtomicBool,
     /// Boards waiting for a step, and whether a stepper is taking them.
     wanted: Mutex<(HashSet<String>, bool)>,
+    /// What tickets' sessions did since their boards' last step.
+    signals: Mutex<Vec<Signal>>,
     /// RAIL-073: when each project's repository was last fetched.
     fetched: Mutex<HashMap<String, Instant>>,
+    /// RAIL-085: each session's last `StopFailure`, until its next `Stop`
+    /// or prompt.
+    failures: Mutex<HashMap<String, TurnError>>,
 }
 
 /// RAIL-053: every board's rails, stepped every 5 s while the app is open.
@@ -79,9 +107,21 @@ impl Inner {
         })
     }
 
+    /// The launch has adopted the host's sessions: rails are stepped from
+    /// now on.
+    pub(crate) fn rails_launched(self: &Arc<Self>) {
+        self.rails.launched.store(true, Ordering::SeqCst);
+        for project_id in self.boards_with_rails() {
+            self.poke_rails(&project_id);
+        }
+    }
+
     /// RAIL-053: a step of a board's rails, soon: after the one under way.
-    /// Pokes that come meanwhile are one step.
+    /// Pokes that come meanwhile are one step. A server steps none.
     pub(crate) fn poke_rails(self: &Arc<Self>, project_id: &str) {
+        if self.hosted().is_some() || !self.rails.launched.load(Ordering::SeqCst) {
+            return;
+        }
         let start = {
             let mut wanted = lock(&self.rails.wanted);
             wanted.0.insert(project_id.to_owned());
@@ -108,17 +148,64 @@ impl Inner {
         }
     }
 
-    /// RAIL-053, RAIL-062, RAIL-064: a session working for a rail changed
-    /// status: its board is stepped.
-    pub(crate) fn rail_status(self: &Arc<Self>, session_id: &str, _status: SessionStatus, _live: bool) {
+    /// RAIL-053, RAIL-062, RAIL-064: a session working on a ticket changed
+    /// status. Its board's next step reads it, in order.
+    pub(crate) fn rail_status(self: &Arc<Self>, session_id: &str, status: SessionStatus, live: bool) {
+        if self.hosted().is_some() {
+            return;
+        }
         let project_id = self.store.read(|state| {
             let project_id = state.project_id_for_session(session_id)?;
             let node = state.board(project_id)?.nodes.get(session_id)?;
             node.ticket().is_some().then(|| project_id.to_owned())
         });
-        if let Some(project_id) = project_id {
-            self.poke_rails(&project_id);
+        let Some(project_id) = project_id else {
+            return;
+        };
+        lock(&self.rails.signals).push(Signal {
+            project_id: project_id.clone(),
+            session_id: session_id.to_owned(),
+            status,
+            live,
+        });
+        self.poke_rails(&project_id);
+    }
+
+    /// RAIL-085: a hook from a session's own thread (not an agent's), before
+    /// the status machine takes it: a `StopFailure` is kept for its turn's
+    /// end; a `Stop` or a prompt forgets the last one.
+    pub(crate) fn turn_hook(&self, event: &str, session_id: &str, payload: &Value) {
+        let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        match event {
+            "StopFailure" => {
+                lock(&self.rails.failures).insert(
+                    session_id.to_owned(),
+                    TurnError {
+                        error: text("error"),
+                        message: text("last_assistant_message"),
+                    },
+                );
+            }
+            "Stop" | "UserPromptSubmit" => {
+                lock(&self.rails.failures).remove(session_id);
+            }
+            _ => {}
         }
+    }
+
+    /// RAIL-085: how a session's last turn ended on an error, taken.
+    fn take_failure(&self, session_id: &str) -> Option<TurnError> {
+        lock(&self.rails.failures).remove(session_id)
+    }
+
+    /// The signals for a board's step, in order, taken.
+    fn take_signals(&self, project_id: &str) -> Vec<Signal> {
+        let mut signals = lock(&self.rails.signals);
+        let (mine, rest) = std::mem::take(&mut *signals)
+            .into_iter()
+            .partition(|s| s.project_id == project_id);
+        *signals = rest;
+        mine
     }
 }
 

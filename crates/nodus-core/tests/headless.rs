@@ -1522,3 +1522,339 @@ async fn a_coordinator_starts_with_its_playbook_and_hears_from_its_members() {
 
     world.stop(nodus).await;
 }
+
+// ---------------------------------------------------------------------------
+// Rails (spec 23).
+
+/// A ticket as the board has it now.
+async fn ticket_now(nodus: &Nodus, project_id: &str, ticket_id: &str) -> Option<nodus_core::domain::BoardTicket> {
+    let board = nodus.board().load(project_id).await.unwrap();
+    board.tickets.into_iter().find(|t| t.id == ticket_id)
+}
+
+/// Waits until a ticket is as `wanted` says, and gives it.
+async fn ticket_until(
+    nodus: &Nodus,
+    project_id: &str,
+    ticket_id: &str,
+    wanted: impl Fn(&nodus_core::domain::BoardTicket) -> bool,
+) -> nodus_core::domain::BoardTicket {
+    let mut last = None;
+    let found = tokio::time::timeout(WAIT, async {
+        loop {
+            let ticket = ticket_now(nodus, project_id, ticket_id).await;
+            if let Some(t) = ticket.as_ref().filter(|t| wanted(t)) {
+                return t.clone();
+            }
+            last = ticket;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("the ticket never got there: {last:#?}"))
+}
+
+/// A ticket from the user, with a title, a brief and checks.
+fn new_ticket(title: &str, brief: &str, done_when: &[&str], needs: &[&str]) -> nodus_core::NewTicket {
+    nodus_core::NewTicket {
+        title: Some(title.to_owned()),
+        done_when: done_when.iter().map(|c| (*c).to_owned()).collect(),
+        needs: needs.iter().map(|n| (*n).to_owned()).collect(),
+        ..nodus_core::NewTicket::from_you(brief)
+    }
+}
+
+/// A turn of a ticket's session, as its hooks say it: a prompt, then the
+/// turn's end.
+async fn turn(world: &World, events: &mut Events, session_id: &str, end: &str, payload: Value) {
+    let (port, token) = hook_target(&world.env_of(session_id));
+    hook(port, &token, session_id, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    hook(port, &token, session_id, end, &payload).await;
+    events.status(session_id, SessionStatus::Done, true).await;
+}
+
+/// A folder that isn't a git repository, as a project.
+async fn plain_project(world: &World, nodus: &Nodus, name: &str) -> Project {
+    let folder = world.root().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    nodus
+        .projects()
+        .add(Some(folder.to_string_lossy().into_owned()))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_start_tickets_in_order_and_give_a_failed_one_a_second_try() {
+    use nodus_core::domain::TicketStatus;
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let rail = rails.create(&project.id, None, None).await.unwrap();
+    // One at a time.
+    let pace = nodus_core::RailPatch {
+        pace: Some(1.0),
+        ..Default::default()
+    };
+    rails.change(&project.id, &rail.id, &pace).await.unwrap();
+
+    // RAIL-060, RAIL-061: the first ticket starts at once in a session of
+    // its own, in auto mode, on its first prompt.
+    let one = rails
+        .add_ticket(
+            &project.id,
+            &rail.id,
+            &new_ticket(
+                "Add a CSV export",
+                "Add a CSV export to the orders page.",
+                &["the export test passes"],
+                &[],
+            ),
+        )
+        .await
+        .unwrap();
+    let two = rails
+        .add_ticket(
+            &project.id,
+            &rail.id,
+            &new_ticket("Link it", "Link the export from the menu.", &[], &[&one.id]),
+        )
+        .await
+        .unwrap();
+    let three = rails
+        .add_ticket(
+            &project.id,
+            &rail.id,
+            &new_ticket("Fix the footer", "Fix the footer's year.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let working = ticket_until(&nodus, &project.id, &one.id, |t| !t.sessions.is_empty()).await;
+    assert_eq!((working.status, working.tries), (TicketStatus::Working, 1));
+    let session = working.sessions[0].clone();
+    events.printed(&session, "stand-in ready").await;
+    let argv = &world.argvs(&session)[0];
+    assert!(has_pair(argv, "--permission-mode", "auto"), "{argv:?}");
+    assert_eq!(
+        argv[argv.len() - 1],
+        "[Nodus] Ticket T-1 on the rail “Rail”: Add a CSV export\n\n\
+         Add a CSV export to the orders page.\n\n\
+         Done when:\n- the export test passes\n\n\
+         Work only on this ticket.\n\n\
+         Check each “done when” yourself. Then call finish_ticket with done, a two- or three-sentence summary of what you did and checked, the pull request’s URL, and how each check went. If you can’t finish it, call finish_ticket with done false and say what’s in the way. Ask the user only when you can’t go on without them."
+    );
+    // RAIL-140: its card is kept, not drawn, and works for the rail.
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let node = &board.cards.iter().find(|c| c.node.session_id == session).unwrap().node;
+    assert_eq!(node.rail().as_deref(), Some(rail.id.as_str()));
+    assert_eq!(node.ticket().as_deref(), Some(one.id.as_str()));
+    assert_eq!(node.title.as_deref(), Some("T-1 Add a CSV export"));
+    // RAIL-052: the pace is taken; the others wait.
+    for t in [&two.id, &three.id] {
+        assert_eq!(
+            ticket_now(&nodus, &project.id, t).await.unwrap().status,
+            TicketStatus::Waiting
+        );
+    }
+
+    // RAIL-062: its session waiting for the user makes it need them, and
+    // still takes the rail's place; working again, it's working again.
+    let (port, token) = hook_target(&world.env_of(&session));
+    hook(port, &token, &session, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    hook(
+        port,
+        &token,
+        &session,
+        "Notification",
+        &json!({ "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash" }),
+    )
+    .await;
+    events.status(&session, SessionStatus::Waiting, true).await;
+    let waiting = ticket_until(&nodus, &project.id, &one.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(waiting.reason.as_deref(), Some("Its session is waiting for you"));
+    assert_eq!(
+        ticket_now(&nodus, &project.id, &three.id).await.unwrap().status,
+        TicketStatus::Waiting
+    );
+    hook(port, &token, &session, "PostToolUse", &json!({ "tool_name": "Bash" })).await;
+    events.status(&session, SessionStatus::Working, true).await;
+    ticket_until(&nodus, &project.id, &one.id, |t| t.status == TicketStatus::Working).await;
+
+    // RAIL-080, RAIL-081: a turn that ends with no report gets one more go
+    // in the same session.
+    hook(port, &token, &session, "Stop", &json!({})).await;
+    events.status(&session, SessionStatus::Done, true).await;
+    events
+        .printed(
+            &session,
+            "[Nodus] T-1 isn’t finished: you ended your turn without calling finish_ticket. Have one more go",
+        )
+        .await;
+    let again = ticket_until(&nodus, &project.id, &one.id, |t| t.tries == 2).await;
+    assert_eq!(again.status, TicketStatus::Working);
+
+    // RAIL-082: a second leaves it needing the user, and frees its place:
+    // T-3 starts, T-2 waits for T-1 (RAIL-050).
+    turn(&world, &mut events, &session, "Stop", json!({})).await;
+    let failed = ticket_until(&nodus, &project.id, &one.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(
+        failed.reason.as_deref(),
+        Some("Ended its turn without saying it’s done")
+    );
+    let started = ticket_until(&nodus, &project.id, &three.id, |t| !t.sessions.is_empty()).await;
+    assert_eq!(started.status, TicketStatus::Working);
+    assert_eq!(
+        ticket_now(&nodus, &project.id, &two.id).await.unwrap().status,
+        TicketStatus::Waiting
+    );
+
+    // RAIL-084: `Retry with a note…` tries it again in its session.
+    rails
+        .retry(&project.id, &one.id, Some("Run the tests first."))
+        .await
+        .unwrap();
+    events
+        .printed(
+            &session,
+            "[Nodus] The user asked you to try T-1 again. Last time: Ended its turn without saying it’s done.",
+        )
+        .await;
+    let retried = ticket_now(&nodus, &project.id, &one.id).await.unwrap();
+    assert_eq!(
+        (retried.status, retried.tries, retried.reason),
+        (TicketStatus::Working, 1, None)
+    );
+
+    // RAIL-083: an account that stopped working is the user's at once.
+    let third = started.sessions[0].clone();
+    events.printed(&third, "stand-in ready").await;
+    turn(
+        &world,
+        &mut events,
+        &third,
+        "StopFailure",
+        json!({ "error": "billing_error", "last_assistant_message": "Credit balance is too low" }),
+    )
+    .await;
+    let stopped = ticket_until(&nodus, &project.id, &three.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(
+        (stopped.reason.as_deref(), stopped.tries),
+        (Some("Credit balance is too low"), 1)
+    );
+
+    // RAIL-085: a failed turn that isn't the account's is a failed try, told
+    // what went wrong.
+    turn(
+        &world,
+        &mut events,
+        &session,
+        "StopFailure",
+        json!({ "error": "server_error", "last_assistant_message": "API Error: 500 Internal server error" }),
+    )
+    .await;
+    events
+        .printed(
+            &session,
+            "your turn ended on an error: API Error: 500 Internal server error. Have one more go",
+        )
+        .await;
+
+    // RAIL-084, RAIL-066: `Mark done` makes it done with what it has and
+    // stops its session; T-2 then starts.
+    let done = rails.mark_done(&project.id, &one.id).await.unwrap();
+    assert_eq!(done.status, TicketStatus::Done);
+    assert_eq!(done.passed, vec![rail.id.clone()]);
+    events.status(&session, SessionStatus::Done, false).await;
+    rails.mark_done(&project.id, &three.id).await.unwrap();
+    ticket_until(&nodus, &project.id, &two.id, |t| t.status == TicketStatus::Working).await;
+
+    world.stop(nodus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_give_each_ticket_a_worktree_once_claude_code_trusts_the_folder() {
+    use nodus_core::domain::TicketStatus;
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let repo = world.repo("shop").await;
+    std::fs::write(repo.join("README.md"), "shop\n").unwrap();
+    git(&repo, &["add", "-A"]).await;
+    git(&repo, &["commit", "-qm", "First"]).await;
+    let branch = git(&repo, &["branch", "--show-current"]).await.trim().to_owned();
+    let project = nodus
+        .projects()
+        .add(Some(repo.to_string_lossy().into_owned()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let rail = rails.create(&project.id, None, None).await.unwrap();
+
+    // RAIL-070: not in a folder Claude Code doesn't trust yet.
+    let ticket = rails
+        .add_ticket(
+            &project.id,
+            &rail.id,
+            &new_ticket("Add search", "Add search.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let untrusted = ticket_until(&nodus, &project.id, &ticket.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(
+        untrusted.reason.as_deref(),
+        Some("Claude Code doesn’t trust this folder yet. Start a session in it, accept, then retry.")
+    );
+    assert!(untrusted.sessions.is_empty() && untrusted.worktree.is_none());
+
+    // Trusted, `Retry` starts it again, in a worktree Nodus made.
+    let config = json!({ "projects": { repo.to_string_lossy(): { "hasTrustDialogAccepted": true } } });
+    std::fs::write(world.home.join(".claude.json"), config.to_string()).unwrap();
+    rails.retry(&project.id, &ticket.id, None).await.unwrap();
+    let working = ticket_until(&nodus, &project.id, &ticket.id, |t| !t.sessions.is_empty()).await;
+    let session = working.sessions[0].clone();
+    let name = format!("nodus-{}", &session[..8]);
+    let worktree = working.worktree.clone().expect("its worktree");
+    assert_eq!(
+        worktree.path,
+        repo.join(".claude/worktrees").join(&name).to_string_lossy()
+    );
+    assert_eq!(worktree.branch, "nodus/t-1-add-search");
+    assert_eq!(worktree.base, branch);
+    assert_eq!(
+        git(Path::new(&worktree.path), &["branch", "--show-current"])
+            .await
+            .trim(),
+        "nodus/t-1-add-search"
+    );
+    // RAIL-074: its session goes into it.
+    events.printed(&session, "stand-in ready").await;
+    let argv = &world.argvs(&session)[0];
+    assert!(has_pair(argv, "--worktree", &name), "{argv:?}");
+    assert!(argv[argv.len() - 1].contains(&format!(
+        "You’re in a worktree of your own, on the branch nodus/t-1-add-search, which starts from {branch}. Work only on this ticket. When it’s done, commit, push the branch, and open a pull request with gh pr create --base {branch}."
+    )));
+    let node = worktree_of(&nodus, &project.id, &session).await;
+    assert_eq!(
+        (node.path, node.branch),
+        (worktree.path.clone(), worktree.branch.clone())
+    );
+
+    // RAIL-067: a working ticket whose process stopped has its turn ended
+    // with `Its session stopped`, and gets its second try, resumed.
+    nodus.sessions().kill(&session).await;
+    events.status(&session, SessionStatus::Done, false).await;
+    let again = ticket_until(&nodus, &project.id, &ticket.id, |t| t.tries == 2).await;
+    assert_eq!(again.status, TicketStatus::Working);
+    let runs = runs(&world, &session, 2).await;
+    assert!(
+        runs.iter()
+            .any(|r| r[r.len() - 1].starts_with("[Nodus] T-1 isn’t finished: your session stopped.")),
+        "{runs:?}"
+    );
+
+    world.stop(nodus).await;
+}

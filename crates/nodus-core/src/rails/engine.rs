@@ -1,17 +1,304 @@
-//! Stepping a board's rails (RAIL-050…RAIL-069, RAIL-080…RAIL-085): what
-//! their sessions did since the last step, tickets whose sessions are gone,
-//! and starting what's ready.
+//! Stepping a board's rails (RAIL-050…RAIL-069, RAIL-080…RAIL-085). A step
+//! reads what tickets' sessions did since the last one, in order (their
+//! waits and their turns' ends), then the working tickets whose sessions
+//! are gone, then starts what's ready, oldest rails first. Steps never run
+//! two at once, and `Retry` and `Mark done` wait for the one under way.
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use nodus_board::BoardError;
-use nodus_domain::{BoardTicket, TicketWorktree};
+use nodus_board::rails::brain_on_board;
+use nodus_board::rails::order::{self, Tickets};
+use nodus_board::rails::text::{self, TryFailure};
+use nodus_domain::{BoardRail, BoardTicket, RailMode, RailProcessor, SessionStatus, TicketReport, TicketWorktree};
 
+use super::{Signal, TurnError};
 use crate::Nodus;
+use crate::wiring::CoreLauncher;
+
+/// RAIL-083: the errors that say the account itself stopped working: the
+/// ticket needs the user at once, and isn't retried.
+const ACCOUNT_ERRORS: [&str; 3] = ["authentication_failed", "billing_error", "account_on_hold"];
+/// RAIL-062: why a working ticket whose session left needs the user.
+const SESSION_ARCHIVED: &str = "Its session was archived";
+const SESSION_REMOVED: &str = "Its session was removed";
+
+/// How a ticket's try went, once its turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// RAIL-064: its report says it's done, and no check failed.
+    Done,
+    /// RAIL-080: a failed try, retried once (RAIL-081).
+    Failed(TryFailure),
+    /// RAIL-083: the user's at once, with why.
+    NeedsYou(String),
+}
+
+impl TurnError {
+    /// What Claude Code said of the error: its last message, else the error.
+    fn said(&self) -> String {
+        if self.message.trim().is_empty() {
+            self.error.clone()
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+/// RAIL-064, RAIL-080, RAIL-083, RAIL-137: how a ticket's turn went, from
+/// the error it ended on (RAIL-085), whether its process still runs, and
+/// its report from that turn. A dropped session's ticket, with no report
+/// to give, is done by a turn that ended well.
+fn outcome(ticket: &BoardTicket, failure: Option<&TurnError>, live: bool) -> Outcome {
+    match failure {
+        Some(failure) if ACCOUNT_ERRORS.contains(&failure.error.as_str()) => Outcome::NeedsYou(failure.said()),
+        // RAIL-090's pause at the usage limit is still to come: until then
+        // the limit is an ordinary failed try.
+        Some(failure) => Outcome::Failed(TryFailure::Error(failure.said())),
+        None if !live && ticket.report.is_none() => Outcome::Failed(TryFailure::Stopped),
+        None if ticket.step.is_some() && ticket.report.is_none() => Outcome::Done,
+        None => match text::verdict(ticket.report.as_ref()) {
+            Ok(()) => Outcome::Done,
+            Err(failure) => Outcome::Failed(failure),
+        },
+    }
+}
 
 impl Nodus {
-    /// RAIL-053: one step of a board's rails, never two at once.
+    /// RAIL-053: one step of a board's rails, never two at once. An
+    /// archived project's, or a server's, isn't stepped.
     pub(crate) async fn step_rails(&self, project_id: &str) {
         let _step = self.inner.rails.step.lock().await;
-        let _ = project_id;
+        let signals = self.inner.take_signals(project_id);
+        let local = self.inner.store.read(|state| {
+            state.project(project_id).is_ok_and(|p| p.archived != Some(true))
+                && state.project_server(project_id).is_none()
+        });
+        if !local {
+            return;
+        }
+        for signal in signals {
+            self.on_signal(project_id, &signal).await;
+        }
+        self.check_working(project_id).await;
+        self.start_ready(project_id).await;
+    }
+
+    /// The ticket a session works on now: while it's that ticket's latest
+    /// session, and the ticket takes a place on its rail (working, or its
+    /// session waiting for the user mid-turn).
+    fn working_ticket(&self, project_id: &str, session_id: &str) -> Option<BoardTicket> {
+        let (project, ticket) = self.inner.board.ticket_of_session(session_id)?;
+        (project == project_id && ticket.latest_session() == Some(session_id) && order::takes_a_place(&ticket))
+            .then_some(ticket)
+    }
+
+    /// RAIL-062, RAIL-064: what a ticket's session did.
+    async fn on_signal(&self, project_id: &str, signal: &Signal) {
+        let Some(ticket) = self.working_ticket(project_id, &signal.session_id) else {
+            return;
+        };
+        let board = &self.inner.board;
+        match signal.status {
+            SessionStatus::Working => board.ticket_session_waiting(project_id, &ticket.id, false),
+            SessionStatus::Waiting => board.ticket_session_waiting(project_id, &ticket.id, true),
+            SessionStatus::Done => {
+                self.turn_ended(project_id, &ticket, &signal.session_id, signal.live)
+                    .await;
+            }
+        }
+    }
+
+    /// RAIL-064…RAIL-066, RAIL-080…RAIL-083, RAIL-137: a ticket's session
+    /// ended its turn (`live` when its process still runs): the ticket is
+    /// done, gets its second try, or needs the user.
+    async fn turn_ended(&self, project_id: &str, ticket: &BoardTicket, session_id: &str, live: bool) {
+        let board = &self.inner.board;
+        let failure = self.inner.take_failure(session_id);
+        match outcome(ticket, failure.as_ref(), live) {
+            Outcome::Done => {
+                // RAIL-137: a dropped session's summary is its last words.
+                if ticket.step.is_some() && ticket.report.is_none() {
+                    let report = TicketReport {
+                        at: board.now(),
+                        done: true,
+                        summary: board.last_words(session_id).unwrap_or_default(),
+                        checks: Vec::new(),
+                        prs: Vec::new(),
+                    };
+                    board.set_ticket_report(project_id, &ticket.id, report);
+                }
+                self.ticket_done(project_id, &ticket.id).await;
+            }
+            Outcome::NeedsYou(reason) => board.ticket_needs_you(project_id, &ticket.id, &reason),
+            Outcome::Failed(failure) => self.try_failed(project_id, ticket, &failure).await,
+        }
+    }
+
+    /// RAIL-065, RAIL-066: a ticket done on its rail, its fresh session's
+    /// process stopped.
+    async fn ticket_done(&self, project_id: &str, ticket_id: &str) {
+        if let Err(err) = self.inner.board.ticket_finished(project_id, ticket_id) {
+            tracing::warn!(%err, "[rails] couldn't finish {ticket_id}");
+        }
+    }
+
+    /// RAIL-081, RAIL-082, RAIL-126: a failed try. The first on a simple
+    /// rail gets one more in the same session; a second, or one on a rail
+    /// whose brain is on the board (the brain decides), leaves the ticket
+    /// needing the user.
+    async fn try_failed(&self, project_id: &str, ticket: &BoardTicket, failure: &TryFailure) {
+        let board = &self.inner.board;
+        let brain = self.inner.store.read(|state| {
+            state.board(project_id).is_some_and(|b| {
+                b.rails
+                    .get(&ticket.rail)
+                    .is_some_and(|rail| rail.mode == RailMode::Brain && brain_on_board(b, rail))
+            })
+        });
+        if !brain && let Some(retry) = board.retry_after_failure(project_id, &ticket.id, failure) {
+            if let Err(err) = self
+                .sessions()
+                .deliver(project_id, &retry.session_id, &retry.prompt)
+                .await
+            {
+                let why = format!("Couldn’t start its session: {}", err.message());
+                board.ticket_needs_you(project_id, &ticket.id, &why);
+            }
+            return;
+        }
+        board.ticket_needs_you(project_id, &ticket.id, &failure.for_user());
+    }
+
+    /// RAIL-062, RAIL-067: working tickets whose sessions have gone. One
+    /// archived or taken off the board needs the user; one whose process
+    /// isn't running (the session host restarted, the app was closed while
+    /// it worked) has its turn treated as ended.
+    async fn check_working(&self, project_id: &str) {
+        let working: Vec<(BoardTicket, Option<bool>)> = self.inner.store.read(|state| {
+            let Some(b) = state.board(project_id) else {
+                return Vec::new();
+            };
+            b.tickets
+                .values()
+                .filter(|t| order::takes_a_place(t))
+                .filter_map(|t| {
+                    let session = t.latest_session()?;
+                    Some((t.clone(), b.nodes.get(session).map(|n| n.archived)))
+                })
+                .collect()
+        });
+        let board = &self.inner.board;
+        for (ticket, archived) in working {
+            let Some(session_id) = ticket.latest_session() else {
+                continue;
+            };
+            match archived {
+                None => board.ticket_needs_you(project_id, &ticket.id, SESSION_REMOVED),
+                Some(true) => board.ticket_needs_you(project_id, &ticket.id, SESSION_ARCHIVED),
+                Some(false) if !self.inner.host.is_live(session_id) => {
+                    self.turn_ended(project_id, &ticket, session_id, false).await;
+                }
+                Some(false) => {}
+            }
+        }
+    }
+
+    /// RAIL-052…RAIL-054, RAIL-060, RAIL-069: starts what's ready on the
+    /// board's rails, oldest rails first, each rail's oldest first, while
+    /// its pace leaves a place. A ticket is tried once a step.
+    async fn start_ready(&self, project_id: &str) {
+        let mut tried: HashSet<String> = HashSet::new();
+        loop {
+            let next = self.inner.store.read(|state| {
+                let b = state.board(project_id)?;
+                let tickets = Tickets::new(b.tickets.values());
+                let mut rails: Vec<&BoardRail> = b.rails.values().collect();
+                rails.sort_by(|x, y| x.created_at.total_cmp(&y.created_at));
+                rails.into_iter().find_map(|rail| {
+                    order::to_start(&tickets, rail, brain_on_board(b, rail))
+                        .into_iter()
+                        .find(|t| !tried.contains(&t.id))
+                        .map(|t| (rail.processor, t.clone()))
+                })
+            });
+            let Some((processor, ticket)) = next else {
+                return;
+            };
+            tried.insert(ticket.id.clone());
+            match processor {
+                // RAIL-069: no session: done at once.
+                RailProcessor::None => self.ticket_done(project_id, &ticket.id).await,
+                // RAIL-068's one session taking them in turn is still to
+                // come: until then such a rail starts a fresh one for each,
+                // one at a time.
+                RailProcessor::Fresh | RailProcessor::Session => self.start_fresh(project_id, &ticket).await,
+            }
+        }
+    }
+
+    /// RAIL-060, RAIL-070…RAIL-075: a ready ticket in a session of its own.
+    /// It's `working` before anything else, so it never starts twice; then
+    /// it gets its worktree (one it has already, from an earlier rail or
+    /// try, it keeps), then its session on its first prompt.
+    async fn start_fresh(&self, project_id: &str, ticket: &BoardTicket) {
+        let board = &self.inner.board;
+        let Some(ticket) = board.claim_ticket(project_id, &ticket.id) else {
+            return;
+        };
+        // RAIL-137: a dropped session's ticket goes on in it, with its step.
+        if let Some(step) = ticket.step.clone() {
+            return self.deliver_step(project_id, &ticket, &step).await;
+        }
+        let Ok(project) = self.inner.store.read(|state| state.project(project_id).cloned()) else {
+            return;
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut start = None;
+        if ticket.worktree.is_none() {
+            match self.inner.ticket_worktree(&project, &ticket, &session_id).await {
+                Ok(Some((worktree, from))) => {
+                    board.set_ticket_worktree(project_id, &ticket.id, &worktree);
+                    start = Some(from);
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    board.ticket_needs_you(project_id, &ticket.id, &why);
+                    return;
+                }
+            }
+        }
+        self.env().await;
+        let launcher = CoreLauncher(Arc::downgrade(&self.inner));
+        if let Err(err) = board
+            .start_ticket(project_id, &ticket.id, &session_id, start.as_deref(), &launcher)
+            .await
+        {
+            tracing::warn!(%err, "[rails] {} couldn't start", ticket.label());
+        }
+    }
+
+    /// RAIL-137: a dropped session's step, delivered into it when its
+    /// ticket's turn comes.
+    async fn deliver_step(&self, project_id: &str, ticket: &BoardTicket, step: &str) {
+        let board = &self.inner.board;
+        let found = self.inner.store.read(|state| {
+            let b = state.board(project_id)?;
+            let rail = b.rails.get(&ticket.rail)?.clone();
+            let session = ticket.latest_session()?;
+            Some((rail, session.to_owned(), b.nodes.get(session).map(|n| n.archived)))
+        });
+        let (rail, session_id) = match found {
+            Some((rail, session, Some(false))) => (rail, session),
+            Some((_, _, Some(true))) => return board.ticket_needs_you(project_id, &ticket.id, SESSION_ARCHIVED),
+            _ => return board.ticket_needs_you(project_id, &ticket.id, SESSION_REMOVED),
+        };
+        let prompt = text::step_prompt(ticket, &rail, step);
+        if let Err(err) = self.sessions().deliver(project_id, &session_id, &prompt).await {
+            let why = format!("Couldn’t start its session: {}", err.message());
+            board.ticket_needs_you(project_id, &ticket.id, &why);
+        }
     }
 
     /// TICKET-015: a Claude card dropped on a rail, as a ticket it works on.
@@ -71,18 +358,120 @@ impl Nodus {
     ) -> Result<(), BoardError> {
         let _step = self.inner.rails.step.lock().await;
         let retry = self.inner.board.retry_ticket(project_id, ticket_id, note)?;
-        if let Some(retry) = retry {
-            self.sessions()
+        if let Some(retry) = retry
+            && let Err(err) = self
+                .sessions()
                 .deliver(project_id, &retry.session_id, &retry.prompt)
                 .await
-                .map_err(|err| BoardError::Start(err.message))?;
+        {
+            let why = format!("Couldn’t start its session: {}", err.message());
+            self.inner.board.ticket_needs_you(project_id, ticket_id, &why);
+            return Err(BoardError::Start(err.message));
         }
         Ok(())
     }
 
-    /// RAIL-084 `Mark done`: done as RAIL-065 has it, with what it has.
+    /// RAIL-084 `Mark done`: done as RAIL-065 has it, with what it has, a
+    /// working one's session stopped first.
     pub(crate) async fn mark_ticket_done(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
         let _step = self.inner.rails.step.lock().await;
         self.inner.board.mark_done(project_id, ticket_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodus_domain::TicketCheck;
+    use serde_json::json;
+
+    use super::*;
+
+    fn ticket() -> BoardTicket {
+        serde_json::from_value(json!({
+            "id": "t", "number": 41, "title": "Export", "brief": "Do it.",
+            "source": { "kind": "you" }, "rail": "r", "status": "working",
+            "since": 1, "createdAt": 1, "tries": 1
+        }))
+        .unwrap()
+    }
+
+    fn report(done: bool, checks: &[(&str, bool)]) -> TicketReport {
+        TicketReport {
+            at: 2.0,
+            done,
+            summary: "Added the export.".into(),
+            checks: checks
+                .iter()
+                .map(|(c, p)| TicketCheck {
+                    check: (*c).into(),
+                    passed: *p,
+                })
+                .collect(),
+            prs: Vec::new(),
+        }
+    }
+
+    fn error(error: &str, message: &str) -> TurnError {
+        TurnError {
+            error: error.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn rail_064_a_reported_done_turn_is_done() {
+        let mut t = ticket();
+        t.report = Some(report(true, &[("tests pass", true)]));
+        assert_eq!(outcome(&t, None, true), Outcome::Done);
+        // RAIL-067: one whose process stopped after it reported.
+        assert_eq!(outcome(&t, None, false), Outcome::Done);
+    }
+
+    #[test]
+    fn rail_080_why_a_try_failed() {
+        let mut t = ticket();
+        assert_eq!(outcome(&t, None, true), Outcome::Failed(TryFailure::NoReport));
+        assert_eq!(outcome(&t, None, false), Outcome::Failed(TryFailure::Stopped));
+        t.report = Some(report(false, &[]));
+        assert_eq!(
+            outcome(&t, None, true),
+            Outcome::Failed(TryFailure::NotDone("Added the export.".into()))
+        );
+        t.report = Some(report(true, &[("tests pass", false), ("lint", true)]));
+        assert_eq!(
+            outcome(&t, None, true),
+            Outcome::Failed(TryFailure::ChecksFailed(vec!["tests pass".into()]))
+        );
+        let failed = error("server_error", "API Error: 500 Internal server error");
+        assert_eq!(
+            outcome(&t, Some(&failed), true),
+            Outcome::Failed(TryFailure::Error("API Error: 500 Internal server error".into()))
+        );
+        assert_eq!(
+            outcome(&t, Some(&error("server_error", "")), true),
+            Outcome::Failed(TryFailure::Error("server_error".into()))
+        );
+    }
+
+    #[test]
+    fn rail_083_an_account_that_stopped_working_is_the_users_at_once() {
+        for code in ACCOUNT_ERRORS {
+            let failed = error(code, "Invalid API key · Please run /login");
+            assert_eq!(
+                outcome(&ticket(), Some(&failed), true),
+                Outcome::NeedsYou("Invalid API key · Please run /login".into())
+            );
+        }
+    }
+
+    #[test]
+    fn rail_137_a_dropped_sessions_turn_that_ends_well_is_done() {
+        let mut t = ticket();
+        t.step = Some("Ship it.".into());
+        assert_eq!(outcome(&t, None, true), Outcome::Done);
+        assert_eq!(
+            outcome(&t, Some(&error("server_error", "boom")), true),
+            Outcome::Failed(TryFailure::Error("boom".into()))
+        );
     }
 }

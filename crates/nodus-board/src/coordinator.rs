@@ -403,8 +403,16 @@ impl Board {
 
     /// COORD-020: what a member's ended turn says: Claude's last words.
     pub fn turn_words(&self, session_id: &str) -> String {
-        let words = self
-            .store
+        match self.last_words(session_id) {
+            Some(words) => format!("ended its turn: {words}"),
+            None => "ended its turn".to_owned(),
+        }
+    }
+
+    /// Claude's last words in a session's transcript, trimmed and cut to
+    /// 600 units (COORD-020, RAIL-137).
+    pub fn last_words(&self, session_id: &str) -> Option<String> {
+        self.store
             .read(|state| state.project_id_for_session(session_id).map(str::to_owned))
             .and_then(|project_id| self.project(&project_id).ok())
             .and_then(|project| {
@@ -413,11 +421,7 @@ impl Board {
             })
             .and_then(|meta| meta.last_assistant_text)
             .map(|w| slice_utf16(trim(&w), 0, WORDS_MAX))
-            .filter(|w| !w.is_empty());
-        match words {
-            Some(words) => format!("ended its turn: {words}"),
-            None => "ended its turn".to_owned(),
-        }
+            .filter(|w| !w.is_empty())
     }
 
     /// COORD-021: the reports due now, each `(project, coordinator, text)`,

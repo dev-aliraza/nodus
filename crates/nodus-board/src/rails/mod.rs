@@ -17,6 +17,7 @@ pub mod diagram;
 pub mod order;
 pub mod outputs;
 pub mod text;
+mod turns;
 
 use std::collections::HashSet;
 
@@ -805,6 +806,8 @@ impl Board {
                 Some(session_id) => {
                     t.status = TicketStatus::Working;
                     t.tries = 1;
+                    // RAIL-064: the try is judged by its own report.
+                    t.report = None;
                     if let Some(node) = board.nodes.get_mut(&session_id) {
                         node.set_ticket(Some(ticket_id));
                     }
@@ -825,6 +828,19 @@ impl Board {
     /// core then has its rail's arrows act. A working ticket's session is
     /// stopped first, as a fresh rail's is once its ticket is done (RAIL-066).
     pub fn mark_done(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
+        self.finish(project_id, ticket_id, true)
+    }
+
+    /// RAIL-065, RAIL-066: a ticket done on its rail, with what it has. A
+    /// fresh session's process is stopped once its ticket is done; the
+    /// rail's one session goes on, unless `stop_working` asks for a working
+    /// one's turn to be stopped too (`Mark done`).
+    pub(crate) fn finish(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        stop_working: bool,
+    ) -> Result<BoardTicket, BoardError> {
         let now = self.now();
         let mut effects = Effects::default();
         let ticket = self.store.update(|state| {
@@ -855,7 +871,7 @@ impl Board {
                 if rails_own {
                     node.set_ticket(None);
                 }
-                if working || !rails_own {
+                if (working && stop_working) || !rails_own {
                     effects.stop.push(session.to_owned());
                 }
             }

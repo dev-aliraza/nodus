@@ -373,15 +373,12 @@ impl Nodus {
                 move |transcript| pending_work.has_pending_work(transcript),
             );
             let endpoint = Arc::new(HookEndpoint::new());
-            // SRV-142: a server records who sent each prompt as its hook comes.
-            let session_input: Arc<dyn hooks::SessionInput> = if config.hosting.is_some() {
-                Arc::new(crate::prompts::PromptInput {
-                    status: status.clone(),
-                    core: core.clone(),
-                })
-            } else {
-                Arc::new(status.clone())
-            };
+            // SRV-142: a server records who sent each prompt as its hook
+            // comes; RAIL-085: the app keeps how each turn failed.
+            let session_input: Arc<dyn hooks::SessionInput> = Arc::new(crate::prompts::PromptInput {
+                status: status.clone(),
+                core: core.clone(),
+            });
             let wiring = Wiring {
                 events: Arc::clone(&sink),
                 status: session_input,
@@ -555,6 +552,8 @@ impl Nodus {
                 Err(ClientError::Failed(err)) => tracing::error!("[host] connect failed {err}"),
             }
             self.inner.notify.arm();
+            // RAIL-053: rails are stepped once their sessions are known.
+            self.inner.rails_launched();
             // SRV-160: the saved servers, connecting from now on.
             self.connect_servers().await;
             Ok(())
