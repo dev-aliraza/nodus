@@ -115,6 +115,13 @@ pub(crate) enum Gesture {
         start: GPoint<Pixels>,
         rect: Rect,
     },
+    /// A rail's bottom-right corner pressed: it's resized from `rect` as
+    /// the pointer moves from `start`, its top-left kept (RAIL-028).
+    RailResize {
+        id: String,
+        start: GPoint<Pixels>,
+        rect: Rect,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +262,8 @@ pub struct BoardCanvas {
     pub goal_dialog: Option<super::goals::GoalAsk>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
+    /// Rails' fields, cards and dialogs (spec 23).
+    pub(crate) rails: super::rails::RailsUi,
 
     /// The card a search jump flashes, since when (BOARD-036).
     pub(crate) flash: Option<(String, Instant)>,
@@ -375,6 +384,7 @@ impl BoardCanvas {
             view_dialog: None,
             goal_dialog: None,
             coordinator_dialog: false,
+            rails: super::rails::RailsUi::default(),
             flash: None,
             flash_timer: None,
             toast: None,
@@ -625,6 +635,20 @@ impl BoardCanvas {
         let nodes = &self.nodes;
         let rect_of = |id: &str| nodes.iter().find(|n| n.id == id).map(FlowNode::rect);
         self.moments.observe(&board, Instant::now(), now_ms, still, &rect_of);
+        // RAIL-110: tickets that left a rail along an arrow ride it.
+        let is_rail = |id: Option<&str>| id.is_some_and(|id| board.rails.iter().any(|r| r.id == id));
+        let lengths: HashMap<String, f64> = board
+            .links
+            .iter()
+            .filter(|l| is_rail(l.from.node.as_deref()) && is_rail(l.to.node.as_deref()))
+            .filter_map(|l| {
+                let line = self.link_line(l)?;
+                let len: f64 = line.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+                Some((l.id.clone(), len))
+            })
+            .collect();
+        self.moments
+            .observe_transits(&board, Instant::now(), still, &|id| lengths.get(id).copied());
         self.sync_selection(cx);
         self.flight_timer = scene::next_landing(&self.flights).map(|until| {
             let wait = (until - now).max(0.0) + 20.0;
@@ -1098,6 +1122,7 @@ impl BoardCanvas {
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
             || self.coordinator_dialog
+            || self.rails.dialog_open()
             || self.search_open
             // ACT-053: the actions rail's dialog, menu or delete confirmation.
             || crate::actions::overlay_open(cx)

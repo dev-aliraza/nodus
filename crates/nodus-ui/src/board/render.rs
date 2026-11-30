@@ -177,6 +177,15 @@ impl BoardCanvas {
                     Motion::Position(420, 0, motion::ease_out)
                 }
             }
+            // RAIL-027, RAIL-028: a rail glides as a tile does, and follows
+            // the pointer with no glide while it's resized.
+            NodeKind::Rail { .. } => {
+                if self.held.contains_key(&node.id) {
+                    Motion::None
+                } else {
+                    Motion::Box(420)
+                }
+            }
             // SHAPE-010: as notes, so ⌘Z and a session's moves glide.
             NodeKind::Shape { .. } => {
                 if self.moving_section {
@@ -476,6 +485,7 @@ impl BoardCanvas {
                     cx,
                 )
             }
+            NodeKind::Rail { index } => self.render_rail(snapshot, *index, drawn.w, drawn.h, z, false, window, cx),
             NodeKind::Section { index, count, status } => {
                 let props = SectionProps {
                     section: snapshot.sections[*index].clone(),
@@ -521,6 +531,22 @@ impl BoardCanvas {
                 .child(content)
                 .child(header)
                 .children(zones)
+                .into_any_element();
+        }
+        // RAIL-027, RAIL-028: a rail takes the pointer over its whole lane,
+        // and its bottom-right corner resizes it.
+        if let NodeKind::Rail { .. } = node.kind {
+            let zone = (!self.read_only()).then(|| self.rail_resize_zone(&id, w, h, cx));
+            return self
+                .node_hit(div().id(element_id), &id, cx)
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .h(px(h))
+                .when(node.dragging, |d| d.cursor(CursorStyle::ClosedHand))
+                .child(content)
+                .children(zone)
                 .into_any_element();
         }
         // Pile cards under the top one let the pointer through to the archive.
@@ -621,6 +647,33 @@ impl BoardCanvas {
             )
             .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
             .on_pinch(cx.listener(|this, e, _, cx| this.pinch(e, cx)))
+    }
+
+    /// RAIL-028: the 16-unit zone at a rail's bottom-right corner, over a
+    /// rail drawn `w`×`h` screen px.
+    fn rail_resize_zone(&self, id: &str, w: f32, h: f32, cx: &mut Context<'_, Self>) -> AnyElement {
+        let side = (super::rails::RESIZE_ZONE * self.viewport.zoom) as f32;
+        let id = id.to_owned();
+        div()
+            .id(ElementId::Name(format!("rail-resize-{id}").into()))
+            .absolute()
+            .left(px(w - side))
+            .top(px(h - side))
+            .w(px(side))
+            .h(px(side))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_rail_resize(&id, e.position, window, cx);
+                }),
+            )
+            // No click handler: the release lands on it, and the board must
+            // see it to end the resize (as a frame's edges do).
+            .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
+            .into_any_element()
     }
 
     /// The post-marquee selection rectangle (`NodesSelection`), over the nodes.
@@ -1262,6 +1315,8 @@ impl Render for BoardCanvas {
                 let at = this.bounds.contains(&at).then(|| this.to_flow(at));
                 this.add_images(paths.paths().to_vec(), at, cx);
             }));
+        // TICKET-020: the card of the ticket the pointer rests on.
+        let ticket_card = self.render_ticket_card(window, cx);
         let ink_dock = (!read_only).then(|| self.render_ink_dock(window, cx));
         // SHAPE-063: the menu of shapes, over the board's surface.
         let shape_menu = self.render_shape_menu(window, cx);
@@ -1281,6 +1336,8 @@ impl Render for BoardCanvas {
         // GOAL-010: and the New goal dialog.
         views_layer.extend(super::goal_dialog::render(self, window, cx));
         views_layer.extend(super::coordinator_dialog::render(self, window, cx));
+        // Spec 23: rails' dialogs.
+        views_layer.extend(super::rail_dialogs::render(self, window, cx));
 
         div()
             .id("board-canvas")
@@ -1346,6 +1403,7 @@ impl Render for BoardCanvas {
             .children(following)
             .child(pill)
             .child(minimap)
+            .children(ticket_card)
             .children(bar)
             .children(spot)
             .children(search)

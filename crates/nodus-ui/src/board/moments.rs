@@ -29,6 +29,15 @@ pub const PULSE_MS: f64 = 1250.0;
 const MESSAGE_GAP_MS: u64 = 300;
 /// At most this many messages run at once; more just arrive.
 const MAX_MESSAGES: usize = 12;
+/// RAIL-111: a ticket in transit folds to its pill, rides its rail's arrow
+/// and unfolds in the next rail; tickets leaving one rail together set off
+/// this far apart.
+pub const FOLD_MS: f64 = 160.0;
+pub const UNFOLD_MS: f64 = 200.0;
+const TRANSIT_GAP_MS: u64 = 120;
+/// RAIL-111: the ride takes 1.1 ms a board unit of the arrow, within these.
+const RIDE_MIN_MS: f64 = 480.0;
+const RIDE_MAX_MS: f64 = 1400.0;
 /// A run this long gets the ring when it finishes (MOTION-031).
 const LONG_RUN: Duration = Duration::from_secs(30);
 /// What Claude made this recently is drawn; older (⌘Z bringing it back, a
@@ -181,6 +190,72 @@ pub struct Message {
     pub opens: bool,
 }
 
+/// RAIL-110: a ticket leaving a rail along an arrow: moved on, or a copy
+/// made of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transit {
+    /// The ticket that arrives (a copy's own id).
+    pub ticket: String,
+    pub from_rail: String,
+    pub to_rail: String,
+    /// The arrow it rides.
+    pub link: String,
+    /// A copy: the original stays where it was, so nothing folds there.
+    pub copy: bool,
+    /// When it sets off.
+    pub at: Instant,
+    pub ride_ms: f64,
+}
+
+/// Where a ticket in transit is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Leg {
+    /// Its chip folding to its pill where it was, 0…1 (0 while it waits
+    /// to set off).
+    Fold(f32),
+    /// Its pill along the arrow, 0…1 (linear).
+    Ride(f32),
+    /// Unfolding into its chip in the next rail, 0…1.
+    Unfold(f32),
+}
+
+impl Transit {
+    fn fold_ms(&self) -> f64 {
+        if self.copy { 0.0 } else { FOLD_MS }
+    }
+
+    fn end_ms(&self) -> f64 {
+        self.fold_ms() + self.ride_ms + UNFOLD_MS
+    }
+
+    /// Where it is at `now`; None once it has arrived.
+    pub fn leg(&self, now: Instant) -> Option<Leg> {
+        if now < self.at {
+            return Some(Leg::Fold(0.0));
+        }
+        let ms = since(self.at, now);
+        let fold = self.fold_ms();
+        if ms < fold {
+            Some(Leg::Fold((ms / fold) as f32))
+        } else if ms < fold + self.ride_ms {
+            Some(Leg::Ride(((ms - fold) / self.ride_ms) as f32))
+        } else if ms < self.end_ms() {
+            Some(Leg::Unfold(((ms - fold - self.ride_ms) / UNFOLD_MS) as f32))
+        } else {
+            None
+        }
+    }
+
+    /// Milliseconds since its fold ended (negative before), for its place
+    /// fading in on the rail it left (RAIL-111).
+    pub fn since_fold(&self, now: Instant) -> f64 {
+        if now < self.at {
+            return -self.fold_ms();
+        }
+        since(self.at, now) - self.fold_ms()
+    }
+}
+
 /// Something new from Claude, waiting to be put in its session's drawing.
 struct New {
     id: String,
@@ -212,6 +287,10 @@ pub struct Moments {
     talks: HashSet<String>,
     pairs: HashSet<(String, String)>,
     messages: Vec<Message>,
+    /// RAIL-110: the rail each ticket was on in the board seen last (none
+    /// before the first), and the tickets in transit.
+    ticket_rails: Option<HashMap<String, String>>,
+    transits: Vec<Transit>,
 }
 
 impl Moments {
@@ -527,6 +606,7 @@ impl Moments {
         self.starts.retain(|_, at| within(at, PULSE_MS));
         self.messages.retain(|m| within(&m.at, PULSE_MS));
         self.drawings.retain(|d| d.ms(now) < d.end_ms());
+        self.transits.retain(|t| t.leg(now).is_some());
     }
 
     /// Something is moving: the board wants the next frame.
@@ -537,7 +617,76 @@ impl Moments {
             && self.pulses.is_empty()
             && self.starts.is_empty()
             && self.messages.is_empty()
-            && self.drawings.is_empty())
+            && self.drawings.is_empty()
+            && self.transits.is_empty())
+    }
+
+    /// RAIL-110: tickets that left a rail along an arrow since the board
+    /// seen last: one whose rail changed, or a new copy, where an arrow
+    /// runs from the rail it (or its original) was on to the one it's on.
+    /// With no arrow between them it just appears (RAIL-113), and what was
+    /// already there when the board opened stays put. `link_len` is how
+    /// long an arrow is drawn, in board units.
+    pub fn observe_transits(
+        &mut self,
+        board: &BoardSnapshot,
+        now: Instant,
+        still: bool,
+        link_len: &dyn Fn(&str) -> Option<f64>,
+    ) {
+        let rails: HashMap<String, String> = board.tickets.iter().map(|t| (t.id.clone(), t.rail.clone())).collect();
+        let Some(before) = self.ticket_rails.replace(rails) else {
+            return;
+        };
+        if still {
+            return;
+        }
+        for ticket in &board.tickets {
+            let left = match before.get(&ticket.id) {
+                Some(old) => (old != &ticket.rail).then(|| (old.clone(), false)),
+                None => ticket
+                    .copied_from
+                    .as_deref()
+                    .and_then(|o| board.tickets.iter().find(|t| t.id == o))
+                    .map(|o| (o.rail.clone(), true)),
+            };
+            let Some((from, copy)) = left.filter(|(from, _)| from != &ticket.rail) else {
+                continue;
+            };
+            let Some(link) = board.links.iter().find(|l| {
+                l.from.node.as_deref() == Some(from.as_str()) && l.to.node.as_deref() == Some(ticket.rail.as_str())
+            }) else {
+                continue;
+            };
+            let ride_ms = (link_len(&link.id).unwrap_or(0.0) * 1.1).clamp(RIDE_MIN_MS, RIDE_MAX_MS);
+            let at = self
+                .transits
+                .iter()
+                .filter(|t| t.from_rail == from)
+                .map(|t| t.at + Duration::from_millis(TRANSIT_GAP_MS))
+                .max()
+                .map_or(now, |next| next.max(now));
+            self.transits.retain(|t| t.ticket != ticket.id);
+            self.transits.push(Transit {
+                ticket: ticket.id.clone(),
+                from_rail: from,
+                to_rail: ticket.rail.clone(),
+                link: link.id.clone(),
+                copy,
+                at,
+                ride_ms,
+            });
+        }
+    }
+
+    /// RAIL-110: the ticket's transit, while it's under way.
+    pub fn transit(&self, ticket: &str) -> Option<&Transit> {
+        self.transits.iter().find(|t| t.ticket == ticket)
+    }
+
+    /// RAIL-112: the tickets in transit and where each is.
+    pub fn transits(&self, now: Instant) -> impl Iterator<Item = (&Transit, Leg)> {
+        self.transits.iter().filter_map(move |t| t.leg(now).map(|l| (t, l)))
     }
 
     /// Where `id` is in its arrival; None once it's simply there.
@@ -813,6 +962,126 @@ mod tests {
         let done = now + Duration::from_secs(5);
         m.tick(done);
         assert!(!m.active());
+    }
+
+    fn ticket(id: &str, rail: &str, copied_from: Option<&str>) -> nodus_domain::BoardTicket {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "number": 1, "title": "T", "brief": "B", "source": { "kind": "you" },
+            "rail": rail, "status": "waiting", "since": 0, "createdAt": 0, "copiedFrom": copied_from,
+        }))
+        .unwrap()
+    }
+
+    fn arrow(id: &str, from: &str, to: &str) -> nodus_domain::BoardLink {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "from": { "node": from, "x": 0, "y": 0 }, "to": { "node": to, "x": 0, "y": 0 },
+            "color": "graphite", "label": "", "createdAt": 0,
+        }))
+        .unwrap()
+    }
+
+    fn rails(tickets: Vec<nodus_domain::BoardTicket>, links: Vec<nodus_domain::BoardLink>) -> BoardSnapshot {
+        BoardSnapshot {
+            tickets,
+            links,
+            ..board(vec![])
+        }
+    }
+
+    #[test]
+    fn rail_110_a_ticket_moved_along_an_arrow_travels() {
+        let mut m = Moments::default();
+        let now = Instant::now();
+        let link = arrow("l", "code", "review");
+        m.observe_transits(
+            &rails(vec![ticket("t", "code", None)], vec![link.clone()]),
+            now,
+            false,
+            &|_| None,
+        );
+        assert!(
+            m.transit("t").is_none(),
+            "what was there when the board opened stays put"
+        );
+        let moved = rails(
+            vec![ticket("t", "code", None), ticket("u", "code", None)],
+            vec![link.clone()],
+        );
+        m.observe_transits(&moved, now, false, &|_| None);
+        let moved = rails(
+            vec![ticket("t", "review", None), ticket("u", "review", None)],
+            vec![link],
+        );
+        m.observe_transits(&moved, now, false, &|_| Some(1000.0));
+        let t = m.transit("t").cloned().unwrap();
+        assert_eq!(
+            (t.from_rail.as_str(), t.to_rail.as_str(), t.link.as_str(), t.copy),
+            ("code", "review", "l", false)
+        );
+        assert_eq!(t.ride_ms, 1100.0);
+        assert_eq!(t.leg(now), Some(Leg::Fold(0.0)));
+        let ride = now + Duration::from_millis(160 + 550);
+        assert!(matches!(t.leg(ride), Some(Leg::Ride(p)) if (p - 0.5).abs() < 0.01));
+        assert!(matches!(
+            t.leg(now + Duration::from_millis(160 + 1100 + 100)),
+            Some(Leg::Unfold(_))
+        ));
+        assert_eq!(t.leg(now + Duration::from_millis(160 + 1100 + 200)), None);
+        // RAIL-111: the second leaving the same rail sets off 120 ms later.
+        let u = m.transit("u").unwrap();
+        assert_eq!(u.at.duration_since(t.at), Duration::from_millis(120));
+        assert!(m.active());
+        m.tick(now + Duration::from_secs(5));
+        assert!(!m.active());
+    }
+
+    #[test]
+    fn rail_110_a_copy_travels_from_its_originals_rail() {
+        let mut m = Moments::default();
+        let now = Instant::now();
+        let links = vec![arrow("a", "code", "review"), arrow("b", "code", "docs")];
+        m.observe_transits(
+            &rails(vec![ticket("t", "code", None)], links.clone()),
+            now,
+            false,
+            &|_| None,
+        );
+        let copied = rails(
+            vec![
+                ticket("t", "code", None),
+                ticket("c1", "review", Some("t")),
+                ticket("c2", "docs", Some("t")),
+            ],
+            links,
+        );
+        m.observe_transits(&copied, now, false, &|_| Some(10.0));
+        let c1 = m.transit("c1").unwrap();
+        assert!(c1.copy && c1.link == "a" && c1.ride_ms == 480.0);
+        assert_eq!(
+            c1.leg(now),
+            Some(Leg::Ride(0.0)),
+            "a copy doesn't fold: its original stays"
+        );
+        assert_eq!(m.transit("c2").unwrap().link, "b");
+        assert!(m.transit("t").is_none());
+    }
+
+    #[test]
+    fn rail_113_with_no_arrow_it_just_appears() {
+        let mut m = Moments::default();
+        let now = Instant::now();
+        m.observe_transits(&rails(vec![ticket("t", "code", None)], vec![]), now, false, &|_| None);
+        m.observe_transits(&rails(vec![ticket("t", "review", None)], vec![]), now, false, &|_| None);
+        assert!(m.transit("t").is_none());
+        // Nor while the board is drawn still.
+        let link = arrow("l", "review", "release");
+        m.observe_transits(
+            &rails(vec![ticket("t", "release", None)], vec![link]),
+            now,
+            true,
+            &|_| None,
+        );
+        assert!(m.transit("t").is_none());
     }
 
     #[test]

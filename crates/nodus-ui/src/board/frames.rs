@@ -40,12 +40,14 @@ pub(crate) fn groupable(n: &FlowNode) -> bool {
             NodeKind::Card { stack, .. } => stack.is_none(),
             NodeKind::Note { index } => index.is_some(),
             NodeKind::View { .. } | NodeKind::Shape { .. } => true,
-            // SCHED-033: a tile stays where it is put.
+            // SCHED-033: a tile stays where it is put. RAIL-020: a rail
+            // isn't put in frames or groups.
             NodeKind::Archive { .. }
             | NodeKind::Pad
             | NodeKind::Section { .. }
             | NodeKind::Tile { .. }
-            | NodeKind::Goal { .. } => false,
+            | NodeKind::Goal { .. }
+            | NodeKind::Rail { .. } => false,
         }
 }
 
@@ -330,7 +332,7 @@ impl BoardCanvas {
                 NodeKind::Shape { .. } => shapes.push((id.clone(), Point { x, y })),
                 NodeKind::Tile { .. } => tiles.push((id.clone(), Point { x, y })),
                 NodeKind::Goal { .. } => goals.push((id.clone(), Point { x, y })),
-                NodeKind::Archive { .. } | NodeKind::Pad | NodeKind::Note { index: None } => {}
+                NodeKind::Rail { .. } | NodeKind::Archive { .. } | NodeKind::Pad | NodeKind::Note { index: None } => {}
             }
         }
         self.state.update(cx, |s, cx| {

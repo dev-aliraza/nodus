@@ -66,10 +66,12 @@ pub enum Icon {
     Columns2,
     Clock,
     GitFork,
+    /// Lucide `train-track`: a rail (spec 23).
+    TrainTrack,
 }
 
 impl Icon {
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 56] = [
         Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
@@ -125,6 +127,7 @@ impl Icon {
         Self::Columns2,
         Self::Clock,
         Self::GitFork,
+        Self::TrainTrack,
     ];
 
     pub fn name(self) -> &'static str {
@@ -184,6 +187,7 @@ impl Icon {
             Self::Columns2 => "columns-2",
             Self::Clock => "clock",
             Self::GitFork => "git-fork",
+            Self::TrainTrack => "train-track",
         }
     }
 
@@ -320,6 +324,9 @@ impl Icon {
             }
             Self::Server => {
                 r#"<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>"#
+            }
+            Self::TrainTrack => {
+                r#"<path d="M2 17 17 2"/><path d="m2 14 8 8"/><path d="m5 11 8 8"/><path d="m8 8 8 8"/><path d="m11 5 8 8"/><path d="m14 2 8 8"/><path d="M7 22 22 7"/>"#
             }
         }
     }

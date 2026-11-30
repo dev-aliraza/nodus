@@ -208,11 +208,16 @@ impl BoardCanvas {
 
         let input = self.render_label_input(&t, window, cx);
         let link_labels = self.render_link_labels(&t, window, cx);
+        // RAIL-102, RAIL-110: arrows' transfer chips, and tickets riding them.
+        let transfers = self.render_link_transfers(&t, window);
+        let pills = self.render_transit_pills(&t);
         div()
             .absolute()
             .size_full()
             .child(layer)
             .children(link_labels)
+            .children(transfers)
+            .children(pills)
             .children(labels)
             .children(input)
             .into_any_element()

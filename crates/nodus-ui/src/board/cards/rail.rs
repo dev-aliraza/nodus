@@ -1,0 +1,996 @@
+//! A rail on the board (spec 23): a tinted lane with no edge or shadow
+//! (RAIL-020, RAIL-021), its header with the name, mode and pace
+//! (RAIL-022, RAIL-023), its tickets drawn as a diagram with the arrows
+//! between them and the places of those that moved on (RAIL-040…RAIL-048),
+//! the add row (TICKET-010), the footer with its progress (RAIL-025), what an
+//! empty one says (RAIL-026), its ports (RAIL-024) and its hot style while a
+//! note is dragged over it (RAIL-034). Inside the lane, lengths are board
+//! units ([`fu`]). The ticket's card, which floats over the board in screen
+//! pixels, is here too (TICKET-020).
+
+use std::time::Instant;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, CursorStyle, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, PathBuilder, PathStyle, Rgba, StatefulInteractiveElement, Styled, Window, canvas,
+    div, point, px,
+};
+use lyon::tessellation::{LineCap, LineJoin, StrokeOptions};
+use nodus_board::geometry::Point;
+use nodus_board::rails::diagram::{self, CHIP_H, CHIP_W, HEADER_H, INSET};
+use nodus_board::rails::order::{self, Tickets};
+use nodus_board::rails::outputs::{self, FooterCounts};
+use nodus_board::routes;
+use nodus_domain::{BoardRail, BoardSnapshot, InkColor, RailMode, TicketStatus};
+
+use super::ticket::{self, ChipLook, Tone};
+use crate::board::canvas::BoardCanvas;
+use crate::board::moments::Leg;
+use crate::board::overlays::ink::{link_rgba, shape_tone};
+use crate::board::units::fu;
+use crate::components::icon::{Icon, icon};
+use crate::components::tooltip::native_tooltip;
+use crate::theme::{self, fonts, motion, tokens::Tokens};
+
+/// RAIL-021: the lane's corners.
+const RADIUS: f32 = 16.0;
+/// RAIL-024: a port's size and edge.
+const PORT: f32 = 10.0;
+const PORT_EDGE: f32 = 1.5;
+/// RAIL-047: a need's arrow: its width, head, and where it bends.
+const ARROW_W: f32 = 1.25;
+const ARROW_HEAD: f64 = 6.0;
+const ARROW_DROP: f64 = 12.0;
+const ARROW_BEND: f64 = 6.0;
+/// TICKET-020: the ticket's card.
+pub const CARD_W: f32 = 320.0;
+const CARD_MAX_H: f32 = 420.0;
+
+/// RAIL-047: the line a need's arrow runs along, in the rail's units:
+/// straight down in one column; else down 12, across, then down, its bends
+/// rounded.
+pub fn arrow_line(start: Point, end: Point) -> Vec<Point> {
+    if (start.x - end.x).abs() < 0.5 {
+        return vec![start, end];
+    }
+    let mid = start.y + ARROW_DROP;
+    let corners = [start, Point { x: start.x, y: mid }, Point { x: end.x, y: mid }, end];
+    routes::rounded(&corners, ARROW_BEND)
+}
+
+/// The purple of what a rail's brain set (SHAPE-013's words and edge tones).
+fn brain_tone(t: &Tokens) -> (Rgba, Rgba) {
+    let (_, edge, words) = shape_tone(t, InkColor::Purple);
+    (edge, words)
+}
+
+/// A port on a rail's edge (RAIL-024): where, in the rail's units; its edge
+/// (a link's colour where one meets it); whether a drag from it draws a
+/// link into the rail.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Port {
+    pub at: Point,
+    pub edge: Option<Rgba>,
+    pub into: bool,
+}
+
+/// RAIL-024: a rail's ports: one where each of its links meets its box, and
+/// at the middle of a side no link meets. A port on the left side takes
+/// links in.
+pub fn ports(w: f64, h: f64, ends: &[(Point, Rgba)]) -> Vec<Port> {
+    let left = |p: &Point| p.x <= 0.5;
+    let right = |p: &Point| p.x >= w - 0.5;
+    let mut out: Vec<Port> = ends
+        .iter()
+        .map(|(at, color)| Port {
+            at: *at,
+            edge: Some(*color),
+            into: left(at),
+        })
+        .collect();
+    if !ends.iter().any(|(p, _)| left(p)) {
+        out.push(Port {
+            at: Point { x: 0.0, y: h / 2.0 },
+            edge: None,
+            into: true,
+        });
+    }
+    if !ends.iter().any(|(p, _)| right(p)) {
+        out.push(Port {
+            at: Point { x: w, y: h / 2.0 },
+            edge: None,
+            into: false,
+        });
+    }
+    out
+}
+
+impl BoardCanvas {
+    /// A rail's lane and everything in it, `w`×`h` board units as drawn.
+    /// `still` (the loupe's lens) draws it without what the pointer works.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_rail(
+        &mut self,
+        board: &BoardSnapshot,
+        index: usize,
+        w: f64,
+        h: f64,
+        zoom: f32,
+        still: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let t = theme::tokens(cx);
+        let rail = &board.rails[index];
+        let tickets = Tickets::new(&board.tickets);
+        let layout = Self::rail_layout(board, rail, w);
+        let counts = outputs::footer_counts(rail, &tickets);
+        let is_rail = |id: &str| board.rails.iter().any(|r| r.id == id);
+        let moves_on = outputs::leads_to_a_rail(&board.links, &rail.id, is_rail);
+        let rail_name = |id: &str| board.rails.iter().find(|r| r.id == id).map(|r| r.name.clone());
+        let interactive = !still && !self.read_only();
+        let hot = !still && self.rails.hot.as_deref() == Some(rail.id.as_str());
+        let now = Instant::now();
+        let rid = rail.id.clone();
+
+        // RAIL-021, RAIL-034: the lane, and its hot style.
+        let lane = div()
+            .absolute()
+            .inset_0()
+            .rounded(fu(RADIUS))
+            .bg(t.bg_sunken)
+            .when(hot, |d| {
+                let accent = t.accent;
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(fu(RADIUS))
+                        .bg(Rgba { a: 0.06, ..accent })
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    ticket::dashed_rect(
+                                        bounds.origin,
+                                        f32::from(bounds.size.width),
+                                        f32::from(bounds.size.height),
+                                        RADIUS * zoom,
+                                        1.5 * zoom,
+                                        (6.0 * zoom, 4.0 * zoom),
+                                        accent,
+                                        window,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
+                )
+            });
+
+        // RAIL-047: the needs' arrows, under the chips.
+        let (brain_edge, brain_words) = brain_tone(&t);
+        let plain = Rgba {
+            a: t.text_tertiary.a * 0.7,
+            ..t.text_tertiary
+        };
+        let arrows: Vec<(Vec<Point>, bool)> = layout
+            .arrows
+            .iter()
+            .map(|a| (arrow_line(a.start, a.end), a.brain))
+            .collect();
+        let arrows_layer = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let z = f64::from(zoom);
+                let at = |p: Point| {
+                    point(
+                        bounds.origin.x + px((p.x * z) as f32),
+                        bounds.origin.y + px((p.y * z) as f32),
+                    )
+                };
+                for (line, brain) in &arrows {
+                    let color = if *brain { brain_edge } else { plain };
+                    paint_arrow(line, *brain, color, zoom, &at, window);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        // RAIL-044…RAIL-048: the chips and places.
+        let mut chips: Vec<AnyElement> = Vec::new();
+        for slot in &layout.slots {
+            let Some(tk) = tickets.get(&slot.id) else { continue };
+            let transit = self.moments.transit(&slot.id).cloned();
+            let (x, y) = (slot.rect.x as f32, slot.rect.y as f32);
+            let at = |el: gpui::Stateful<gpui::Div>| {
+                el.absolute()
+                    .left(fu(x))
+                    .top(fu(y))
+                    .w(fu(CHIP_W as f32))
+                    .h(fu(CHIP_H as f32))
+            };
+            if let Some(to) = &slot.moved_to {
+                // RAIL-111: the chip folds where it was, and its place fades
+                // in as the fold ends.
+                let leaving = transit.as_ref().filter(|tr| !tr.copy && tr.from_rail == rail.id);
+                let (fold, place_opacity) = match leaving.and_then(|tr| tr.leg(now).map(|l| (tr, l))) {
+                    Some((_, Leg::Fold(p))) => (Some(motion::ease_in_out(p)), 0.0),
+                    Some((tr, _)) => (None, (tr.since_fold(now) / 160.0).clamp(0.0, 1.0) as f32),
+                    None => (None, 1.0),
+                };
+                let el = at(div().id(ElementId::Name(format!("rail-place-{}", tk.id).into())));
+                let el = match fold {
+                    Some(e) => el.child(ticket::chip(
+                        tk,
+                        ChipLook {
+                            fold: e,
+                            ..ChipLook::default()
+                        },
+                        zoom,
+                        &t,
+                        window,
+                        cx,
+                    )),
+                    None => {
+                        let to = rail_name(to).unwrap_or_default();
+                        el.child(ticket::place(ticket::place_text(tk, &to), place_opacity, zoom, &t))
+                    }
+                };
+                let el = if still {
+                    el
+                } else {
+                    let id = tk.id.clone();
+                    el.cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_ticket(&id, cx)))
+                };
+                chips.push(el.into_any_element());
+                continue;
+            }
+            // RAIL-111: an arriving ticket isn't drawn until it unfolds.
+            let arriving = transit
+                .as_ref()
+                .filter(|tr| tr.to_rail == rail.id && tr.ticket == tk.id);
+            let fold = match arriving.and_then(|tr| tr.leg(now)) {
+                Some(Leg::Fold(_) | Leg::Ride(_)) => continue,
+                Some(Leg::Unfold(p)) => 1.0 - motion::ease_out(p),
+                None => 0.0,
+            };
+            let look = ChipLook {
+                faded: tk.status == TicketStatus::Waiting && !order::needs_met(&tickets, tk),
+                ring: self.rails.ring(&tk.id, now),
+                fold,
+            };
+            if look.ring.is_some() {
+                window.request_animation_frame();
+            }
+            let el = at(div().id(ElementId::Name(format!("rail-ticket-{}", tk.id).into())))
+                // A faded chip hides what runs under it, as a whole one does.
+                .when(look.faded, |d| d.child(ticket::underlay(&t)))
+                .child(ticket::chip(tk, look, zoom, &t, window, cx));
+            let el = if still {
+                el
+            } else {
+                let (click, menu, hover) = (tk.id.clone(), tk.id.clone(), tk.id.clone());
+                el.cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(&click, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_ticket_menu(&menu, e.position, cx);
+                        }),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.ticket_hover(&hover, *hovered, cx)))
+            };
+            chips.push(el.into_any_element());
+        }
+
+        // RAIL-022: the header: the name, then the mode and the pace.
+        let renaming = !still && self.renaming.as_deref() == Some(rail.id.as_str()) && !self.read_only();
+        let name: AnyElement = if renaming {
+            let field = self.rail_name_field(rail, window, cx);
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(fu(24.))
+                .my(fu(-2.))
+                .mx(fu(-6.))
+                .px(fu(6.))
+                .rounded(fu(6.))
+                .bg(t.bg_window)
+                .shadow(vec![theme::tokens::ring(2. * zoom, t.accent)])
+                .text_color(t.text_primary)
+                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                    window.prevent_default();
+                    if e.keystroke.key == "escape" {
+                        this.cancel_rail_rename(window, cx);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(crate::components::text_field::input(&field, px(24. * zoom), false))
+                .into_any_element()
+        } else {
+            let pressed = self.title_pressed.clone();
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                // RAIL-013: a double-click on the name writes it again.
+                .when(!still, |d| {
+                    d.on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true))
+                })
+                .child(rail.name.clone())
+                .into_any_element()
+        };
+        let mode: AnyElement = match rail.mode {
+            RailMode::Simple => div().text_color(t.text_tertiary).child("simple").into_any_element(),
+            RailMode::Brain => div().text_color(brain_words).child("✦ brain").into_any_element(),
+        };
+        let pace_text = crate::board::rails::pace_label(rail);
+        let pace = div()
+            .id(ElementId::Name(format!("rail-pace-{rid}").into()))
+            .flex()
+            .items_center()
+            .gap(fu(3.))
+            .text_color(t.text_secondary)
+            .child(pace_text)
+            .child(icon(Icon::ChevronDown, 10.0 * zoom, 2.0, t.text_secondary))
+            .when(interactive, |d| {
+                let id = rid.clone();
+                d.cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                        let at = e.position();
+                        this.open_pace_menu(&id, point(at.x, at.y + px(10. * zoom)), cx);
+                    }))
+            });
+        let header = div()
+            .absolute()
+            .left(fu(INSET as f32))
+            .right(fu(INSET as f32))
+            .top(fu(12.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(fu(20.))
+                    .flex()
+                    .items_center()
+                    .text_size(fu(14.))
+                    .line_height(fu(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .h(fu(16.))
+                    .flex()
+                    .items_center()
+                    .text_size(fu(12.))
+                    .line_height(fu(16.))
+                    .whitespace_nowrap()
+                    .child(mode)
+                    .child(div().text_color(t.text_tertiary).child("\u{a0}·\u{a0}"))
+                    .child(pace),
+            );
+
+        // TICKET-010: the add row, or its field.
+        let add_y = layout.add_row_y() as f32;
+        let field = if interactive {
+            self.rail_add_field(&rid, window, cx)
+        } else {
+            None
+        };
+        let add: Option<AnyElement> = match field {
+            Some(field) => Some(
+                div()
+                    .absolute()
+                    .left(fu(INSET as f32))
+                    .right(fu(INSET as f32))
+                    .top(fu(add_y - 5.))
+                    .h(fu(26.))
+                    .px(fu(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(fu(7.))
+                    .bg(t.bg_elevated)
+                    .shadow(vec![theme::tokens::ring(1.5 * zoom, t.accent)])
+                    .text_size(fu(12.))
+                    .text_color(t.text_primary)
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            window.prevent_default();
+                            this.close_add_field(window, cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().flex_1().min_w_0().child(crate::components::text_field::input(
+                        &field,
+                        px(16. * zoom),
+                        false,
+                    )))
+                    .into_any_element(),
+            ),
+            None if interactive => {
+                let id = rid.clone();
+                Some(
+                    div()
+                        .id(ElementId::Name(format!("rail-add-{rid}").into()))
+                        .absolute()
+                        .left(fu(INSET as f32))
+                        .top(fu(add_y))
+                        .h(fu(16.))
+                        .flex()
+                        .items_center()
+                        .gap(fu(4.))
+                        .text_size(fu(12.))
+                        .line_height(fu(16.))
+                        .text_color(t.text_tertiary)
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(|d| d.text_color(t.text_secondary))
+                        .child(icon(Icon::Plus, 12.0 * zoom, 2.0, t.text_tertiary))
+                        .child("Add ticket")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_add_field(&id, cx)))
+                        .into_any_element(),
+                )
+            }
+            None => None,
+        };
+
+        // RAIL-026: what an empty rail says, the one place the app does.
+        let empty = layout.slots.is_empty().then(|| {
+            div()
+                .absolute()
+                .left(fu(INSET as f32 + 10.))
+                .right(fu(INSET as f32 + 10.))
+                .top(fu(HEADER_H as f32 + 32.))
+                .bottom(fu(48.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(fu(4.))
+                .text_center()
+                .child(
+                    div()
+                        .text_size(fu(13.))
+                        .line_height(fu(18.))
+                        .text_color(t.text_secondary)
+                        .child("A work queue that runs tickets."),
+                )
+                .child(
+                    div()
+                        .text_size(fu(12.))
+                        .line_height(fu(16.))
+                        .text_color(t.text_tertiary)
+                        .child("Add a ticket below, or drop a sticky note or a session here."),
+                )
+        });
+
+        let footer = footer(rail, counts, moves_on, &rid, still, crate::parity::now_ms(cx), &t);
+
+        // RAIL-024: the ports, where links meet it and mid-side.
+        let ends: Vec<(Point, Rgba)> = self
+            .rail_link_ends(&board.links, &rail.id)
+            .into_iter()
+            .map(|(at, color)| (at, link_rgba(&t, color)))
+            .collect();
+        let port_els: Vec<AnyElement> = ports(w, h, &ends)
+            .into_iter()
+            .enumerate()
+            .map(|(i, port)| {
+                let (x, y) = (port.at.x as f32, port.at.y as f32);
+                let el = div()
+                    .id(ElementId::Name(format!("rail-port-{rid}-{i}").into()))
+                    .absolute()
+                    .left(fu(x - PORT / 2.0))
+                    .top(fu(y - PORT / 2.0))
+                    .size(fu(PORT))
+                    .rounded_full()
+                    .bg(t.bg_elevated)
+                    .border(fu(PORT_EDGE))
+                    .border_color(port.edge.unwrap_or(t.border_strong));
+                if interactive {
+                    let id = rid.clone();
+                    el.cursor(CursorStyle::PointingHand)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.ink_link_from_port(&id, port.into, e.position, window, cx);
+                            }),
+                        )
+                        .into_any_element()
+                } else {
+                    el.into_any_element()
+                }
+            })
+            .collect();
+
+        div()
+            .relative()
+            .size_full()
+            .font_family(fonts::UI)
+            .child(lane)
+            .child(arrows_layer)
+            .children(chips)
+            .child(header)
+            .children(empty)
+            .children(add)
+            .child(footer)
+            .children(port_els)
+            .into_any_element()
+    }
+
+    /// TICKET-020: the card of the ticket the pointer rests on, beside its
+    /// chip, in screen pixels over the board.
+    pub(crate) fn render_ticket_card(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        let hover = self.rails.hover.clone().filter(|h| h.shown)?;
+        let board = self.board.as_ref()?;
+        let tk = board.tickets.iter().find(|t| t.id == hover.ticket)?.clone();
+        let chip = self.ticket_box(&tk.id)?;
+        let t = theme::tokens(cx);
+        let board = self.board.as_ref()?;
+        let tickets = Tickets::new(&board.tickets);
+        let rail = board.rails.iter().find(|r| r.id == tk.rail);
+        let rail_name = |id: &str| board.rails.iter().find(|r| r.id == id).map(|r| r.name.clone());
+        let brain_on_board = rail.is_some_and(|r| {
+            r.mode == RailMode::Brain
+                && r.brain_id.as_deref().is_some_and(|b| {
+                    self.source
+                        .as_ref()
+                        .is_some_and(|s| s.cards.iter().any(|c| c.node.session_id == b && !c.node.archived))
+                })
+        });
+        let now_ms = crate::parity::now_ms(cx);
+        let (state, tone) = ticket::state_line(&tk, rail, &tickets, brain_on_board);
+        let source = ticket::source_line(&tk, &tickets, &rail_name, now_ms);
+        let been = ticket::been_through(&tk, &rail_name);
+        let (_, brain_words) = brain_tone(&t);
+
+        // Beside the chip, on the right where there's room.
+        let vp = self.viewport;
+        let (cw, ch) = self.canvas_size();
+        let left = vp.x + chip.x * vp.zoom;
+        let right = vp.x + (chip.x + chip.w) * vp.zoom;
+        let top = vp.y + chip.y * vp.zoom;
+        // A chip that moved away from under the pointer (to another rail, or
+        // as the diagram reflowed) sends no leave: the card goes with it.
+        let bottom = vp.y + (chip.y + chip.h) * vp.zoom;
+        let over_chip = self.pointer.is_some_and(|p| {
+            let (px_, py_) = self.local(p);
+            px_ >= left - 1.0 && px_ <= right + 1.0 && py_ >= top - 1.0 && py_ <= bottom + 1.0
+        });
+        if !hover.over_card && !over_chip {
+            return None;
+        }
+        let x = if right + 8.0 + f64::from(CARD_W) <= cw - 8.0 {
+            right + 8.0
+        } else {
+            (left - 8.0 - f64::from(CARD_W)).max(8.0)
+        };
+        let y = top.min(ch - f64::from(CARD_MAX_H) - 8.0).max(8.0);
+
+        let section = |title: &'static str| {
+            div()
+                .mt(px(10.))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_tertiary)
+                .child(title)
+        };
+        let small_chip = |text: String, color: Rgba| {
+            div()
+                .h(px(20.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .bg(t.bg_sunken)
+                .border(px(1.))
+                .border_color(t.border)
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(fonts::tabular())
+                .text_color(color)
+                .child(text)
+        };
+
+        let mark = ticket::status_mark(&format!("card-{}", tk.id), tk.status, 1.0, &t, window, cx);
+        let checks: Vec<AnyElement> = tk
+            .done_when
+            .iter()
+            .map(|check| {
+                let passed = tk
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.checks.iter().find(|c| &c.check == check))
+                    .map(|c| c.passed);
+                let (sign, color) = match passed {
+                    Some(true) => ("✓", t.status_done),
+                    Some(false) => ("✗", t.status_waiting),
+                    None => ("○", t.text_tertiary),
+                };
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .child(div().flex_none().w(px(10.)).text_color(color).child(sign))
+                    .child(div().text_color(t.text_secondary).child(check.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        let mut brain_reasons: Vec<String> = Vec::new();
+        let needs: Vec<AnyElement> = tk
+            .needs
+            .iter()
+            .filter_map(|n| tickets.get(n))
+            .enumerate()
+            .map(|(i, need)| {
+                let reason = tk.brain_needs.get(&need.id);
+                if let Some(r) = reason {
+                    brain_reasons.push(format!("“{r}”"));
+                }
+                div()
+                    .id(ElementId::Name(format!("card-need-{i}").into()))
+                    .tooltip(native_tooltip(need.title.clone().into()))
+                    .child(small_chip(
+                        need.label(),
+                        if reason.is_some() {
+                            brain_words
+                        } else {
+                            t.text_secondary
+                        },
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        let links: Vec<AnyElement> = tk
+            .links
+            .iter()
+            .map(|l| small_chip(l.clone(), t.text_secondary).into_any_element())
+            .collect();
+        let prs: Vec<AnyElement> = tk
+            .results
+            .prs
+            .iter()
+            .enumerate()
+            .map(|(i, url)| {
+                let url = url.clone();
+                div()
+                    .id(ElementId::Name(format!("card-pr-{i}").into()))
+                    .cursor(CursorStyle::PointingHand)
+                    .child(small_chip(ticket::pr_label(&url), t.accent))
+                    .on_click(move |_, _, cx| crate::servers::open_url(&url, cx))
+                    .into_any_element()
+            })
+            .collect();
+        let summary = tk.results.summary.clone().filter(|s| !s.trim().is_empty());
+
+        let card = div()
+            .id("rail-ticket-card")
+            .absolute()
+            .left(px(x as f32))
+            .top(px(y as f32))
+            .w(px(CARD_W))
+            .max_h(px(CARD_MAX_H))
+            .overflow_y_scroll()
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(t.bg_elevated)
+            .border(px(0.5))
+            .border_color(t.border)
+            .shadow(t.lg())
+            .font_family(fonts::UI)
+            .occlude()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.ticket_card_hover(*hovered, cx)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_features(fonts::tabular())
+                            .text_color(t.text_secondary)
+                            .child(tk.label()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(14.))
+                            .line_height(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(tk.title.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(2.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(t.text_tertiary)
+                    .child(source),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(match tone {
+                        Tone::NeedsYou => t.status_waiting,
+                        Tone::Plain => t.text_secondary,
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark),
+                    )
+                    .child(div().min_w_0().child(state)),
+            )
+            .when(!tk.brief.trim().is_empty(), |d| {
+                d.child(
+                    div()
+                        .mt(px(10.))
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .text_color(t.text_primary)
+                        .line_clamp(6)
+                        .text_ellipsis()
+                        .child(tk.brief.clone()),
+                )
+            })
+            .when(!checks.is_empty(), |d| {
+                d.child(section("Done when"))
+                    .child(div().mt(px(4.)).flex().flex_col().gap(px(3.)).children(checks))
+            })
+            .when(!needs.is_empty(), |d| {
+                d.child(section("Needs"))
+                    .child(div().mt(px(4.)).flex().flex_wrap().gap(px(4.)).children(needs))
+                    .children(brain_reasons.into_iter().map(|r| {
+                        div()
+                            .mt(px(3.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(t.text_tertiary)
+                            .child(r)
+                    }))
+            })
+            .when(!links.is_empty(), |d| {
+                d.child(section("Links"))
+                    .child(div().mt(px(4.)).flex().flex_wrap().gap(px(4.)).children(links))
+            })
+            .when(summary.is_some() || !prs.is_empty(), |d| {
+                d.child(section("Result"))
+                    .children(summary.map(|s| {
+                        div()
+                            .mt(px(4.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(t.text_secondary)
+                            .line_clamp(3)
+                            .text_ellipsis()
+                            .child(s)
+                    }))
+                    .when(!prs.is_empty(), |d| {
+                        d.child(div().mt(px(4.)).flex().flex_wrap().gap(px(4.)).children(prs))
+                    })
+            })
+            .when_some(been, |d, been| {
+                d.child(section("Been through")).child(
+                    div()
+                        .mt(px(4.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(t.text_secondary)
+                        .child(been),
+                )
+            });
+        Some(card.into_any_element())
+    }
+}
+
+/// RAIL-025: the progress bar and the line under it.
+fn footer(
+    rail: &BoardRail,
+    counts: FooterCounts,
+    moves_on: bool,
+    id: &str,
+    still: bool,
+    now_ms: f64,
+    t: &Tokens,
+) -> AnyElement {
+    let share = counts.share() as f32;
+    let bar = div()
+        .absolute()
+        .left(fu(INSET as f32))
+        .right(fu(INSET as f32))
+        .bottom(fu(32.))
+        .h(fu(4.))
+        .rounded_full()
+        .bg(t.separator)
+        .child(div().h_full().w(gpui::relative(share)).rounded_full().bg(t.accent));
+    let line = div()
+        .id(ElementId::Name(format!("rail-footer-{id}").into()))
+        .absolute()
+        .left(fu(INSET as f32))
+        .right(fu(INSET as f32))
+        .bottom(fu(12.))
+        .h(fu(14.))
+        .flex()
+        .text_size(fu(11.))
+        .line_height(fu(14.))
+        .font_features(fonts::tabular())
+        .text_color(t.text_tertiary)
+        .whitespace_nowrap()
+        .overflow_hidden();
+    let line = match &rail.paused {
+        Some(pause) => {
+            let counts_text = outputs::footer_text(&counts, moves_on);
+            line.child(outputs::paused_text(pause, now_ms))
+                .when(!still, |d| d.tooltip(native_tooltip(counts_text.into())))
+        }
+        None => {
+            let base = outputs::footer_text(&FooterCounts { need_you: 0, ..counts }, moves_on);
+            // Cut where it doesn't fit, keeping the part in the waiting colour.
+            line.child(
+                div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(base),
+            )
+            .when(counts.need_you > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(t.status_waiting)
+                        .child(outputs::footer_need_you(counts.need_you)),
+                )
+            })
+        }
+    };
+    div().absolute().inset_0().child(bar).child(line).into_any_element()
+}
+
+/// RAIL-047: a need's arrow along `line` (the rail's units), its filled
+/// head at the end; dashed when the brain set it.
+fn paint_arrow(
+    line: &[Point],
+    dashed: bool,
+    color: Rgba,
+    zoom: f32,
+    at: &dyn Fn(Point) -> gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+) {
+    if line.len() < 2 {
+        return;
+    }
+    let head = routes::head(line, ARROW_HEAD);
+    let base = Point {
+        x: (head[1].x + head[2].x) / 2.0,
+        y: (head[1].y + head[2].y) / 2.0,
+    };
+    let width = ARROW_W * zoom;
+    let options = StrokeOptions::default()
+        .with_line_width(width)
+        .with_line_cap(LineCap::Butt)
+        .with_line_join(LineJoin::Round);
+    let mut path = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(options));
+    if dashed {
+        path = path.dash_array(&[px(4.0 * zoom), px(3.0 * zoom)]);
+    }
+    path.move_to(at(line[0]));
+    for (i, &q) in line.iter().enumerate().skip(1) {
+        path.line_to(at(if i == line.len() - 1 { base } else { q }));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+    let mut tri = PathBuilder::fill();
+    tri.move_to(at(head[0]));
+    tri.line_to(at(head[1]));
+    tri.line_to(at(head[2]));
+    tri.close();
+    if let Ok(tri) = tri.build() {
+        window.paint_path(tri, color);
+    }
+}
+
+/// The rails' box for a rail's diagram, reflowed at a width (tests).
+pub fn drawn_height_at(rail: &BoardRail, tickets: &Tickets<'_>, w: f64) -> f64 {
+    let shown = BoardRail { w, ..rail.clone() };
+    diagram::drawn_height(&shown, &diagram::layout(&shown, tickets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_047_arrows_go_down_or_bend_across() {
+        let a = Point { x: 76.0, y: 108.0 };
+        assert_eq!(
+            arrow_line(a, Point { x: 76.0, y: 132.0 }),
+            vec![a, Point { x: 76.0, y: 132.0 }]
+        );
+        let bent = arrow_line(a, Point { x: 212.0, y: 132.0 });
+        assert_eq!(bent.first(), Some(&a));
+        assert_eq!(bent.last(), Some(&Point { x: 212.0, y: 132.0 }));
+        // Down 12 before going across.
+        assert!(
+            bent.iter()
+                .any(|p| (p.y - 120.0).abs() < 1e-9 && p.x > 80.0 && p.x < 208.0)
+        );
+    }
+
+    #[test]
+    fn rail_024_ports_sit_mid_side_unless_a_link_meets_it() {
+        let red = Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let p = ports(286.0, 470.0, &[]);
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().any(|p| p.at == Point { x: 0.0, y: 235.0 } && p.into));
+        assert!(p.iter().any(|p| p.at == Point { x: 286.0, y: 235.0 } && !p.into));
+        // A link leaving the right side at its own height takes that side's port.
+        let p = ports(286.0, 470.0, &[(Point { x: 286.0, y: 120.0 }, red)]);
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().any(|p| p.at.y == 120.0 && p.edge == Some(red) && !p.into));
+        assert!(!p.iter().any(|p| p.at == Point { x: 286.0, y: 235.0 }));
+    }
+
+    #[test]
+    fn rail_042_reflows_as_its_width_changes() {
+        let rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
+        let made: Vec<nodus_domain::BoardTicket> = (1..=12)
+            .map(|n| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("t{n}"), "number": n, "title": "T", "brief": "B",
+                    "source": { "kind": "you" }, "rail": "r", "status": "waiting",
+                    "since": n, "createdAt": n,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let tickets = Tickets::new(&made);
+        // Twelve loners: 12 rows at 200 wide, 6 at 286, 4 at 420.
+        assert_eq!(drawn_height_at(&rail, &tickets, 200.0), 116.0 + 68.0 * 12.0);
+        assert_eq!(drawn_height_at(&rail, &tickets, 286.0), 116.0 + 68.0 * 6.0);
+        assert_eq!(drawn_height_at(&rail, &tickets, 420.0), 470.0);
+    }
+}

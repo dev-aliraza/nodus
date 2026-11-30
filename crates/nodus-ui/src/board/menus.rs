@@ -146,6 +146,13 @@ impl BoardCanvas {
                 }),
                 in_archive || self.read_only(),
             ),
+            disabled(
+                // RAIL-011: a new rail, its top-left at p.
+                item(&me, "New rail here", Icon::TrainTrack, move |c, cx| {
+                    c.new_rail(Some(p), cx);
+                }),
+                in_archive || self.read_only(),
+            ),
             MenuItem::Separator,
             item(
                 &me,
@@ -199,6 +206,14 @@ impl BoardCanvas {
             NodeKind::Shape { index } => self.shape_menu(&board.shapes[*index], &me),
             NodeKind::Tile { index } => self.tile_menu(&board.tiles[*index], &me),
             NodeKind::Goal { index } => self.goal_menu(&board.goals[*index], &me),
+            // RAIL-030: a rail's menu; a read-only board's has none.
+            NodeKind::Rail { index } => {
+                let items = self.rail_menu(&board.rails[*index], &me);
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
             NodeKind::Archive { .. } => return,
         };
         self.open_menu(at, items, cx);

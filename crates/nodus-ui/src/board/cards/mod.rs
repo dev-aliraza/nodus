@@ -36,11 +36,13 @@ pub mod note_pad;
 pub mod paper;
 pub mod para;
 pub mod present;
+pub mod rail;
 pub mod resize;
 pub mod session_card;
 pub mod shape;
 pub mod status_dot;
 pub mod sticker;
+pub mod ticket;
 pub mod tile;
 
 use std::rc::Rc;

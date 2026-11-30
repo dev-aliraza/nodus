@@ -158,7 +158,7 @@ impl BoardCanvas {
                 target,
                 moved: true,
                 ..
-            }) => Some((LinkEnd::on(from.clone()), end, target)),
+            }) => Some((LinkEnd::on(from.clone()), end, target, false)),
             _ => None,
         };
         let drawn = match &ink.gesture {
@@ -166,16 +166,19 @@ impl BoardCanvas {
                 from,
                 end,
                 target: over,
+                into,
                 ..
-            }) => Some((from.clone(), end, over)),
+            }) => Some((from.clone(), end, over, *into)),
             _ => from_edge,
         };
-        if let Some((from, end, over)) = drawn {
-            let to = LinkEnd {
+        if let Some((from, end, over, into)) = drawn {
+            let loose = LinkEnd {
                 node: over.clone(),
                 x: end[0],
                 y: end[1],
             };
+            // RAIL-024: from a rail's left port it runs into the rail.
+            let (from, to) = if into { (loose, from) } else { (from, loose) };
             let live = BoardLink {
                 id: String::new(),
                 from,
