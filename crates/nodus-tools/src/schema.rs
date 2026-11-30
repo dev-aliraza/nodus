@@ -16,11 +16,11 @@ pub const BOARD_SERVER: &str = "nodus";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The server's instructions, sent with `initialize` (TOOL-017): 0.9.4's,
-/// and since then the shapes and links (TOOL-110), and looking at the board
-/// and drawing on it unasked (TOOL-114). Claude Code keeps only the first
+/// and since then the shapes and links (TOOL-110), looking at the board
+/// and drawing on it unasked (TOOL-114), and rails (RAIL-135). Claude Code keeps only the first
 /// 2,048 characters of them, so the chat's sentences come first
 /// (TOOLCHAT-004) and the whole stays under that.
-pub const INSTRUCTIONS: &str = "Nodus is the board of Claude Code sessions the user runs this session from. The user reads this session as a chat, which can show more than text. To show a chart, stats, a table or a text layout, call show_visual (or put the same JSON in a ```visual block in your reply). To ask the user questions, call ask (or use a ```questions block) instead of AskUserQuestion or prose, then end your turn: the answers arrive as their next message. For a mockup, a comparison or a small tool that needs HTML, call show_page, which puts a page beside your card; the nodus:views skill says how to write one. Prefer show_visual and ask, and don't repeat in words what they show. Besides the session cards, the board holds sticky notes and views. When the user asks you to put something on the board or make notes of it, use create_note; read their notes with list_notes, and write one unasked only when it would help them come back to something later. For a view, dashboard, table, chart or other custom UI on the board, use create_view, which hands the building to the view’s own Claude session; list_views, get_view and update_view find and change views. Pass another project to the note tools for its board; list_projects lists the projects. Add a project with create_project, and archive yourself with archive_self, when the user asks. The board also holds shapes (boxes, ellipses, diamonds, words) and links (arrows between cards, notes, views and shapes); list_board shows what is where, and what your card is linked to. look_at_board shows the board as a picture, with the pictures and ink sketches words can’t describe: look at it when the user points at something there. Draw with draw_on_board when asked, and on your own when a small sketch, picture or mark would say it better than words: keep it small and near your card. update_drawing and erase_from_board change and remove drawings; change the user’s only when they ask.";
+pub const INSTRUCTIONS: &str = "Nodus is the board of Claude Code sessions the user runs this session from. The user reads this session as a chat, which can show more than text. To show a chart, stats, a table or a text layout, call show_visual (or put the same JSON in a ```visual block in your reply). To ask the user questions, call ask (or use a ```questions block) instead of AskUserQuestion or prose, then end your turn: the answers arrive as their next message. For a mockup, a comparison or a small tool that needs HTML, call show_page, which puts a page beside your card; the nodus:views skill says how to write one. Prefer show_visual and ask, and don't repeat in words what they show. Besides the session cards, the board holds sticky notes and views. When the user asks you to put something on the board or make notes of it, use create_note; read their notes with list_notes, and write one unasked only when it would help them come back to something later. For a view, dashboard, table, chart or other custom UI on the board, use create_view, which hands the building to the view’s own Claude session; list_views, get_view and update_view find and change views. Pass another project to the note tools for its board; list_projects lists the projects. Add a project with create_project, and archive yourself with archive_self, when the user asks. The board also holds shapes (boxes, ellipses, diamonds, words) and links (arrows between cards, notes, views and shapes); list_board shows what is where, and what your card is linked to. look_at_board shows the board as a picture, with the pictures and ink sketches words can’t describe: look at it when the user points at something there. Draw with draw_on_board when asked, and on your own when a small sketch, picture or mark would say it better than words: keep it small and near your card. update_drawing and erase_from_board change and remove drawings; change the user’s only when they ask. Rails are work queues on the board: list_rails shows them and add_tickets puts work on one.";
 
 /// The `--mcp-config` for every claude process (TOOL-002). Claude Code expands
 /// the `${…}` from the environment `hookEnv` gives it, so the token never
@@ -47,6 +47,12 @@ pub const COMMON_TOOL_NAMES: [&str; 11] = [
     "erase_from_board",
 ];
 
+/// Every session's rail tools, after the drawing tools (RAIL-130).
+pub const RAIL_TOOL_NAMES: [&str; 2] = ["list_rails", "add_tickets"];
+
+/// A ticket's session's own tool, at the end of its list (RAIL-130).
+pub const TICKET_TOOL_NAMES: [&str; 1] = ["finish_ticket"];
+
 /// Every session's view tools.
 pub const VIEW_TOOL_NAMES: [&str; 4] = ["create_view", "update_view", "get_view", "list_views"];
 
@@ -65,7 +71,7 @@ pub const COORDINATOR_TOOL_NAMES: [&str; 2] = ["start_session", "message_session
 /// Allow rules that let a session use every board tool it has without asking
 /// (TOOL-003): `--allowedTools`, one argument each, in the order the tools
 /// are listed.
-pub const BOARD_TOOL_RULES: [&str; 24] = [
+pub const BOARD_TOOL_RULES: [&str; 27] = [
     "mcp__nodus__create_note",
     "mcp__nodus__update_note",
     "mcp__nodus__list_notes",
@@ -77,6 +83,8 @@ pub const BOARD_TOOL_RULES: [&str; 24] = [
     "mcp__nodus__draw_on_board",
     "mcp__nodus__update_drawing",
     "mcp__nodus__erase_from_board",
+    "mcp__nodus__list_rails",
+    "mcp__nodus__add_tickets",
     "mcp__nodus__create_view",
     "mcp__nodus__update_view",
     "mcp__nodus__get_view",
@@ -90,6 +98,7 @@ pub const BOARD_TOOL_RULES: [&str; 24] = [
     "mcp__nodus__goal_finish",
     "mcp__nodus__start_session",
     "mcp__nodus__message_session",
+    "mcp__nodus__finish_ticket",
 ];
 
 fn color_property(description: &str) -> Value {
@@ -700,20 +709,87 @@ fn coordinator_tools() -> Vec<Value> {
     ]
 }
 
+/// Every session's rail tools (RAIL-131, RAIL-132).
+fn rail_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_rails",
+            "description": "Lists the rails on this session’s Nodus board, with their tickets. A rail is a work queue: a fresh Claude Code session does each ticket on it, in its own worktree, and opens a pull request. A ticket waits for the tickets in its needs, and the rails' arrows send finished tickets on to the next rail.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "add_tickets",
+            "description": "Puts tickets on a rail on this session’s Nodus board. Each ticket is done in turn by a fresh Claude Code session in its own worktree, which opens a pull request, so each should be one pull request’s worth, with a brief that stands on its own. Use it when the user asks you to put work on a rail, such as the delivery slices of a plan. Say how to check each in done_when, and what it waits for in needs: tickets on the board (as T-41) or ones earlier in this call (by their key). Returns each ticket’s id and number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rail": { "type": "string", "description": "The rail’s id or name, from list_rails. Leave out when the board has one rail." },
+                    "tickets": {
+                        "type": "array",
+                        "description": "The tickets, in the order they should run. At most 50.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "A name for it in this call, for later tickets’ needs." },
+                                "title": { "type": "string", "description": "3 to 8 words that say what gets done." },
+                                "brief": { "type": "string", "description": "What to do and why, the files or areas involved, and what not to touch. The session that does it reads only this." },
+                                "done_when": { "type": "array", "items": { "type": "string" }, "description": "Checks the session can run or see for itself, such as a test that passes." },
+                                "needs": { "type": "array", "items": { "type": "string" }, "description": "What it waits for: tickets on the board, as T-41, or keys of earlier ones in this call." },
+                                "links": { "type": "array", "items": { "type": "string" }, "description": "Spec IDs and file paths it’s about." }
+                            },
+                            "required": ["title", "brief"]
+                        }
+                    }
+                },
+                "required": ["tickets"]
+            }
+        }),
+    ]
+}
+
+/// A ticket's session's own tool (RAIL-133).
+fn ticket_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "finish_ticket",
+        "description": "Reports on the ticket you're working on, at the end of your work: done (true when every \"done when\" check passes), a two- or three-sentence summary of what you did and checked, the pull request's URL, and how each check went. Call it once, last, then end your turn.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "done": { "type": "boolean", "description": "true when every \"done when\" check passes." },
+                "summary": { "type": "string", "description": "Two or three sentences on what you did and checked, or what’s in the way." },
+                "pull_requests": { "type": "array", "items": { "type": "string" }, "description": "The pull requests’ URLs." },
+                "checks": {
+                    "type": "array",
+                    "description": "How each \"done when\" check went.",
+                    "items": {
+                        "type": "object",
+                        "properties": { "check": { "type": "string" }, "passed": { "type": "boolean" } },
+                        "required": ["check", "passed"]
+                    }
+                }
+            },
+            "required": ["done", "summary"]
+        }
+    })]
+}
+
 /// The `tools/list` answers: an ordinary session's tools, an action run's,
-/// a goal's session's and the board coordinator's.
+/// a goal's session's, the board coordinator's and a ticket's session's.
+/// A rail's brain's list joins them with its own five (RAIL-134).
 #[derive(Debug, Clone)]
 pub(crate) struct ToolLists {
     pub(crate) session: Value,
     pub(crate) run: Value,
     pub(crate) goal: Value,
     pub(crate) coordinator: Value,
+    pub(crate) ticket: Value,
 }
 
 impl ToolLists {
     pub(crate) fn new() -> Self {
         let mut session = common_tools();
         session.extend(drawing_tools());
+        session.extend(rail_tools());
         session.extend(view_tools());
         session.extend(chat_tools());
         let mut run = session.clone();
@@ -722,11 +798,14 @@ impl ToolLists {
         goal.extend(goal_tools());
         let mut coordinator = run.clone();
         coordinator.extend(coordinator_tools());
+        let mut ticket = session.clone();
+        ticket.extend(ticket_tools());
         Self {
             session: Value::Array(session),
             run: Value::Array(run),
             goal: Value::Array(goal),
             coordinator: Value::Array(coordinator),
+            ticket: Value::Array(ticket),
         }
     }
 }

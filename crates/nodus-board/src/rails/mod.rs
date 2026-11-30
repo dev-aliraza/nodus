@@ -18,6 +18,7 @@ pub mod diagram;
 pub mod order;
 pub mod outputs;
 pub mod text;
+mod tools;
 mod turns;
 
 use std::collections::HashSet;
@@ -33,6 +34,7 @@ use serde_json::Map;
 
 pub use arrows::RailMessage;
 pub use order::Tickets;
+pub use tools::NOT_ON_A_TICKET;
 
 use crate::archive::archive_node;
 use crate::board::Board;

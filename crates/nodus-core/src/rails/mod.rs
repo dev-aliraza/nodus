@@ -10,6 +10,7 @@
 
 mod engine;
 mod outputs;
+mod tools;
 mod worktrees;
 
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,8 @@ use serde_json::Value;
 use crate::error::OnChannel;
 use crate::nodus::{Inner, Nodus, lock};
 use crate::{CommandError, CommandResult};
+
+pub(crate) use tools::CoreRailTools;
 
 /// How often every board's rails are stepped (RAIL-053).
 const TICK: Duration = Duration::from_secs(5);

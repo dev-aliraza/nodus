@@ -10,6 +10,7 @@ use nodus_tools::{BOARD_MCP_CONFIG, BOARD_TOOL_RULES, BoardToolHandlers, BoxFutu
 use serde_json::{Value, json};
 
 const RUN: &str = "run-session";
+const TICKET: &str = "ticket-session";
 
 /// Every call the server made, as `[name, args…]`, and what to answer.
 #[derive(Default)]
@@ -45,6 +46,13 @@ impl BoardToolHandlers for Mock {
     }
     fn is_run(&self, session_id: &str) -> bool {
         session_id == RUN
+    }
+    fn is_ticket_session(&self, session_id: &str) -> bool {
+        session_id == TICKET
+    }
+    fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.record(json!(["finishTicket", self_id, args]));
+        Ok(json!({ "ok": true, "ticket": "T-1" }))
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         self.record(json!(["listProjects", own]));
@@ -263,6 +271,9 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
         "draw_on_board",
         "update_drawing",
         "erase_from_board",
+        // RAIL-130: rails, after the drawing tools.
+        "list_rails",
+        "add_tickets",
         "create_view",
         "update_view",
         "get_view",
@@ -275,6 +286,40 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
     let mut run = common.to_vec();
     run.extend(["list_sessions", "archive_sessions"]);
     assert_eq!(tool_names(&server, RUN).await, run);
+    // A ticket's session reports on it, last.
+    let mut ticket = common.to_vec();
+    ticket.push("finish_ticket");
+    assert_eq!(tool_names(&server, TICKET).await, ticket);
+}
+
+#[tokio::test]
+async fn tools_keep_finish_ticket_to_a_ticket_session() {
+    let server = server(Mock::default());
+    let reply = call(
+        &server,
+        "s1",
+        "finish_ticket",
+        Some(json!({ "done": true, "summary": "x" })),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(text(&reply), "finish_ticket is only for a session working on a ticket");
+    assert!(mock(&server).called("finishTicket").is_empty());
+    let reply = call(
+        &server,
+        TICKET,
+        "finish_ticket",
+        Some(json!({ "done": true, "summary": "x" })),
+    )
+    .await;
+    assert_eq!(parsed(&reply), json!({ "ok": true, "ticket": "T-1" }));
+    // RAIL-136: with no rails here, list_rails lists none and add_tickets says so.
+    assert_eq!(
+        parsed(&call(&server, "s1", "list_rails", None).await),
+        json!({ "rails": [] })
+    );
+    let reply = call(&server, "s1", "add_tickets", Some(json!({ "tickets": [] }))).await;
+    assert_eq!(text(&reply), "Rails aren’t on server boards yet");
 }
 
 #[test]
@@ -293,6 +338,8 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__draw_on_board",
             "mcp__nodus__update_drawing",
             "mcp__nodus__erase_from_board",
+            "mcp__nodus__list_rails",
+            "mcp__nodus__add_tickets",
             "mcp__nodus__create_view",
             "mcp__nodus__update_view",
             "mcp__nodus__get_view",
@@ -306,6 +353,7 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__goal_finish",
             "mcp__nodus__start_session",
             "mcp__nodus__message_session",
+            "mcp__nodus__finish_ticket",
         ]
     );
     let config: Value = serde_json::from_str(BOARD_MCP_CONFIG).unwrap();
@@ -555,7 +603,7 @@ async fn tools_say_the_board_isnt_there_before_handlers_are_given() {
     let reply = call_none(&server).await;
     assert_eq!(reply["result"]["content"][0]["text"], "The board is not available");
     let tools = server.answer(RUN, &json!({ "id": 1, "method": "tools/list" })).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
 }
 
 async fn call_none(server: &McpServer<Mock>) -> Value {

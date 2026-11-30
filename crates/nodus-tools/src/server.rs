@@ -78,6 +78,23 @@ pub trait BoardToolHandlers: Send + Sync {
     fn message_session<'a>(&'a self, _self_id: &'a str, _args: &'a Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async { Err("Coordinators aren’t here".into()) })
     }
+    /// RAIL-130: whether the session works on a ticket it was started for,
+    /// which gets `finish_ticket`.
+    fn is_ticket_session(&self, _session_id: &str) -> bool {
+        false
+    }
+    /// RAIL-131: `list_rails`.
+    fn list_rails(&self, _project_id: &str) -> Result<Value, ToolError> {
+        Ok(serde_json::json!({ "rails": [] }))
+    }
+    /// RAIL-132: `add_tickets`.
+    fn add_tickets(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(nodus_board::rails::NOT_ON_SERVERS.into())
+    }
+    /// RAIL-133: `finish_ticket`.
+    fn finish_ticket(&self, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(nodus_board::rails::NOT_ON_A_TICKET.into())
+    }
     /// Every project, saying which one `own` is.
     fn list_projects(&self, own: &str) -> Result<Value, ToolError>;
     /// Adds a folder as a project, making the folder if it isn't there.
@@ -150,6 +167,18 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
     }
     fn message_session<'a>(&'a self, self_id: &'a str, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         (**self).message_session(self_id, args)
+    }
+    fn is_ticket_session(&self, session_id: &str) -> bool {
+        (**self).is_ticket_session(session_id)
+    }
+    fn list_rails(&self, project_id: &str) -> Result<Value, ToolError> {
+        (**self).list_rails(project_id)
+    }
+    fn add_tickets(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).add_tickets(project_id, self_id, args)
+    }
+    fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).finish_ticket(self_id, args)
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         (**self).list_projects(own)
@@ -281,12 +310,19 @@ impl<H: BoardToolHandlers> McpServer<H> {
                 let goal = !run && self.handlers.as_ref().is_some_and(|h| h.is_goal(session_id));
                 // COORD-032: the board's coordinator looks after the others.
                 let coordinator = !run && !goal && self.handlers.as_ref().is_some_and(|h| h.is_coordinator(session_id));
+                // RAIL-130: a ticket's session reports on it.
+                let ticket = !run
+                    && !goal
+                    && !coordinator
+                    && self.handlers.as_ref().is_some_and(|h| h.is_ticket_session(session_id));
                 let tools = if run {
                     &self.tools.run
                 } else if goal {
                     &self.tools.goal
                 } else if coordinator {
                     &self.tools.coordinator
+                } else if ticket {
+                    &self.tools.ticket
                 } else {
                     &self.tools.session
                 };
@@ -406,6 +442,16 @@ impl<H: BoardToolHandlers> McpServer<H> {
             "draw_on_board" => handlers.draw_on_board(&project_id, session_id, args),
             "update_drawing" => handlers.update_drawing(&project_id, session_id, args),
             "erase_from_board" => handlers.erase_from_board(&project_id, session_id, args),
+            // RAIL-131, RAIL-132: rails on this session's own board.
+            "list_rails" => handlers.list_rails(&project_id),
+            "add_tickets" => handlers.add_tickets(&project_id, session_id, args),
+            // RAIL-133
+            "finish_ticket" => {
+                if !handlers.is_ticket_session(session_id) {
+                    return Err(nodus_board::rails::NOT_ON_A_TICKET.into());
+                }
+                handlers.finish_ticket(session_id, args)
+            }
             // TOOLCHAT-001…003: what shows in the session's chat.
             "show_visual" => crate::chat::show_visual(args),
             "ask" => crate::chat::ask(args),

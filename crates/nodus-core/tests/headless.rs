@@ -2043,3 +2043,126 @@ async fn rails_stop_a_ticket_going_round_them_20_times() {
     assert_eq!(stuck.passed.len(), 21);
     world.stop(nodus).await;
 }
+
+/// What a board tool answered, as JSON, or why it failed.
+async fn tool(port: u16, token: &str, session_id: &str, name: &str, args: Value) -> Result<Value, String> {
+    let reply = mcp(
+        port,
+        token,
+        session_id,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+    )
+    .await;
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap().to_owned();
+    if reply["result"]["isError"] == json!(true) {
+        Err(text)
+    } else {
+        Ok(serde_json::from_str(&text).unwrap())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_take_tickets_from_claude_and_finish_them_when_it_reports() {
+    use nodus_core::domain::{RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let code = named_rail(&nodus, &project.id, "Code", 2.0, RailProcessor::Fresh).await;
+    let review = named_rail(&nodus, &project.id, "Review", 2.0, RailProcessor::Fresh).await;
+    arrow(&nodus, &project.id, "code-review", &code.id, &review.id).await;
+    let planner = nodus
+        .sessions()
+        .create(&project.id, &CreateSessionOptions::default())
+        .await
+        .unwrap()
+        .node
+        .session_id;
+    events.printed(&planner, "stand-in ready").await;
+    let (port, token) = hook_target(&world.env_of(&planner));
+    let names = |listed: &Value| -> Vec<String> {
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let theirs = names(&mcp(port, &token, &planner, &list).await);
+    assert!(theirs.contains(&"add_tickets".to_owned()) && !theirs.contains(&"finish_ticket".to_owned()));
+
+    // TICKET-016, RAIL-132: Claude puts a ticket on a rail; it starts at once.
+    let added = tool(
+        port,
+        &token,
+        &planner,
+        "add_tickets",
+        json!({ "rail": "code", "tickets": [{ "title": "Add a CSV export", "brief": "Add it.", "done_when": ["the export test passes"] }] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(added["rail"], "Code");
+    let id = added["tickets"][0]["id"].as_str().unwrap().to_owned();
+    let working = ticket_until(&nodus, &project.id, &id, |t| !t.sessions.is_empty()).await;
+    assert_eq!(working.source.id.as_deref(), Some(planner.as_str()));
+    let worker = working.sessions[0].clone();
+    events.printed(&worker, "stand-in ready").await;
+    let listed = tool(port, &token, &planner, "list_rails", json!({})).await.unwrap();
+    assert_eq!(
+        listed["rails"][0]["after"],
+        json!([{ "rail": "Review", "transfer": "move" }])
+    );
+    assert_eq!(listed["rails"][0]["tickets"][0]["status"], "working");
+
+    // RAIL-130, RAIL-133: its session has finish_ticket, last; RAIL-063:
+    // its report waits for the turn's end.
+    let (port, token) = hook_target(&world.env_of(&worker));
+    let theirs = names(&mcp(port, &token, &worker, &list).await);
+    assert_eq!(theirs.last().map(String::as_str), Some("finish_ticket"));
+    hook(port, &token, &worker, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    let finished = tool(
+        port,
+        &token,
+        &worker,
+        "finish_ticket",
+        json!({
+            "done": true,
+            "summary": "Added the export and its test.",
+            "pull_requests": ["https://github.com/o/shop/pull/93"],
+            "checks": [{ "check": "the export test passes", "passed": true }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(finished, json!({ "ok": true, "ticket": "T-1" }));
+    assert_eq!(
+        ticket_now(&nodus, &project.id, &id).await.unwrap().status,
+        TicketStatus::Working
+    );
+
+    // RAIL-064…RAIL-066, RAIL-103: the turn ends, it's done on Code, its
+    // session's process stops, and it moves on to Review.
+    hook(port, &token, &worker, "Stop", &json!({})).await;
+    events.status(&worker, SessionStatus::Done, false).await;
+    let moved = ticket_until(&nodus, &project.id, &id, |t| {
+        t.rail == review.id && t.sessions.len() == 2
+    })
+    .await;
+    assert_eq!(moved.passed, vec![code.id.clone()]);
+    assert_eq!(moved.results.summary.as_deref(), Some("Added the export and its test."));
+    assert_eq!(moved.results.prs, vec!["https://github.com/o/shop/pull/93"]);
+    assert_eq!((moved.report, moved.tries), (None, 1));
+    // RAIL-061: its next session hears what Code left.
+    let next = moved.sessions[1].clone();
+    events.printed(&next, "stand-in ready").await;
+    let argv = &world.argvs(&next)[0];
+    assert!(
+        argv[argv.len() - 1].contains(
+            "Earlier, on “Code”: Added the export and its test.\nPull requests: https://github.com/o/shop/pull/93"
+        ),
+        "{argv:?}"
+    );
+
+    world.stop(nodus).await;
+}

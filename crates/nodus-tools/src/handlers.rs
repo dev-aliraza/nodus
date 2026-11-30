@@ -72,6 +72,12 @@ pub trait CoordinatorTools: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, String>>;
 }
 
+/// What the rail tools ask of nodus-core (RAIL-053): a step of the board's
+/// rails once tickets were put on one, so they start at once.
+pub trait RailTools: Send + Sync {
+    fn tickets_added(&self, project_id: &str);
+}
+
 pub struct StoreHandlers {
     store: Arc<Store>,
     board: Arc<Board>,
@@ -80,6 +86,7 @@ pub struct StoreHandlers {
     projects: Arc<dyn ProjectAdder>,
     views: Arc<dyn ViewTools>,
     coordinators: Option<Arc<dyn CoordinatorTools>>,
+    rails: Option<Arc<dyn RailTools>>,
     clock: Clock,
     home: Option<PathBuf>,
     on_server: bool,
@@ -97,6 +104,8 @@ pub struct StoreHandlersConfig {
     /// The coordinator's tools' work (spec 22); none where there are no
     /// coordinators.
     pub coordinators: Option<Arc<dyn CoordinatorTools>>,
+    /// What steps a board's rails (spec 23); none where nothing does.
+    pub rails: Option<Arc<dyn RailTools>>,
     /// `Date.now()`, for when a session is archived.
     pub clock: Clock,
     /// `os.homedir()`, for a project path that starts with `~`.
@@ -121,6 +130,7 @@ impl StoreHandlers {
             projects: config.projects,
             views: config.views,
             coordinators: config.coordinators,
+            rails: config.rails,
             clock: config.clock,
             home: config.home,
             on_server: config.on_server,
@@ -321,6 +331,35 @@ impl BoardToolHandlers for StoreHandlers {
 
     fn is_coordinator(&self, session_id: &str) -> bool {
         self.board.coordinator_of_session(session_id).is_some()
+    }
+
+    fn is_ticket_session(&self, session_id: &str) -> bool {
+        !self.on_server && self.board.is_ticket_session(session_id)
+    }
+
+    /// RAIL-131, RAIL-136: a server's board has no rails yet.
+    fn list_rails(&self, project_id: &str) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Ok(json!({ "rails": [] }));
+        }
+        Ok(self.board.list_rails(project_id))
+    }
+
+    /// RAIL-132, RAIL-136, TICKET-016
+    fn add_tickets(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Err(nodus_board::rails::NOT_ON_SERVERS.into());
+        }
+        let added = self.board.add_tickets_from(project_id, self_id, args)?;
+        if let Some(rails) = &self.rails {
+            rails.tickets_added(project_id);
+        }
+        Ok(added)
+    }
+
+    /// RAIL-133
+    fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        Ok(self.board.finish_ticket_from(self_id, args)?)
     }
 
     /// COORD-033
