@@ -31,9 +31,6 @@ impl BoardCanvas {
             let me = me.clone();
             let glyph = move |fg: Rgba| match each {
                 InkTool::Select => ov_icon(OvIcon::MousePointer2, 15., 2., fg),
-                InkTool::Loupe => icon(Icon::Search, 15., 2., fg),
-                InkTool::Bubble => ov_icon(OvIcon::MessageCircleMore, 15., 2., fg),
-                InkTool::Mic => ov_icon(OvIcon::Mic, 15., 2., fg),
                 InkTool::Pen => icon(Icon::Pencil, 15., 2., fg),
                 InkTool::Shape => ov_icon(shape_icon(shape_kind), 15., 2., fg),
                 InkTool::Arrow => ov_icon(OvIcon::MoveUpRight, 15., 2., fg),
@@ -62,8 +59,8 @@ impl BoardCanvas {
             // SHAPE-003: the Shape tool's picker.
             let flyout = (picker == Some(each)).then(|| self.render_shape_picker(&t, shape_kind, window, cx));
             children.push(div().relative().child(button).children(flyout).into_any_element());
-            // The asking tools stand apart from the ink's.
-            if each == InkTool::Mic {
+            // The pointer stands apart from the tools that draw.
+            if each == InkTool::Select {
                 children.push(separator(&t));
             }
             // SHAPE-006: pictures come in from a file, under Text.

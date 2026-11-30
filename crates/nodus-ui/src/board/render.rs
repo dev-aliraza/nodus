@@ -615,7 +615,7 @@ impl BoardCanvas {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.release_keys();
+                    this.release_keys(cx);
                     this.node_menu(&right, e.position, cx);
                 }),
             )
@@ -1086,8 +1086,7 @@ impl Render for BoardCanvas {
         let node_views: HashSet<EntityId> = self.node_views.values().map(Entity::entity_id).collect();
         // Others' pointers moving draw nothing on the nodes (SRV-181).
         let peers = self.state.read(cx).peers.entity_id();
-        // LOUPE-003: the lens following the pointer redraws only itself.
-        let partial = node_view::partial_frame(&node_views, &[peers, self.loupe.tick_id()], window, cx);
+        let partial = node_view::partial_frame(&node_views, &[peers], window, cx);
         for node in &nodes {
             let (drawn, moving) = self.drawn(node, now, cx);
             gliding |= moving;
@@ -1249,8 +1248,6 @@ impl Render for BoardCanvas {
         let ink_hitbox = self.render_ink_hitbox(cx);
         // SRV-181, SRV-182: others' pointers, and whom this window follows.
         let cursors = self.render_cursors(window, cx);
-        // LOUPE-003: the lens, over the nodes and the ink, under the dock.
-        let loupe = self.render_loupe(window, cx);
         let following = self.render_following(cx);
         // SHAPE-008: pictures dropped from Finder go up where they land,
         // over the nodes too (which hide the board's own box from a drop).
@@ -1270,11 +1267,13 @@ impl Render for BoardCanvas {
         let shape_menu = self.render_shape_menu(window, cx);
         // SHAPE-070, LINK-030: the bar over the selected shape or link.
         let shape_bar = self.render_shape_bar(window, cx);
-        let bubble = if read_only {
+        let mut spot = if read_only {
             Vec::new()
         } else {
-            self.render_bubble(window, cx)
+            self.render_spot(window, cx)
         };
+        // RING-001: the ring and the hold that opens it, with the asks.
+        spot.extend(self.render_ring(window, cx));
         let read_only_cover = self.render_read_only_cover(cx);
         let reconnecting = self.render_reconnecting(cx);
         // Spec 04: views' webviews kept in step, their large window and the New view dialog.
@@ -1303,7 +1302,7 @@ impl Render for BoardCanvas {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.release_keys();
+                    this.release_keys(cx);
                     this.pane_menu(e.position, cx);
                 }),
             )
@@ -1337,7 +1336,6 @@ impl Render for BoardCanvas {
             .children(marquee)
             .children(guides)
             .children(cursors)
-            .children(loupe)
             .child(ink_hitbox)
             .child(drop_layer)
             .children(hint)
@@ -1349,7 +1347,7 @@ impl Render for BoardCanvas {
             .child(pill)
             .child(minimap)
             .children(bar)
-            .children(bubble)
+            .children(spot)
             .children(search)
             .children(merge)
             .children(confirm)

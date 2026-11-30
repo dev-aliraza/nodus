@@ -72,7 +72,7 @@ impl Shell {
                     }
                     // The board lets go of Space (React Flow's key state).
                     if let Some(board) = this.board.clone() {
-                        board.update(cx, |b, _| b.release_keys());
+                        board.update(cx, BoardCanvas::release_keys);
                     }
                 }
             }),
