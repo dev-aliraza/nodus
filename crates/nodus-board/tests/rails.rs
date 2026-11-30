@@ -433,6 +433,150 @@ async fn rail_101_a_link_from_a_rail_to_a_rail_moves_or_copies() {
 }
 
 #[tokio::test]
+async fn rail_101_the_window_hears_when_settling_changes_a_transfer() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let review = rail(&f);
+    let docs = rail(&f);
+    let changed = |f: &Fixture| {
+        f.events
+            .take()
+            .contains(&nodus_domain::Event::BoardChanged { project_id: "p".into() })
+    };
+    changed(&f);
+    // A new arrow between rails is sent with no transfer and settles to `move`.
+    f.board.save_links("p", &[link("l1", &code.id, &review.id)]);
+    assert!(changed(&f), "the window gets the settled `move`");
+    // Saved again as the window now has it, nothing settles differently.
+    let mut l1 = link("l1", &code.id, &review.id);
+    l1.transfer = Some(Transfer::Move);
+    f.board.save_links("p", &[l1]);
+    assert!(!changed(&f));
+    // A second arrow after Code turns the first into `copy`.
+    f.board.save_links("p", &[link("l2", &code.id, &docs.id)]);
+    assert!(changed(&f));
+    // Taking one away leaves the other as it is: nothing to hear.
+    f.board.remove_links("p", &["l2".into()]);
+    assert!(!changed(&f));
+    // A link that isn't between rails has none to settle.
+    f.put(node(A, json!({ "createdByApp": true })));
+    changed(&f);
+    f.board.save_links("p", &[link("l3", &code.id, A)]);
+    assert!(!changed(&f));
+}
+
+#[tokio::test]
+async fn ticket_027_a_ticket_dragged_to_another_rail_moves_there() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let review = brain_rail(&f);
+    let waiting = add(&f, &code.id, "Export");
+    let done = add(&f, &code.id, "Import");
+    let stuck = add(&f, &code.id, "Sync");
+    f.put(node(
+        A,
+        json!({ "rail": code.id, "ticket": stuck.id, "createdByApp": true }),
+    ));
+    f.store.update(|s| {
+        let board = s.board_mut("p");
+        let d = board.tickets.get_mut(&done.id).unwrap();
+        d.status = TicketStatus::Done;
+        d.passed = vec![code.id.clone()];
+        d.done_at = Some(NOW - 10.0);
+        d.results.summary = Some("Imported.".into());
+        let t = board.tickets.get_mut(&stuck.id).unwrap();
+        t.status = TicketStatus::NeedsYou;
+        t.tries = 2;
+        t.looked = true;
+        t.reason = Some("Checks failed: the sync test".into());
+        t.sessions = vec![A.into()];
+        t.done_when = vec!["the sync test passes".into()];
+    });
+    f.events.take();
+
+    // RAIL-103's fields: waiting from now, its tries, report, reason and
+    // `looked` gone; its work, results and sessions kept.
+    let moved = f.board.move_ticket("p", &stuck.id, &review.id).unwrap();
+    assert_eq!(
+        (moved.rail.as_str(), moved.status, moved.since),
+        (review.id.as_str(), TicketStatus::Waiting, NOW)
+    );
+    assert_eq!((moved.tries, moved.looked, moved.reason.clone()), (0, false, None));
+    assert_eq!(moved.done_when, ["the sync test passes"]);
+    assert_eq!(moved.sessions, [A]);
+    assert!(moved.passed.is_empty());
+    // Its idle session is stopped, so two never share its worktree.
+    assert!(f.sessions.log().contains(&format!("stop:{A}")));
+    assert!(
+        f.events
+            .take()
+            .contains(&nodus_domain::Event::BoardChanged { project_id: "p".into() })
+    );
+    // The brain of the rail it arrives on hears of it (RAIL-124).
+    let pending = f.board.rail("p", &review.id).unwrap().pending;
+    assert!(pending.iter().any(|e| e.ticket_id == stuck.id && e.text == "arrived"));
+
+    // A done ticket leaves its place behind (RAIL-048); a waiting one doesn't.
+    let done_moved = f.board.move_ticket("p", &done.id, &review.id).unwrap();
+    assert_eq!(done_moved.status, TicketStatus::Waiting);
+    assert_eq!(done_moved.results.summary.as_deref(), Some("Imported."));
+    f.board.move_ticket("p", &waiting.id, &review.id).unwrap();
+    let (rails, tickets) = f.board.rails_and_tickets("p");
+    let code_now = rails.iter().find(|r| r.id == code.id).unwrap();
+    let places: Vec<String> =
+        nodus_board::rails::diagram::places(code_now, &nodus_board::rails::Tickets::new(&tickets))
+            .into_iter()
+            .map(|t| t.id.clone())
+            .collect();
+    assert_eq!(places, std::slice::from_ref(&done.id));
+
+    // Onto its own rail it stays as it is.
+    f.events.take();
+    let same = f.board.move_ticket("p", &waiting.id, &review.id).unwrap();
+    assert_eq!(same.rail, review.id);
+    assert!(f.events.take().is_empty(), "nothing changed");
+
+    // TICKET-028: a working ticket stays where it is.
+    f.store.update(|s| {
+        s.board_mut("p").tickets.get_mut(&waiting.id).unwrap().status = TicketStatus::Working;
+    });
+    assert_eq!(
+        err(f.board.move_ticket("p", &waiting.id, &code.id)),
+        "It’s working. Wait for it, or use Mark done."
+    );
+    assert_eq!(f.board.ticket("p", &waiting.id).unwrap().rail, review.id);
+    assert_eq!(err(f.board.move_ticket("p", &waiting.id, "gone")), "That rail is gone");
+    assert_eq!(err(f.board.move_ticket("p", "gone", &code.id)), "That ticket is gone");
+}
+
+#[tokio::test]
+async fn ticket_027_a_rails_one_session_lets_go_of_a_ticket_dragged_away() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let review = rail(&f);
+    let t = add(&f, &code.id, "Export");
+    f.put(node(
+        A,
+        json!({ "rail": code.id, "ticket": t.id, "createdByApp": true }),
+    ));
+    f.store.update(|s| {
+        let board = s.board_mut("p");
+        let r = board.rails.get_mut(&code.id).unwrap();
+        r.processor = nodus_domain::RailProcessor::Session;
+        r.session_id = Some(A.into());
+        let t = board.tickets.get_mut(&t.id).unwrap();
+        t.status = TicketStatus::NeedsYou;
+        t.reason = Some(nodus_board::rails::order::WAITING_FOR_YOU.into());
+        t.sessions = vec![A.into()];
+    });
+    f.board.move_ticket("p", &t.id, &review.id).unwrap();
+    // Waiting for the user mid-turn, its turn is stopped; it stays the rail's.
+    assert!(f.sessions.log().contains(&format!("stop:{A}")));
+    let n = f.node(A).unwrap();
+    assert_eq!((n.rail(), n.ticket()), (Some(code.id.clone()), None));
+}
+
+#[tokio::test]
 async fn rail_140_a_rails_session_is_off_the_board() {
     let f = Fixture::new();
     let r = rail(&f);

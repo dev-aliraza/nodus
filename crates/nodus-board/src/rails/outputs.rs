@@ -49,6 +49,21 @@ pub fn settle_transfers(board: &mut BoardState) {
     }
 }
 
+/// What each link's transfer is, by id: what the window had before links
+/// were saved or removed, to tell whether settling changed any (RAIL-101).
+pub fn transfers(board: &BoardState) -> HashMap<String, Option<Transfer>> {
+    board.links.values().map(|l| (l.id.clone(), l.transfer)).collect()
+}
+
+/// RAIL-101: whether a link's transfer is now other than the window had it
+/// (`had`): the window then reloads the board to show the settled one.
+pub fn transfers_settled(board: &BoardState, had: &HashMap<String, Option<Transfer>>) -> bool {
+    board
+        .links
+        .values()
+        .any(|l| had.get(&l.id).is_some_and(|t| *t != l.transfer))
+}
+
 /// RAIL-100: the links a rail holds at their `from` end, oldest first.
 pub fn outputs_of<'a>(links: impl IntoIterator<Item = &'a BoardLink>, rail_id: &str) -> Vec<&'a BoardLink> {
     let mut out: Vec<&BoardLink> = links
@@ -119,6 +134,16 @@ pub fn move_ticket(board: &mut BoardState, ticket_id: &str, to_rail: &str, now: 
         ticket.reason = Some(GONE_ROUND.to_owned());
         return Some(Moved::GoneRound);
     }
+    moved_on(ticket, to_rail, now);
+    Some(Moved::On)
+}
+
+/// RAIL-103, TICKET-027: a ticket on `to_rail`, waiting there from now,
+/// as an arrow or a drag moves it. Its work and what it has come to stay
+/// (title, brief, checks, needs, results, sessions, worktree, `passed`);
+/// its tries, report, reason, `looked` and a dropped session's step go,
+/// since they were the last rail's.
+pub fn moved_on(ticket: &mut BoardTicket, to_rail: &str, now: f64) {
     ticket.rail = to_rail.to_owned();
     ticket.status = TicketStatus::Waiting;
     ticket.since = now;
@@ -127,7 +152,6 @@ pub fn move_ticket(board: &mut BoardState, ticket_id: &str, to_rail: &str, now: 
     ticket.reason = None;
     ticket.looked = false;
     ticket.step = None;
-    Some(Moved::On)
 }
 
 /// RAIL-104: a copy of a ticket on `to_rail`, with the board's next number,

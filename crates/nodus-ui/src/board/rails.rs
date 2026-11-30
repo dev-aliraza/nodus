@@ -1075,20 +1075,15 @@ fn rails_after(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> usize {
         .count()
 }
 
-/// RAIL-101: what an arrow does with a ticket, as the core keeps it: only
-/// an arrow from a rail to a rail has a transfer, `copy` whenever its rail
-/// has other arrows to rails, else what it was made (`move` at first). The
-/// chip shows this at once, before the core's settled links come back.
+/// RAIL-101: what an arrow does with a ticket: the transfer the core
+/// settled for it (it says the board changed when settling gives one, so
+/// a new arrow's chip shows once that's back). Only an arrow between two
+/// rails on the board shows one.
 pub fn transfer_of(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> Option<Transfer> {
     let is_rail = |id: Option<&str>| id.is_some_and(|id| board.rails.iter().any(|r| r.id == id));
-    if !(is_rail(link.from.node.as_deref()) && is_rail(link.to.node.as_deref())) {
-        return None;
-    }
-    if rails_after(board, link) > 1 {
-        Some(Transfer::Copy)
-    } else {
-        Some(link.transfer.unwrap_or(Transfer::Move))
-    }
+    (is_rail(link.from.node.as_deref()) && is_rail(link.to.node.as_deref()))
+        .then_some(link.transfer)
+        .flatten()
 }
 
 #[cfg(test)]
@@ -1148,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_101_a_second_arrow_to_a_rail_makes_both_copy() {
+    fn rail_101_an_arrows_chip_shows_the_settled_transfer() {
         let mut board: BoardSnapshot = serde_json::from_value(serde_json::json!({
             "project": { "id": "p", "name": "p", "repoPath": "/r", "color": "blue", "createdAt": 0 },
             "cards": [], "archive": { "x": 0, "y": 0, "w": 0, "h": 0 }, "sections": [], "notes": [],
@@ -1158,24 +1153,32 @@ mod tests {
         for id in ["a", "b", "c"] {
             board.rails.push(BoardRail::new(id, id, 0.0, 0.0, 0.0));
         }
-        let link = |id: &str, from: &str, to: &str| -> nodus_domain::BoardLink {
+        let link = |id: &str, from: &str, to: &str, transfer: Option<&str>| -> nodus_domain::BoardLink {
             serde_json::from_value(serde_json::json!({
                 "id": id, "from": { "node": from, "x": 0, "y": 0 }, "to": { "node": to, "x": 0, "y": 0 },
-                "color": "graphite", "label": "", "createdAt": 0,
+                "color": "graphite", "label": "", "createdAt": 0, "transfer": transfer,
             }))
             .unwrap()
         };
-        board.links = vec![link("ab", "a", "b"), link("an", "a", "note")];
+        board.links = vec![
+            link("ab", "a", "b", Some("move")),
+            link("an", "a", "note", Some("move")),
+            link("new", "b", "c", None),
+        ];
         assert_eq!(transfer_of(&board, &board.links[0]), Some(Transfer::Move));
         assert_eq!(
             transfer_of(&board, &board.links[1]),
             None,
             "an arrow to a note has none"
         );
+        assert_eq!(
+            transfer_of(&board, &board.links[2]),
+            None,
+            "a new arrow's chip waits for the core to settle it"
+        );
         assert!(BoardCanvas::transfer_switchable(&board, &board.links[0]));
-        board.links.push(link("ac", "a", "c"));
-        assert_eq!(transfer_of(&board, &board.links[0]), Some(Transfer::Copy));
-        assert_eq!(transfer_of(&board, &board.links[2]), Some(Transfer::Copy));
+        // A second arrow after `a`: `copies` can't be switched back.
+        board.links.push(link("ac", "a", "c", Some("copy")));
         assert!(!BoardCanvas::transfer_switchable(&board, &board.links[0]));
     }
 

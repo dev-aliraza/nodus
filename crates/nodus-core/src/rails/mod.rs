@@ -485,6 +485,29 @@ impl RailsApi<'_> {
         Ok(ticket)
     }
 
+    /// `rails:move-ticket` (TICKET-027): a ticket dragged onto another rail,
+    /// moved there as an arrow moves it; a working one is refused
+    /// (TICKET-028). It waits for the step under way, so a ticket isn't
+    /// started on the rail it's leaving; then the board is stepped, and the
+    /// new rail starts it once it's ready.
+    pub async fn move_ticket(&self, project_id: &str, ticket_id: &str, rail_id: &str) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:move-ticket";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(async {
+                let _step = self.nodus.inner.rails.step.lock().await;
+                self.nodus
+                    .inner
+                    .board
+                    .move_ticket(project_id, ticket_id, rail_id)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
     /// `rails:set-transfer` (RAIL-102): whether an arrow from a rail to a
     /// rail moves its tickets or copies them. `move` is refused while its
     /// rail has other rails after it.

@@ -2044,6 +2044,44 @@ async fn rails_stop_a_ticket_going_round_them_20_times() {
     world.stop(nodus).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_take_a_ticket_dragged_from_another_and_step_it_at_once() {
+    use nodus_core::domain::{RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "drag").await;
+    let rails = nodus.rails();
+    // A paused rail starts nothing: its ticket waits there.
+    let held = named_rail(&nodus, &project.id, "Held", 2.0, RailProcessor::Fresh).await;
+    let pause = nodus_core::RailPatch {
+        paused: Some(true),
+        ..Default::default()
+    };
+    rails.change(&project.id, &held.id, &pause).await.unwrap();
+    let ticket = rails
+        .add_ticket(&project.id, &held.id, &new_ticket("Spin", "Spin.", &[], &[]))
+        .await
+        .unwrap();
+    let pass = named_rail(&nodus, &project.id, "Pass", 2.0, RailProcessor::None).await;
+    // TICKET-027: dragged onto a rail that passes tickets on, it's done there
+    // at once, since the new rail is stepped straight away.
+    let moved = rails.move_ticket(&project.id, &ticket.id, &pass.id).await.unwrap();
+    assert_eq!(
+        (moved.rail.as_str(), moved.status),
+        (pass.id.as_str(), TicketStatus::Waiting)
+    );
+    let done = ticket_until(&nodus, &project.id, &ticket.id, |t| t.status == TicketStatus::Done).await;
+    assert_eq!(done.passed, vec![pass.id.clone()]);
+    // A rail that's gone takes nothing.
+    let other = rails
+        .add_ticket(&project.id, &held.id, &new_ticket("Wait", "Wait.", &[], &[]))
+        .await
+        .unwrap();
+    let gone = rails.move_ticket(&project.id, &other.id, "nowhere").await.unwrap_err();
+    assert_eq!(gone.message(), "That rail is gone");
+    world.stop(nodus).await;
+}
+
 /// What a board tool answered, as JSON, or why it failed.
 async fn tool(port: u16, token: &str, session_id: &str, name: &str, args: Value) -> Result<Value, String> {
     let reply = mcp(

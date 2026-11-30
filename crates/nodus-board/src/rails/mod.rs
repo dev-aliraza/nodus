@@ -59,6 +59,8 @@ pub const PACE_RANGE: &str = "The pace is a whole number from 1 to 8";
 /// RAIL-102: why `copies` can't be switched while there are other rails after.
 pub const MUST_COPY: &str =
     "A ticket can’t be in two places: with more than one rail after this one, every arrow copies.";
+/// TICKET-028: why a working ticket can't be dragged to another rail.
+pub const STILL_WORKING: &str = "It’s working. Wait for it, or use Mark done.";
 
 const SIZE: Size = Size {
     w: BoardRail::W,
@@ -858,6 +860,58 @@ impl Board {
     /// stopped first, as a fresh rail's is once its ticket is done (RAIL-066).
     pub fn mark_done(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
         self.finish(project_id, ticket_id, true)
+    }
+
+    /// TICKET-027 `rails:move-ticket`: a ticket dragged onto another rail,
+    /// moved there as an arrow moves it (RAIL-103), whatever its state but
+    /// `working` (TICKET-028). The rail it left keeps its place only when it
+    /// was done there (RAIL-048, which `passed` says). A session still on it
+    /// (waiting for the user mid-turn, or idle after a failed try) is
+    /// stopped, so two never work on its worktree; a rail's one session
+    /// lets go of it. The new rail's brain hears it arrived (RAIL-124).
+    pub fn move_ticket(&self, project_id: &str, ticket_id: &str, rail_id: &str) -> Result<BoardTicket, BoardError> {
+        let now = self.now();
+        let mut effects = Effects::default();
+        let (ticket, moved) = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            if !board.rails.contains_key(rail_id) {
+                return Err(BoardError::Invalid(RAIL_GONE.into()));
+            }
+            let Some(mut ticket) = board.tickets.get(ticket_id).cloned() else {
+                return Err(BoardError::Invalid(TICKET_GONE.into()));
+            };
+            if ticket.rail == rail_id {
+                return Ok((ticket, false));
+            }
+            if ticket.status == TicketStatus::Working {
+                return Err(BoardError::Invalid(STILL_WORKING.into()));
+            }
+            let rails_own = board
+                .rails
+                .get(&ticket.rail)
+                .is_some_and(|r| r.session_id.as_deref() == ticket.latest_session());
+            let mid_turn = order::takes_a_place(&ticket);
+            if let Some(session) = ticket.latest_session()
+                && let Some(node) = board.nodes.get_mut(session)
+                && node.ticket().as_deref() == Some(ticket_id)
+            {
+                if rails_own {
+                    node.set_ticket(None);
+                }
+                if mid_turn || !rails_own {
+                    effects.stop.push(session.to_owned());
+                }
+            }
+            outputs::moved_on(&mut ticket, rail_id, now);
+            board.tickets.insert(ticket.id.clone(), ticket.clone());
+            brain::heard(board, rail_id, ticket_id, RailEventKind::Arrived, "", now);
+            Ok((ticket, true))
+        })?;
+        if moved {
+            self.apply(effects);
+            self.rails_changed(project_id);
+        }
+        Ok(ticket)
     }
 
     /// RAIL-065, RAIL-066: a ticket done on its rail, with what it has. A

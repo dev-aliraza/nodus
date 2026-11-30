@@ -64,6 +64,7 @@ Sources (new files marked so):
   - `rails:change-ticket { ticketId, patch: { title?, brief?, doneWhen?, needs?, links? } }` → the ticket. `rails:remove-ticket { ticketId }`.
   - `rails:note-to-ticket { railId, noteIds }` → the tickets (TICKET-014). `rails:take-session { railId, sessionId, step? }` → the ticket (TICKET-015).
   - `rails:retry { ticketId, note? }`, `rails:mark-done { ticketId }` (RAIL-084).
+  - `rails:move-ticket { ticketId, railId }` → the ticket (TICKET-027).
   - `rails:set-transfer { linkId, transfer }` (RAIL-102).
   - Errors: `That rail is gone`, `That ticket is gone`, `That link is gone`, and the ones each item names. On a server's board every one fails with `Rails aren’t on server boards yet` (RAIL-136).
 
@@ -242,6 +243,7 @@ Sources (new files marked so):
   - The only link from a rail to a rail is `move` unless it's been made `copy`.
   - When a rail has two or more links to rails, every one is `copy`: a ticket can't be in two places. Adding a second turns a `move` one into `copy`, and taking one away leaves the rest as they are.
   - A link that isn't from a rail to a rail has no `transfer`.
+  - When settling gives a link a transfer other than the window sent (`board:save-links`, `board:remove-links`), the core says the board changed (`BoardChanged`), so the window draws the settled one.
 - **RAIL-102** A link with a `transfer` has a chip of its own (its labels, LINK-004, are untouched): `moves` or `copies` (11/16, medium, `text_secondary`) in a round-ended pill on `bg_elevated` with a 1-unit `border` edge, 8 units each side of the word. Its middle is 36 units along the line from its start (10 for an arrowhead the line may have there, then half the chip), measured along `link_line`'s polyline with `routes::at`; on a line shorter than 72, at its middle. A click switches it (`rails:set-transfer`) and doesn't select the link. While its rail has other links to rails, `copies` can't be switched: the chip shows the default cursor, and its tooltip is `A ticket can’t be in two places: with more than one rail after this one, every arrow copies.` It's drawn with the links' labels, over the links and under the ink.
 - **RAIL-103** **Moves**: the ticket itself goes on to the other rail: `rail` is that rail, `status` `waiting`, `since` now, with `tries`, `report`, `reason` and `looked` taken away. Its title, brief, checks, needs, results, sessions, worktree and `passed` stay. Its place stays on the rail it left (RAIL-048). A ticket that has moved on 20 times needs the user instead, with `It has gone round the rails 20 times`.
 - **RAIL-104** **Copies**: a new ticket goes on to the other rail (a new id, the board's next number) with the original's title, brief, checks, needs, links and results, `copiedFrom` the original, its source `{ kind: rail, id, title }` of the rail it came from, `waiting` with `since` now, and no sessions, worktree or `passed`. Its worktree starts from the original's branch (RAIL-072). The original stays on its rail, done.
