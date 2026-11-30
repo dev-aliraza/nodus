@@ -19,14 +19,14 @@ mod tools;
 mod worktrees;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use nodus_board::geometry::Point;
-use nodus_board::rails::{NOT_ON_SERVERS, NewTicket, RailPatch, TicketPatch};
+use nodus_board::rails::{NOT_ON_SERVERS, NewTicket, RAIL_GONE, RailPatch, TicketPatch};
 use nodus_domain::{BoardRail, BoardTicket, SessionStatus, Transfer};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::OnChannel;
@@ -40,14 +40,7 @@ const TICK: Duration = Duration::from_secs(5);
 
 /// TICKET-011: what Claude drafted from the user's sentence, for the ticket
 /// card to check.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TicketDraft {
-    pub title: String,
-    pub brief: String,
-    pub done_when: Vec<String>,
-    pub links: Vec<String>,
-}
+pub use nodus_actions::TicketDraft;
 
 /// How a session's turn ended on an API error (RAIL-085): its
 /// `StopFailure`'s `error` and `last_assistant_message`.
@@ -358,16 +351,29 @@ impl RailsApi<'_> {
     }
 
     /// `rails:draft-ticket` (TICKET-011): Claude's draft of a ticket from the
-    /// user's sentence. Not here yet: the UI adds the sentence as written
-    /// (TICKET-013) until it is.
+    /// user's sentence, a quick headless `claude -p` in the project's folder
+    /// once the login shell's environment is in, as an action's draft. A
+    /// failure says `Claude couldn’t draft it: <why>`.
     pub async fn draft_ticket(&self, project_id: &str, rail_id: &str, sentence: &str) -> CommandResult<TicketDraft> {
         const CHANNEL: &str = "rails:draft-ticket";
         self.local(CHANNEL, project_id)?;
-        let _ = (rail_id, sentence);
-        Err(CommandError::new(
-            CHANNEL,
-            "Claude couldn’t draft it: drafting tickets isn’t here yet",
-        ))
+        self.nodus
+            .on_core(async {
+                let inner = &self.nodus.inner;
+                let repo = inner
+                    .store
+                    .read(|state| state.project(project_id).map(|p| PathBuf::from(&p.repo_path)))
+                    .on(CHANNEL)?;
+                let rail = inner
+                    .board
+                    .rail(project_id, rail_id)
+                    .ok_or_else(|| CommandError::new(CHANNEL, RAIL_GONE))?;
+                let env = self.nodus.env().await;
+                nodus_actions::draft_ticket(&*inner.runner, &env, &repo, &rail.name, rail.job.as_deref(), sentence)
+                    .await
+                    .map_err(|err| CommandError::new(CHANNEL, format!("Claude couldn’t draft it: {err}")))
+            })
+            .await
     }
 
     /// `rails:change-ticket` (TICKET-023, TICKET-024): its title, brief,

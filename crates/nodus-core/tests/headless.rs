@@ -2653,3 +2653,21 @@ async fn rails_pass_tickets_on_or_take_them_in_one_session() {
 
     world.stop(nodus).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let rails = nodus.rails();
+    let rail = rails.create(&project.id, None, None).await.unwrap();
+    // TICKET-011: the stand-in answers with no draft.
+    let err = rails
+        .draft_ticket(&project.id, &rail.id, "Add a CSV export")
+        .await
+        .unwrap_err();
+    assert_eq!(err.message(), "Claude couldn’t draft it: claude exited with code 0");
+    let err = rails.draft_ticket(&project.id, "gone", "x").await.unwrap_err();
+    assert_eq!(err.message(), "That rail is gone");
+    world.stop(nodus).await;
+}
