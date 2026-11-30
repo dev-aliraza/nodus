@@ -331,7 +331,7 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 - **BOARD-143** The selection bar shows while at least one card is selected and the merge dialog is closed; counts/disabled rules and actions per § UI details › Selection bar wiring.
 - **BOARD-144** The New view dialog (04) opens from the pane menu with a point (the view is centred there) or from the title bar's `New` menu with none (centred in view); it closes via its own close.
 - **BOARD-145** ⌘K search (11) receives the non-terminal cards (active and archived) and a query that persists between openings; `onStart(ids)` closes search and starts a merge with the query as focus.
-- **BOARD-146** The empty-board hint shows while the board has no active cards (terminals count as active).
+- **BOARD-146** The empty-board hint shows while the board has no active cards (terminals count as active) and no rails or tickets (23 RAIL-147).
 - **BOARD-147** The title bar shows the board's `New` menu (see UI details); its `New session` creates a session at the default spot, and on a server's board it adds projects from that server (08 UI-329). Changed after 1.0.25: it was two split buttons, `New Automation` and `New Session`. Changed after 1.0.27: a server's board gained `Add from GitHub on <server>…`.
 
 ### Board actions exposed to nodes (10/04 call these)
@@ -936,7 +936,7 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-143 The selection bar shows while at least one card is selected and the merge dialog is closed; counts/disabled rules…
 - [x] BOARD-144 The New view dialog (04) opens from the pane menu with a point (the view is centred there) or from the title-bar…
 - [x] BOARD-145 ⌘K search (11) receives the non-terminal cards (active and archived) and a query that persists between openings…
-- [x] BOARD-146 The empty-board hint shows while the board has no active cards (terminals count as active).
+- [x] BOARD-146 The empty-board hint shows while the board has no active cards (terminals count as active) and no rails or tickets (23 RAIL-147).
 - [x] BOARD-147 The title bar shows the board's `New` menu (see UI details); its `New session` creates a session at the default spot, and on a server's board it adds projects from that server.
 - [x] BOARD-148 Only one thing is renamed or written in at a time: a single "renaming" id is shared by cards, sections, notes and…
 - [x] BOARD-149 `rename(sessionId, title)` saves the card's custom title (empty clears the override) via `patchCards`.

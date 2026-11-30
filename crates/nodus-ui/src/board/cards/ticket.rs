@@ -29,6 +29,150 @@ const PERF_TO: f32 = 38.0;
 /// RAIL-110: the ID pill a chip folds down to.
 pub const PILL_W: f32 = 40.0;
 pub const PILL_H: f32 = 20.0;
+/// RAIL-044: the title's room: 8 in from the perforation and the right edge.
+const TITLE_W: f32 = CHIP_W as f32 - STUB_W - 16.0;
+/// RAIL-044: its font size, and how many lines it may take.
+const TITLE_SIZE: f32 = 12.0;
+const TITLE_LINES: usize = 2;
+
+/// How wide a text is drawn in the UI font, `size` units big: in board
+/// units, the same at any zoom.
+pub fn measurer(window: &Window, size: f32, weight: FontWeight, tabular: bool) -> impl Fn(&str) -> f64 + use<> {
+    let ts: std::rc::Rc<gpui::WindowTextSystem> = window.text_system().clone();
+    move |text: &str| {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let font = gpui::Font {
+            weight,
+            features: if tabular {
+                fonts::tabular()
+            } else {
+                gpui::FontFeatures::default()
+            },
+            ..gpui::font(fonts::UI)
+        };
+        let run = gpui::TextRun {
+            len: text.len(),
+            font,
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = ts.shape_line(gpui::SharedString::from(text.to_owned()), px(size), &[run], None);
+        f64::from(f32::from(shaped.width))
+    }
+}
+
+/// The longest start of `text`, cut at a character, that `fits`.
+fn longest_start(text: &str, fits: &dyn Fn(&str) -> bool) -> usize {
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .skip(1)
+        .chain([text.len()])
+        .collect();
+    // Binary search over where it ends: the shortest never fits less.
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(&text[..ends[mid - 1]]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 { 0 } else { ends[lo - 1] }
+}
+
+/// A text cut with `…` where it doesn't fit `width`.
+pub fn ellipsized(text: &str, width: f64, measure: &dyn Fn(&str) -> f64) -> String {
+    if measure(text) <= width {
+        return text.to_owned();
+    }
+    let end = longest_start(text, &|s| measure(&format!("{}…", s.trim_end())) <= width);
+    format!("{}…", text[..end].trim_end())
+}
+
+/// RAIL-044: a title as a chip draws it, `width` wide in at most `lines`
+/// lines: words that fit on a line together; a word too long for a whole
+/// line broken across it with a hyphen; and the last line cut with `…`
+/// when the rest doesn't fit it. `measure` says how wide a text is.
+pub fn title_lines(title: &str, width: f64, lines: usize, measure: &dyn Fn(&str) -> f64) -> Vec<String> {
+    let mut words: std::collections::VecDeque<String> = title.split_whitespace().map(str::to_owned).collect();
+    let mut out: Vec<String> = Vec::new();
+    while !words.is_empty() && out.len() < lines {
+        if out.len() + 1 == lines {
+            let rest: Vec<String> = words.drain(..).collect();
+            out.push(ellipsized(&rest.join(" "), width, measure));
+            break;
+        }
+        let mut line = String::new();
+        while let Some(word) = words.front() {
+            let candidate = if line.is_empty() {
+                word.clone()
+            } else {
+                format!("{line} {word}")
+            };
+            if measure(&candidate) <= width {
+                line = candidate;
+                words.pop_front();
+                continue;
+            }
+            if line.is_empty() {
+                // As much of it as fits with a hyphen, at least a letter,
+                // leaving at least three for the next line where it can.
+                let fit = longest_start(word, &|s| measure(&format!("{s}-")) <= width);
+                let at: Vec<usize> = word.char_indices().map(|(i, _)| i).chain([word.len()]).collect();
+                let chars = at.len() - 1;
+                let taken = at.iter().position(|&i| i == fit).unwrap_or(0).max(1);
+                let taken = if chars - taken < 3 && chars >= 6 {
+                    taken.min(chars - 3).max(3)
+                } else {
+                    taken
+                };
+                let (head, tail) = word.split_at(at[taken.min(chars)]);
+                line = if tail.is_empty() {
+                    head.to_owned()
+                } else {
+                    format!("{head}-")
+                };
+                if tail.is_empty() {
+                    words.pop_front();
+                } else {
+                    words[0] = tail.to_owned();
+                }
+            }
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
+
+thread_local! {
+    /// Titles as they were laid out, so a chip isn't measured every frame.
+    static TITLES: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// RAIL-044: a chip's title lines, measured once.
+fn chip_title(title: &str, window: &Window) -> Vec<String> {
+    if let Some(lines) = TITLES.with(|t| t.borrow().get(title).cloned()) {
+        return lines;
+    }
+    let measure = measurer(window, TITLE_SIZE, FontWeight::MEDIUM, false);
+    let lines = title_lines(title, f64::from(TITLE_W), TITLE_LINES, &measure);
+    TITLES.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() > 4000 {
+            t.clear();
+        }
+        t.insert(title.to_owned(), lines.clone());
+    });
+    lines
+}
 
 /// How long ago, as the card says it (TICKET-020): `just now`, `5m ago`,
 /// `2h ago`, `3d ago`.
@@ -280,13 +424,18 @@ pub fn chip(ticket: &BoardTicket, look: ChipLook, z: f32, t: &Tokens, window: &m
                     .child(
                         div()
                             .w_full()
-                            .text_size(fu(12.))
+                            .flex()
+                            .flex_col()
+                            .text_size(fu(TITLE_SIZE))
                             .line_height(fu(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_primary)
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(ticket.title.clone()),
+                            .whitespace_nowrap()
+                            .children(
+                                chip_title(&ticket.title, window)
+                                    .into_iter()
+                                    .map(|line| div().child(line)),
+                            ),
                     ),
             )
         })
@@ -433,6 +582,43 @@ mod tests {
             "source": { "kind": "you" }, "rail": rail, "status": "waiting", "since": 0, "createdAt": 0,
         }))
         .unwrap()
+    }
+
+    /// A stand-in for the font: 6 units a letter, 3 a space.
+    fn measure(text: &str) -> f64 {
+        text.chars().map(|c| if c == ' ' { 3.0 } else { 6.0 }).sum()
+    }
+
+    #[test]
+    fn rail_044_a_title_wraps_at_words_in_two_lines() {
+        // 64 wide holds 10 letters.
+        assert_eq!(
+            title_lines("Fix flaky login test", 64.0, 2, &measure),
+            ["Fix flaky", "login test"]
+        );
+        assert_eq!(title_lines("Basket totals", 64.0, 2, &measure), ["Basket", "totals"]);
+        assert_eq!(title_lines("Short", 64.0, 2, &measure), ["Short"]);
+        assert!(title_lines("   ", 64.0, 2, &measure).is_empty());
+        // Too long for two lines: the second ends in `…`, within the width.
+        let lines = title_lines("Export orders as CSV for the finance team", 64.0, 2, &measure);
+        assert_eq!(lines[0], "Export");
+        assert!(lines[1].ends_with('…') && measure(&lines[1]) <= 64.0, "{lines:?}");
+    }
+
+    #[test]
+    fn rail_044_a_word_too_long_for_a_line_breaks_with_a_hyphen() {
+        // 11 letters: too long for the first line, so it breaks across it
+        // and the rest goes on with the next word.
+        // At least three letters go on, so it doesn't read `Onboardin-`, `gs`.
+        let lines = title_lines("Onboardings tour", 64.0, 2, &measure);
+        assert_eq!(lines, ["Onboardi-", "ngs tour"]);
+        assert!(lines.iter().all(|l| measure(l) <= 64.0));
+        // On the last line, it's cut with `…` instead.
+        assert_eq!(title_lines("Internationalization", 64.0, 1, &measure), ["Internati…"]);
+        let lines = title_lines("Internationalization support", 64.0, 2, &measure);
+        assert_eq!(lines[0], "Internati-");
+        assert!(lines[1].ends_with('…') && measure(&lines[1]) <= 64.0, "{lines:?}");
+        assert_eq!(ellipsized("Fits", 64.0, &measure), "Fits");
     }
 
     #[test]

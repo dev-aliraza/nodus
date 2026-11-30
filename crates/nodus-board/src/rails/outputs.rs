@@ -289,6 +289,40 @@ pub fn footer_text(counts: &FooterCounts, moves_on: bool) -> String {
     out
 }
 
+/// RAIL-025: the footer's line in the ways it may be said, longest first,
+/// each as (the counts, the `need you` part drawn in the waiting colour):
+/// all of it; then without the waiting count; then without the running
+/// one; then `3 of 10`; then the `need you` part alone. The window draws
+/// the first that fits the lane, so `need you` is the last to go.
+pub fn footer_lines(counts: &FooterCounts, moves_on: bool) -> Vec<(String, String)> {
+    let need = if counts.need_you > 0 {
+        footer_need_you(counts.need_you)
+    } else {
+        String::new()
+    };
+    if counts.total == 0 {
+        return vec![("No tickets yet".to_owned(), String::new())];
+    }
+    let without = |running: bool, waiting: bool| FooterCounts {
+        running: if running { counts.running } else { 0 },
+        waiting: if waiting { counts.waiting } else { 0 },
+        need_you: 0,
+        ..*counts
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (running, waiting) in [(true, true), (true, false), (false, false)] {
+        let line = (footer_text(&without(running, waiting), moves_on), need.clone());
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out.push((format!("{} of {}", counts.finished, counts.total), need.clone()));
+    if !need.is_empty() {
+        out.push((String::new(), need.trim_start_matches(" · ").to_owned()));
+    }
+    out
+}
+
 /// RAIL-025: the footer's last part, ` · 1 needs you` or ` · 3 need you`.
 pub fn footer_need_you(n: usize) -> String {
     if n == 1 {
@@ -301,13 +335,24 @@ pub fn footer_need_you(n: usize) -> String {
 /// RAIL-025, RAIL-091: a paused rail's footer: `Paused`, or `Paused at the
 /// usage limit · goes on at 2:00` in local time.
 pub fn paused_text(pause: &RailPause, now: f64) -> String {
+    paused_lines(pause, now).remove(0)
+}
+
+/// RAIL-025: a paused rail's footer in the ways it may be said, longest
+/// first: `Paused at the usage limit · goes on at 2:00`, then `Paused ·
+/// goes on at 2:00` for a lane too narrow for it.
+pub fn paused_lines(pause: &RailPause, now: f64) -> Vec<String> {
     let local = |ms: f64| Local.timestamp_millis_opt(ms as i64).single();
     match (pause.why, pause.until.and_then(local), local(now)) {
-        (PauseWhy::You, ..) => "Paused".to_owned(),
+        (PauseWhy::You, ..) => vec!["Paused".to_owned()],
         (PauseWhy::Limit, Some(until), Some(now)) => {
-            format!("Paused at the usage limit · goes on at {}", goes_on_at(&until, &now))
+            let at = goes_on_at(&until, &now);
+            vec![
+                format!("Paused at the usage limit · goes on at {at}"),
+                format!("Paused · goes on at {at}"),
+            ]
         }
-        (PauseWhy::Limit, ..) => "Paused at the usage limit".to_owned(),
+        (PauseWhy::Limit, ..) => vec!["Paused at the usage limit".to_owned()],
     }
 }
 
@@ -569,6 +614,50 @@ mod tests {
             ),
             "Paused"
         );
+    }
+
+    #[test]
+    fn rail_025_a_narrow_footer_drops_the_other_counts_before_need_you() {
+        let counts = FooterCounts {
+            total: 10,
+            finished: 3,
+            running: 2,
+            waiting: 4,
+            need_you: 1,
+        };
+        let lines = footer_lines(&counts, true);
+        let joined: Vec<String> = lines.iter().map(|(a, b)| format!("{a}{b}")).collect();
+        assert_eq!(
+            joined,
+            [
+                "3 of 10 moved on · 2 running · 4 waiting · 1 needs you",
+                "3 of 10 moved on · 2 running · 1 needs you",
+                "3 of 10 moved on · 1 needs you",
+                "3 of 10 · 1 needs you",
+                "1 needs you",
+            ]
+        );
+        assert!(lines.iter().all(|(_, need)| need.ends_with("1 needs you")));
+        // With nobody needed, the counts alone, each said once.
+        let calm = FooterCounts {
+            need_you: 0,
+            running: 0,
+            ..counts
+        };
+        let lines: Vec<String> = footer_lines(&calm, false).into_iter().map(|(a, _)| a).collect();
+        assert_eq!(lines, ["3 of 10 done · 4 waiting", "3 of 10 done", "3 of 10"]);
+        assert_eq!(
+            footer_lines(&FooterCounts::default(), false),
+            [("No tickets yet".to_owned(), String::new())]
+        );
+        let limit = RailPause {
+            why: PauseWhy::Limit,
+            until: Some(4.0 * 3_600_000.0),
+        };
+        let paused = paused_lines(&limit, 3.0 * 3_600_000.0);
+        assert_eq!(paused.len(), 2);
+        assert!(paused[0].starts_with("Paused at the usage limit · goes on at "));
+        assert!(paused[1].starts_with("Paused · goes on at "));
     }
 
     #[test]

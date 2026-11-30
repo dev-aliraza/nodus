@@ -44,6 +44,8 @@ const ARROW_HEAD: f64 = 6.0;
 const ARROW_BEND: f64 = 6.0;
 /// TICKET-020: the ticket's card.
 pub const CARD_W: f32 = 320.0;
+/// RAIL-025: the footer line's font size.
+const FOOTER_SIZE: f32 = 11.0;
 const CARD_MAX_H: f32 = 420.0;
 
 /// RAIL-047: the line a need's arrow runs along, in the rail's units: its
@@ -511,7 +513,17 @@ impl BoardCanvas {
                 )
         });
 
-        let footer = footer(rail, counts, moves_on, &rid, still, crate::parity::now_ms(cx), &t);
+        let measure = ticket::measurer(window, FOOTER_SIZE, FontWeight::NORMAL, true);
+        let footer = footer(
+            rail,
+            counts,
+            moves_on,
+            w - 2.0 * INSET,
+            &measure,
+            still,
+            crate::parity::now_ms(cx),
+            &t,
+        );
 
         // RAIL-024: the ports, where links meet it and mid-side.
         let ends: Vec<(Point, Rgba)> = self
@@ -851,16 +863,20 @@ impl BoardCanvas {
     }
 }
 
-/// RAIL-025: the progress bar and the line under it.
+/// RAIL-025: the progress bar and the line under it, said the longest way
+/// that fits the lane (`room` wide), so `need you` is the last to go.
+#[allow(clippy::too_many_arguments)]
 fn footer(
     rail: &BoardRail,
     counts: FooterCounts,
     moves_on: bool,
-    id: &str,
+    room: f64,
+    measure: &dyn Fn(&str) -> f64,
     still: bool,
     now_ms: f64,
     t: &Tokens,
 ) -> AnyElement {
+    let id = &rail.id;
     let share = counts.share() as f32;
     let bar = div()
         .absolute()
@@ -879,37 +895,45 @@ fn footer(
         .bottom(fu(12.))
         .h(fu(14.))
         .flex()
-        .text_size(fu(11.))
+        .text_size(fu(FOOTER_SIZE))
         .line_height(fu(14.))
         .font_features(fonts::tabular())
         .text_color(t.text_tertiary)
         .whitespace_nowrap()
         .overflow_hidden();
+    // A hair to spare, for the text drawn from stepped glyph sizes.
+    let fits = |text: &str| measure(text) <= room - 1.0;
+    let cut = |text: String| {
+        div()
+            .flex_shrink(1.)
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(text)
+    };
     let line = match &rail.paused {
+        // RAIL-091: the counts are its tooltip.
         Some(pause) => {
             let counts_text = outputs::footer_text(&counts, moves_on);
-            line.child(outputs::paused_text(pause, now_ms))
+            let said = outputs::paused_lines(pause, now_ms);
+            let pick = said.iter().position(|s| fits(s)).unwrap_or(said.len() - 1);
+            let text = said.into_iter().nth(pick).unwrap_or_default();
+            line.child(cut(text))
                 .when(!still, |d| d.tooltip(native_tooltip(counts_text.into())))
         }
         None => {
-            let base = outputs::footer_text(&FooterCounts { need_you: 0, ..counts }, moves_on);
-            // Cut where it doesn't fit, keeping the part in the waiting colour.
-            line.child(
-                div()
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(base),
-            )
-            .when(counts.need_you > 0, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .text_color(t.status_waiting)
-                        .child(outputs::footer_need_you(counts.need_you)),
-                )
-            })
+            let said = outputs::footer_lines(&counts, moves_on);
+            let pick = said
+                .iter()
+                .position(|(base, need)| fits(&format!("{base}{need}")))
+                .unwrap_or(said.len() - 1);
+            let (base, need) = said.into_iter().nth(pick).unwrap_or_default();
+            // Cut where even the shortest doesn't fit, keeping the part in
+            // the waiting colour.
+            line.when(!base.is_empty(), |d| d.child(cut(base)))
+                .when(!need.is_empty(), |d| {
+                    d.child(div().flex_none().text_color(t.status_waiting).child(need))
+                })
         }
     };
     div().absolute().inset_0().child(bar).child(line).into_any_element()

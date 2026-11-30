@@ -1184,10 +1184,12 @@ impl Render for BoardCanvas {
         let vp = self.viewport;
         let dot = t.canvas_dot;
         let panning = matches!(self.gesture, Gesture::Pan { .. });
+        // BOARD-146, RAIL-147: no active cards, and no rails or tickets
+        // (whose own sessions aren't drawn) for the hint to cover.
         let empty = self
             .board
             .as_ref()
-            .is_some_and(|b| b.cards.iter().all(|c| c.node.archived));
+            .is_some_and(|b| b.cards.iter().all(|c| c.node.archived) && b.rails.is_empty() && b.tickets.is_empty());
 
         let background = canvas(
             {
