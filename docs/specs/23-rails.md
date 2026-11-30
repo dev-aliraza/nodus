@@ -15,7 +15,7 @@ Sources (new files marked so):
 - `crates/nodus-actions/src/ticket_draft.rs` (new): Claude drafting a ticket, beside `draft.rs`. Also `dialog.rs` (the global action's hint, RAIL-145).
 - `crates/nodus-tools/src/schema.rs`, `server.rs`, `handlers.rs` (`RailTools`), `tests/fixtures/generate.mjs`, `tools.json`.
 - `crates/nodus-capture/src/targets.rs`, `submit.rs`.
-- `crates/nodus-ui/src/board/rails.rs` (new: the canvas's side), `rail_dialogs.rs` (new), `cards/rail.rs` (new: drawing a rail), `cards/ticket.rs` (new: a chip and the ticket card), `scene.rs` (`NodeKind::Rail`), `nodes.rs`, `cards/install.rs`, `render.rs`, `input.rs`, `menus.rs`, `mod.rs` (`new_button`), `canvas.rs`, `moments.rs`, `shapes.rs` (`attachable`), `overlays/ink/links.rs` (the transfer chip), `components/icon.rs` (`TrainTrack`), `shell/whats_new/slides.rs`.
+- `crates/nodus-ui/src/board/rails.rs` (new: the canvas's side), `ticket_drag.rs` (new: dragging a ticket to another rail), `rail_dialogs.rs` (new), `cards/rail.rs` (new: drawing a rail), `cards/ticket.rs` (new: a chip and the ticket card), `scene.rs` (`NodeKind::Rail`), `nodes.rs`, `cards/install.rs`, `render.rs`, `input.rs`, `menus.rs`, `mod.rs` (`new_button`), `canvas.rs`, `moments.rs`, `shapes.rs` (`attachable`), `overlays/ink/links.rs` (the transfer chip), `components/icon.rs` (`TrainTrack`), `shell/whats_new/slides.rs`.
 
 ## Data
 
@@ -135,6 +135,12 @@ Sources (new files marked so):
   - A terminal, a run, a view's brain, the coordinator, a goal's session or a session already working for a rail goes back where it was, with no popover.
 - **TICKET-016** Claude adds tickets with `add_tickets` (RAIL-132), from any session on the board.
 - **TICKET-017** A new ticket, however it comes, is `waiting` on its rail with `since` now, after the ones already there.
+- **TICKET-026** Pressing a ticket's chip and moving the pointer more than 4 px (BOARD-186) lifts it; a press that doesn't move is still a click (TICKET-021). The lifted chip follows the pointer over everything on the board, with the large shadow, while its own place shows it at 30%; the board pans near its edges as for any drag. While the chip's centre is over a rail other than its own, that rail shows its hot style (RAIL-034). A read-only board's tickets don't lift.
+- **TICKET-027** Let go over another rail, the ticket moves there (`rails:move-ticket`) as a `moves` arrow moves it (RAIL-103): `waiting` there from now, its `tries`, `report`, `reason`, `looked` and `step` gone, and its title, brief, checks, needs, results, sessions, worktree and `passed` kept. It glides from where it was let go into its place there, with no transit (RAIL-110 is for arrows).
+  - The rail it left keeps a place (RAIL-048) only if it was done there (its `passed` says so); otherwise it just leaves.
+  - A session still on it (waiting for the user mid-turn, or idle after a failed try) is stopped, so two never work in its worktree; a rail's one session lets go of it and stays.
+  - The new rail's brain hears it arrived (RAIL-124). The command waits for the step under way, and the board is stepped at once after it (RAIL-053), so the new rail starts it when it's ready.
+- **TICKET-028** A `working` ticket can't be moved. Lifted, it gives only a little, as if held, no rail lights up, and a hint in the tooltip style under it says `It’s working. Wait for it, or use Mark done.`, staying 1.5 s after it's let go; `rails:move-ticket` refuses it with those words. Let go anywhere that isn't another rail (its own rail, the empty board, a card), a ticket springs back to its place with the board's glide (420 ms, ease out).
 - **TICKET-020** Resting the pointer on a ticket for 500 ms shows its card beside it, until the pointer leaves both. The card is 320 wide and at most 420 tall, on `bg_elevated` with 12-unit corners and the large shadow, 14 units in:
   - `T-41` (the chip's stub style) and the title (14, semibold).
   - A line (12, `text_tertiary`): where it came from (`From you`, `From a sticky note`, `From “<session title>”`, `From “<rail>”’s brain`, `From T-38` for a copy), ` · ` and how long ago (`just now`, `5m ago`, `2h ago`, `3d ago`).
@@ -312,7 +318,7 @@ Sources (new files marked so):
 
 - Rails on a Nodus server's board (spec 18): `New rail` isn't offered there, and the server neither steps rails nor makes ticket worktrees.
 - ⌘Z for anything about rails and tickets; ⌘C of a rail or a ticket; rails in frames and groups.
-- Dragging a ticket from one rail to another, or reordering a rail by hand. `Mark done` and the arrows are the ways on.
+- Reordering a rail by hand: a rail keeps its order (RAIL-041), and a ticket dragged onto one goes after the ones there (TICKET-027).
 - Choosing a rail's base branch: it's always the repository's default (RAIL-073).
 - A ticket's PR stacked on more than one need: it stacks on the last one done and merges the others in, so its pull request shows their changes until they merge (RAIL-072).
 - Scrolling a long rail: it grows to fit its diagram (RAIL-029).

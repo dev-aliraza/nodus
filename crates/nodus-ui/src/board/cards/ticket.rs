@@ -194,6 +194,8 @@ pub struct ChipLook {
     pub ring: Option<f32>,
     /// RAIL-110: 0 a chip, 1 its ID pill, eased.
     pub fold: f32,
+    /// TICKET-026: lifted off its rail, with the large shadow.
+    pub lifted: bool,
 }
 
 /// RAIL-044: a ticket's chip, 124×44, at the top-left of its slot.
@@ -247,7 +249,8 @@ pub fn chip(ticket: &BoardTicket, look: ChipLook, z: f32, t: &Tokens, window: &m
                 .rounded(fu(lerp(8.0, PILL_H / 2.0)))
                 .bg(t.bg_elevated)
                 .border(fu(1.))
-                .border_color(t.border),
+                .border_color(t.border)
+                .when(look.lifted, |d| d.shadow(t.lg())),
         )
         .children(ring)
         .when(rest > 0.0, |d| {

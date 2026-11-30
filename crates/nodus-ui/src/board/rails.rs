@@ -75,6 +75,11 @@ pub(crate) struct RailsUi {
     ring_timer: Option<Task<()>>,
     /// TICKET-010: the rail whose add field opens when next drawn.
     pending_add: Option<String>,
+    /// TICKET-027, TICKET-028: a chip gliding into its place once let go.
+    pub settle: Option<super::ticket_drag::Settle>,
+    /// TICKET-028: the hint under a working ticket that was dragged.
+    pub held_hint: Option<super::ticket_drag::HeldHint>,
+    pub hint_timer: Option<Task<()>>,
 }
 
 impl RailsUi {
@@ -924,7 +929,11 @@ impl BoardCanvas {
     pub(crate) fn ticket_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<'_, Self>) {
         if hovered {
             // Not while something's dragged, nor under a menu.
-            if matches!(self.gesture, Gesture::Drag(_) | Gesture::RailResize { .. }) || self.menus.read(cx).is_open() {
+            if matches!(
+                self.gesture,
+                Gesture::Drag(_) | Gesture::RailResize { .. } | Gesture::TicketDrag { .. }
+            ) || self.menus.read(cx).is_open()
+            {
                 return;
             }
             match &mut self.rails.hover {

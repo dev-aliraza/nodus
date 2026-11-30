@@ -25,7 +25,7 @@ use crate::platform::Platform;
 
 /// How far the pointer may wander in a click, screen px (BOARD-186): past
 /// it a press on a node drags it and one on the pane draws a marquee.
-const DRAG_THRESHOLD: f32 = 4.0;
+pub(crate) const DRAG_THRESHOLD: f32 = 4.0;
 /// The archive frame's drag handle (`.archive-header`).
 pub(crate) const ARCHIVE_HEADER_H: f64 = 52.0;
 /// A view's drag handle (`.view-head`): the caption above its page.
@@ -36,7 +36,7 @@ pub(crate) fn multi_select(m: &Modifiers) -> bool {
     (m.shift ^ m.platform) && !m.control && !m.alt
 }
 
-fn distance(a: GPoint<Pixels>, b: GPoint<Pixels>) -> f32 {
+pub(crate) fn distance(a: GPoint<Pixels>, b: GPoint<Pixels>) -> f32 {
     let dx = f32::from(a.x - b.x);
     let dy = f32::from(a.y - b.y);
     (dx * dx + dy * dy).sqrt()
@@ -393,6 +393,7 @@ impl BoardCanvas {
             Gesture::RailResize { id, start, rect } => {
                 self.rail_resize_move(&id, start, rect, e.position, cx);
             }
+            Gesture::TicketPress { .. } | Gesture::TicketDrag { .. } => self.ticket_pointer_move(e.position, cx),
         }
     }
 
@@ -443,6 +444,9 @@ impl BoardCanvas {
             }
             Gesture::RailResize { id, start, rect } => {
                 self.end_rail_resize(&id, start, rect, e.position, cx);
+            }
+            ticket @ (Gesture::TicketPress { .. } | Gesture::TicketDrag { .. }) if e.button == MouseButton::Left => {
+                self.ticket_pointer_up(ticket, cx);
             }
             other => self.gesture = other,
         }
@@ -794,7 +798,7 @@ impl BoardCanvas {
     pub(crate) fn auto_pan_step(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let pointer = match &self.gesture {
             Gesture::Drag(d) => d.pointer,
-            Gesture::Marquee { pointer, .. } => *pointer,
+            Gesture::Marquee { pointer, .. } | Gesture::TicketDrag { pointer, .. } => *pointer,
             _ => return false,
         };
         let (x, y) = self.local(pointer);
@@ -814,6 +818,8 @@ impl BoardCanvas {
                 self.move_dragged(&drag, cx);
             }
             Gesture::Marquee { .. } => self.update_marquee(cx),
+            // TICKET-026: the chip stays under the pointer as the board pans.
+            Gesture::TicketDrag { .. } => self.ticket_hot(cx),
             _ => {}
         }
         true

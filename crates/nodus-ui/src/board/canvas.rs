@@ -122,6 +122,22 @@ pub(crate) enum Gesture {
         start: GPoint<Pixels>,
         rect: Rect,
     },
+    /// A ticket's chip pressed: past 4px it's lifted (TICKET-026), else it's
+    /// a click (TICKET-021). `grab` is where it was pressed, from the chip's
+    /// top-left, in board units; `lift` is off on a read-only board.
+    TicketPress {
+        ticket: String,
+        start: GPoint<Pixels>,
+        grab: Point,
+        lift: bool,
+    },
+    /// A ticket's chip lifted, following the pointer (TICKET-026).
+    TicketDrag {
+        ticket: String,
+        start: GPoint<Pixels>,
+        grab: Point,
+        pointer: GPoint<Pixels>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

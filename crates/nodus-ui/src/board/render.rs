@@ -1317,6 +1317,8 @@ impl Render for BoardCanvas {
             }));
         // TICKET-020: the card of the ticket the pointer rests on.
         let ticket_card = self.render_ticket_card(window, cx);
+        // TICKET-026…TICKET-028: a ticket lifted off its rail, over the board.
+        let lifted = self.render_lifted_ticket(window, cx);
         let ink_dock = (!read_only).then(|| self.render_ink_dock(window, cx));
         // SHAPE-063: the menu of shapes, over the board's surface.
         let shape_menu = self.render_shape_menu(window, cx);
@@ -1403,6 +1405,7 @@ impl Render for BoardCanvas {
             .children(following)
             .child(pill)
             .child(minimap)
+            .children(lifted)
             .children(ticket_card)
             .children(bar)
             .children(spot)

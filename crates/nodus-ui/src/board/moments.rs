@@ -679,6 +679,15 @@ impl Moments {
         }
     }
 
+    /// TICKET-027: a ticket the user carried to `rail` by hand, which
+    /// glides there itself: it doesn't ride an arrow (RAIL-110).
+    pub fn carried(&mut self, ticket: &str, rail: &str) {
+        if let Some(rails) = self.ticket_rails.as_mut() {
+            rails.insert(ticket.to_owned(), rail.to_owned());
+        }
+        self.transits.retain(|t| t.ticket != ticket);
+    }
+
     /// RAIL-110: the ticket's transit, while it's under way.
     pub fn transit(&self, ticket: &str) -> Option<&Transit> {
         self.transits.iter().find(|t| t.ticket == ticket)
@@ -986,6 +995,24 @@ mod tests {
             links,
             ..board(vec![])
         }
+    }
+
+    #[test]
+    fn ticket_027_a_ticket_carried_by_hand_rides_no_arrow() {
+        let mut m = Moments::default();
+        let now = Instant::now();
+        let links = vec![arrow("l", "code", "review")];
+        m.observe_transits(
+            &rails(vec![ticket("t", "code", None)], links.clone()),
+            now,
+            false,
+            &|_| None,
+        );
+        m.carried("t", "review");
+        m.observe_transits(&rails(vec![ticket("t", "review", None)], links), now, false, &|_| {
+            Some(1000.0)
+        });
+        assert!(m.transit("t").is_none());
     }
 
     #[test]

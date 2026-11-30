@@ -255,6 +255,16 @@ impl BoardCanvas {
                 chips.push(el.into_any_element());
                 continue;
             }
+            // TICKET-026…TICKET-028: a lifted chip's place shows it faintly,
+            // also while it glides back; one gliding into a new rail is drawn
+            // over the board until it's there, and a working one held is
+            // drawn where it gives.
+            let settling = if still { None } else { self.settling(&tk.id, now) };
+            let lifted = !still && self.lifted_ticket() == Some(tk.id.as_str());
+            if settling == Some(false) || (lifted && tk.status == TicketStatus::Working) {
+                continue;
+            }
+            let lifted = lifted || settling == Some(true);
             // RAIL-111: an arriving ticket isn't drawn until it unfolds.
             let arriving = transit
                 .as_ref()
@@ -268,21 +278,32 @@ impl BoardCanvas {
                 faded: tk.status == TicketStatus::Waiting && !order::needs_met(&tickets, tk),
                 ring: self.rails.ring(&tk.id, now),
                 fold,
+                lifted: false,
             };
             if look.ring.is_some() {
                 window.request_animation_frame();
             }
+            let ghost = lifted;
             let el = at(div().id(ElementId::Name(format!("rail-ticket-{}", tk.id).into())))
                 // A faded chip hides what runs under it, as a whole one does.
-                .when(look.faded, |d| d.child(ticket::underlay(&t)))
-                .child(ticket::chip(tk, look, zoom, &t, window, cx));
+                .when(look.faded || ghost, |d| d.child(ticket::underlay(&t)))
+                .child(
+                    ticket::chip(tk, look, zoom, &t, window, cx)
+                        .when(ghost, |d| d.opacity(crate::board::ticket_drag::GHOST)),
+                );
             let el = if still {
                 el
             } else {
-                let (click, menu, hover) = (tk.id.clone(), tk.id.clone(), tk.id.clone());
+                let (press, menu, hover) = (tk.id.clone(), tk.id.clone(), tk.id.clone());
+                // TICKET-021, TICKET-026: a press is a click, or lifts it.
                 el.cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(&click, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.press_ticket(&press, e, window, cx);
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
