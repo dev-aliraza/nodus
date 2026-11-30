@@ -205,6 +205,7 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 - **BOARD-049** A click on the empty pane closes the context menu (and deselects everything per Canvas mechanics).
 - **BOARD-186** A press stays a click while the pointer stays within 4px (screen, Euclidean) of where it went down: past that a press on a node drags it and one on the pane draws a marquee. A mouse or trackpad click often moves the pointer a point or two, and React Flow's 1px drag threshold with `nodeClickDistance = 0` dropped those clicks or made them tiny drags (feedback #15, added after 1.0.32).
 - **BOARD-187** Selection follows the press, not the click: a left press on an unselected selectable node selects it at once (its group too, GROUP-010; added to the selection with multi-select held), and a left press on the empty pane deselects everything at once. What waits for the click: deselecting a selected node with multi-select held, and opening a card (BOARD-043). A press on a selected node changes nothing, so a drag moves the whole selection (added after 1.0.32).
+- **BOARD-190** Nodes being dragged snap to what's near them and show what they lined up with (added after 1.0.37). The box round what's dragged snaps across to the nearest left, middle or right, and down to the nearest top, middle or bottom, of the nodes in view that aren't dragged (frames, the archive and the note pad aside), within 6 screen px each way; dragging the archive, the note pad or a frame doesn't snap. Each line it snapped to is drawn while it holds, 1px of the accent, from the top (or left) of everything on it to the bottom (or right), 10 units past each end (`nodus_board::guides`). The lines go when the drag ends.
 
 ### Pointer: drag and drop
 
@@ -839,6 +840,7 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-050 Any drag start closes the context menu and cancels a pending title-click open.
 - [x] BOARD-186 A press stays a click within 4px; past it, a drag or a marquee (feedback #15)
 - [x] BOARD-187 A press selects an unselected node (or clears on the pane) at once; deselect and open wait for the click (feedback #15)
+- [x] BOARD-190 A drag snaps to the edges and middles of the nodes in view within 6px and draws the lines it snapped to (feedback #25)
 - [x] BOARD-051 Dragging the archive: marks the archive busy and the board `is-moving-archive` (card, note and pad glides off)…
 - [x] BOARD-052 Dropping the archive saves the archive rect `{x: round(x), y: round(y), w, h}` (stored w/h unchanged) to the store…
 - [x] BOARD-053 Dragging a section by its header marks it and its members busy, sets `is-moving-section` (card glides off), and…

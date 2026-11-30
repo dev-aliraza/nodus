@@ -683,13 +683,19 @@ impl BoardCanvas {
         cx.notify();
     }
 
-    /// Positions the dragged nodes under the pointer (`updateNodes`).
+    /// Positions the dragged nodes under the pointer (`updateNodes`), lined
+    /// up with what's near them (BOARD-190).
     fn move_dragged(&mut self, drag: &DragState, cx: &mut Context<'_, Self>) {
         let mut changed = false;
+        let snap = self.drag_snap(drag);
+        if snap.lines != self.guides {
+            self.guides = snap.lines.clone();
+            changed = true;
+        }
         for (id, offset) in &drag.items {
             let to = Point {
-                x: drag.last.x - offset.x,
-                y: drag.last.y - offset.y,
+                x: drag.last.x - offset.x + snap.dx,
+                y: drag.last.y - offset.y + snap.dy,
             };
             if let Some(n) = self.node_mut(id)
                 && n.position != to
@@ -703,6 +709,52 @@ impl BoardCanvas {
             self.on_drag(&lead, drag, cx);
             cx.notify();
         }
+    }
+
+    /// BOARD-190: how the dragged things snap to the edges and middles of
+    /// the things in view, within 6 screen px. The archive, the note pad and
+    /// frames dragged by their header don't snap.
+    fn drag_snap(&self, drag: &DragState) -> nodus_board::guides::Snap {
+        let lead = drag.node.clone().unwrap_or_else(|| drag.items[0].0.clone());
+        let frame = self
+            .node(&lead)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Section { .. }));
+        if lead == ARCHIVE_ID || lead == NOTEPAD_ID || frame {
+            return nodus_board::guides::Snap::default();
+        }
+        let moving: Vec<Rect> = drag
+            .items
+            .iter()
+            .filter_map(|(id, offset)| {
+                let n = self.node(id)?;
+                Some(Rect {
+                    x: drag.last.x - offset.x,
+                    y: drag.last.y - offset.y,
+                    w: n.size.w,
+                    h: n.size.h,
+                })
+            })
+            .collect();
+        if moving.is_empty() {
+            return nodus_board::guides::Snap::default();
+        }
+        let view = self.visible_rect();
+        let others: Vec<Rect> = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                !n.hidden
+                    && !n.dragging
+                    && n.id != ARCHIVE_ID
+                    && n.id != NOTEPAD_ID
+                    && !drag.items.iter().any(|(id, _)| id == &n.id)
+                    && !matches!(n.kind, NodeKind::Section { .. })
+            })
+            .map(FlowNode::rect)
+            .filter(|r| r.x < view.x + view.w && view.x < r.x + r.w && r.y < view.y + view.h && view.y < r.y + r.h)
+            .collect();
+        let tol = 6.0 / self.viewport.zoom;
+        nodus_board::guides::snap(super::layout::bounds_of(&moving), &others, tol)
     }
 
     /// The auto-pan near the edges while dragging nodes or a marquee
@@ -859,6 +911,7 @@ impl BoardCanvas {
         for n in &mut self.nodes {
             n.dragging = false;
         }
+        self.guides.clear();
         let lead = drag.node.clone().unwrap_or_else(|| drag.items[0].0.clone());
         // BOARD-058.
         self.archive_hot = false;
@@ -1410,6 +1463,22 @@ impl BoardCanvas {
                     true
                 } else {
                     false
+                }
+            }
+            // SHAPE-064: ⌥ and an arrow key make from the one thing selected,
+            // as a click on that side's dot does.
+            "left" | "right" | "up" | "down" if m.alt && !modk && !m.shift && !other => {
+                let things = self.selected_things();
+                let Some(side) = super::overlays::ink::edges::side_for_key(&key) else {
+                    return false;
+                };
+                match things.as_slice() {
+                    [one] if self.attach_rect(one).is_some() => {
+                        let one = one.clone();
+                        self.edge_add(&one, side, cx);
+                        true
+                    }
+                    _ => false,
                 }
             }
             // BOARD-185: ⇧1 zooms to fit, as the pane menu's Zoom to fit does.

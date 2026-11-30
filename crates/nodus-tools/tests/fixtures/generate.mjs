@@ -86,7 +86,7 @@ const handlers = {
 }
 
 // The board tools have grown since 0.9.4: the drawing tools (TOOL-101 to
-// TOOL-110 in spec 04) come after archive_self, in the tool lists and in the
+// TOOL-115 in spec 04) come after archive_self, in the tool lists and in the
 // allow rules, and the instructions end with a few words on them. They are
 // written here as the Rust app gives them, and spliced into 0.9.4's answers.
 const ADDED_AFTER = 'archive_self'
@@ -94,15 +94,66 @@ const ADDED_INSTRUCTIONS = " The board also holds shapes (boxes, ellipses, diamo
 const ADDED_TOOLS = [
   {
     "name": "list_board",
-    "description": "Shows what is on this session’s Nodus board and where: the session cards (one of them this session’s), sticky notes, views and shapes, each with its id and its box (x and y are its top left corner in board units, y growing downward), and the links between them. It lists the user’s frames too, named boxes whose contents move with them (what lies in a frame is what has its centre in its box), and groups, things the user glued together, each as the ids in it. linked_to_this_session says in words what this session’s card is linked to and from. The user links cards to show how their work relates, so look there to see which work bears on yours. Use it before drawing on the board, rearranging it or linking things on it.",
+    "description": "Shows what is on this session’s Nodus board and where: the session cards (one of them this session’s), sticky notes, views and shapes, each with its id and its box (x and y are its top left corner in board units, y growing downward), and the links between them. It lists the user’s frames too, named boxes whose contents move with them (what lies in a frame is what has its centre in its box), and groups, things the user glued together, each as the ids in it, and the ink drawn over the board: pen strokes, arrows, boxes and handwritten words, each with its box, what an arrow points from and to, and what a stroke goes around. linked_to_this_session says in words what this session’s card is linked to and from. The user links cards to show how their work relates, so look there to see which work bears on yours. Use it before drawing on the board, rearranging it or linking things on it; to see the pictures and sketches themselves, use look_at_board.",
     "inputSchema": {
       "type": "object",
       "properties": {}
     }
   },
   {
+    "name": "look_at_board",
+    "description": "Shows this session’s Nodus board as a picture: the cards, notes, views, shapes and links list_board lists, and what words can’t: the pictures on it, the user’s ink (sketches, circles, arrows, handwriting) and how things sit together. Each thing carries a small tag, such as c1 for a card, n2 a note, v3 a view, s4 a shape, p5 a picture, i6 ink, l7 a link and f8 a frame, and tags maps each one to its id for the other board tools. This session’s own card is a dashed outline, so what lies under it shows. Without area or around it shows the whole board; to read small things, look closer with area or around. Use it when the user points at something on the board, asks about a picture or a sketch there, or wants something drawn beside what is there. Returns the picture, the area it shows, its scale (pixels per board unit) and the tags.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "area": {
+          "type": "object",
+          "description": "The part of the board to show, in board coordinates as list_board gives them.",
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "w": {
+              "type": "number"
+            },
+            "h": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x",
+            "y",
+            "w",
+            "h"
+          ]
+        },
+        "around": {
+          "description": "Shows the space around something instead: the id of a card, note, view, shape, ink stroke or frame from list_board, \"self\" for this session’s card, or a list of them.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "margin": {
+          "type": "number",
+          "description": "How much room to show around what around names, in board units. Defaults to 240."
+        }
+      }
+    }
+  },
+  {
     "name": "draw_on_board",
-    "description": "Draws on the user’s Nodus board, as on a whiteboard: boxes, ellipses, diamonds, words and emoji stickers, and links, arrows between them and the cards, notes and views already there. Use it only when the user asks for something drawn, laid out or linked on the board, such as a diagram, a flow, or how pieces of work relate. Give shapes’ x and y from the drawing’s own top left: the whole drawing goes in the nearest free spot beside this session’s card, unless at puts it somewhere. Shapes without x and y go in a row, left to right. Returns the new shapes’ ids by key (or by their place in shapes, from 0), the new links’ ids, and the area the drawing took.",
+    "description": "Draws on the user’s Nodus board, as on a whiteboard: boxes, ellipses, diamonds, databases, inputs and outputs, hexagons, words and pictures; links, arrows between them and the cards, notes and views already there; and ink, marks over the board: a circle around something, a line under it, an arrow, a box, words, or a free pen stroke. Use it when the user asks for something drawn, laid out, linked or marked on the board, such as a diagram, a flow, or how pieces of work relate, and on your own when a small sketch, a picture you made (a screenshot, a rendered diagram or chart) or a mark on what you mean would help more than words; keep those small, near your card, and say what you drew. Give shapes’ x and y from the drawing’s own top left: the whole drawing goes in the nearest free spot beside this session’s card, unless at puts it somewhere. Shapes without x and y go in a row, left to right. Outlines can go unfilled, dashed or without an edge, with smaller or bigger words; links curve unless route says otherwise, and can be dashed, with a head at either end and several labels. Ink is placed in board coordinates, or on what it marks. Returns the new shapes’ ids by key (or by their place in shapes, from 0), the new links’ ids, the new ink’s ids, and the area the drawing took.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -122,14 +173,21 @@ const ADDED_TOOLS = [
                   "rect",
                   "ellipse",
                   "diamond",
+                  "cylinder",
+                  "parallelogram",
+                  "hexagon",
                   "text",
-                  "sticker"
+                  "image"
                 ],
-                "description": "rect, ellipse and diamond are outlines with words inside; text is words on their own; sticker is an emoji."
+                "description": "rect, ellipse, diamond, cylinder (a database), parallelogram (an input or output) and hexagon are outlines with words inside; text is words on their own; image is a picture from a file."
+              },
+              "path": {
+                "type": "string",
+                "description": "An image’s file: the absolute path of a PNG, JPEG, GIF or WebP picture, at most 25 MB. It is copied onto the board."
               },
               "text": {
                 "type": "string",
-                "description": "The words in it, or a sticker’s emoji."
+                "description": "The words in it."
               },
               "color": {
                 "type": "string",
@@ -143,6 +201,36 @@ const ADDED_TOOLS = [
                 ],
                 "description": "Its colour. Defaults to graphite."
               },
+              "fill": {
+                "type": "string",
+                "enum": [
+                  "soft",
+                  "none"
+                ],
+                "description": "An outline’s fill: soft, a light tint of its colour, or none. Defaults to soft."
+              },
+              "edge": {
+                "type": "string",
+                "enum": [
+                  "solid",
+                  "dashed",
+                  "none"
+                ],
+                "description": "An outline’s edge: solid, dashed or none. Defaults to solid."
+              },
+              "text_size": {
+                "type": "string",
+                "enum": [
+                  "s",
+                  "m",
+                  "l"
+                ],
+                "description": "How big its words are: s, m or l. Defaults to m."
+              },
+              "bold": {
+                "type": "boolean",
+                "description": "Whether its words are bold. Defaults to true."
+              },
               "x": {
                 "type": "number",
                 "description": "Its left edge, from the drawing’s left. Give x and y, or neither to put it in the row."
@@ -153,11 +241,11 @@ const ADDED_TOOLS = [
               },
               "w": {
                 "type": "number",
-                "description": "Its width. Defaults to 180 for a rect or an ellipse, 160 for a diamond, 220 for text and 64 for a sticker."
+                "description": "Its width. Defaults to 180 for a rect, an ellipse, a parallelogram or a hexagon, 160 for a diamond, 150 for a cylinder and 220 for text; an image keeps its proportions, at most 480 across by default."
               },
               "h": {
                 "type": "number",
-                "description": "Its height. Defaults to 90 for a rect or an ellipse, 110 for a diamond, 44 for text and 64 for a sticker."
+                "description": "Its height. Defaults to 90 for a rect, an ellipse, a parallelogram or a hexagon, 110 for a diamond, 100 for a cylinder and 44 for text."
               }
             },
             "required": [
@@ -183,6 +271,24 @@ const ADDED_TOOLS = [
                 "type": "string",
                 "description": "A few words on the arrow."
               },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    },
+                    "at": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ]
+                },
+                "description": "More words along the arrow, after label: each its text and at, how far along it from from (0) to to (1); those without at are spread evenly. At most 12 in all."
+              },
               "color": {
                 "type": "string",
                 "enum": [
@@ -194,11 +300,171 @@ const ADDED_TOOLS = [
                   "purple"
                 ],
                 "description": "Its colour. Defaults to graphite."
+              },
+              "route": {
+                "type": "string",
+                "enum": [
+                  "curved",
+                  "elbow",
+                  "straight"
+                ],
+                "description": "How it runs: curved, elbow (straight runs at right angles) or straight. Defaults to curved."
+              },
+              "start": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "arrow",
+                  "open",
+                  "dot",
+                  "bar"
+                ],
+                "description": "What’s drawn where it starts: none, arrow (a filled head), open (an open head), dot or bar. Defaults to none."
+              },
+              "end": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "arrow",
+                  "open",
+                  "dot",
+                  "bar"
+                ],
+                "description": "What’s drawn where it ends, the same way. Defaults to arrow."
+              },
+              "dashed": {
+                "type": "boolean",
+                "description": "A dashed line. Defaults to false."
               }
             },
             "required": [
               "from",
               "to"
+            ]
+          }
+        },
+        "ink": {
+          "type": "array",
+          "description": "Ink marks to draw, in board coordinates as list_board gives them.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pen",
+                  "arrow",
+                  "rect",
+                  "text",
+                  "circle",
+                  "underline"
+                ],
+                "description": "circle goes around what around names; underline goes under what under names; rect is a box around what around names; arrow runs from from to to; text is words at x and y, or beside something; pen is a free stroke through points."
+              },
+              "around": {
+                "description": "For circle and rect: the id of a card (its session id), note, view, shape, ink stroke or frame from list_board, a key from shapes, or \"self\" for this session’s card, or a list of them.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "under": {
+                "description": "For underline: the id of a card (its session id), note, view, shape, ink stroke or frame from list_board, a key from shapes, or \"self\" for this session’s card, or a list of them.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "from": {
+                "description": "For arrow: where it starts, the id of a card (its session id), note, view, shape, ink stroke or frame from list_board, a key from shapes, or \"self\" for this session’s card, or a point.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "description": "[x, y] in board coordinates."
+                  }
+                ]
+              },
+              "to": {
+                "description": "For arrow: what it points at, given the same way.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "description": "[x, y] in board coordinates."
+                  }
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "For text: the words."
+              },
+              "x": {
+                "type": "number",
+                "description": "For text: its left edge."
+              },
+              "y": {
+                "type": "number",
+                "description": "For text: its top edge."
+              },
+              "beside": {
+                "type": "string",
+                "description": "For text instead of x and y: the id of a card (its session id), note, view, shape, ink stroke or frame from list_board, a key from shapes, or \"self\" for this session’s card, to put the words to its right."
+              },
+              "points": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "description": "[x, y] in board coordinates."
+                },
+                "description": "For pen: the points it runs through, 2 to 2000."
+              },
+              "color": {
+                "type": "string",
+                "enum": [
+                  "graphite",
+                  "red",
+                  "orange",
+                  "green",
+                  "blue",
+                  "purple"
+                ],
+                "description": "Its colour. Defaults to graphite."
+              },
+              "size": {
+                "type": "number",
+                "description": "How thick, 0.5 to 4. Defaults to 1."
+              }
+            },
+            "required": [
+              "kind"
             ]
           }
         },
@@ -223,7 +489,7 @@ const ADDED_TOOLS = [
   },
   {
     "name": "update_drawing",
-    "description": "Changes what is on the board: a shape’s place, size, words or colour, a link’s label, colour or ends, and where cards, notes and views are, which it only moves. Positions are board coordinates, as list_board gives them. Use it only when the user asks for the board to be changed, rearranged or regrouped, or for something drawn on it to be fixed. Returns the ids it changed.",
+    "description": "Changes what is on the board: a shape’s place, size, words, colour, kind or style, a link’s labels, colour, ends, route, heads or line, and where cards, notes and views are, which it only moves. Positions are board coordinates, as list_board gives them. Use it when the user asks for the board to be changed, rearranged or regrouped, or for something drawn on it to be fixed, and to fix what you drew; change the user’s own only when they ask. Ink isn’t changed: erase it and draw it again. Returns the ids it changed.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -255,7 +521,7 @@ const ADDED_TOOLS = [
               },
               "text": {
                 "type": "string",
-                "description": "A shape’s new words, or a sticker’s new emoji."
+                "description": "A shape’s new words."
               },
               "color": {
                 "type": "string",
@@ -268,6 +534,48 @@ const ADDED_TOOLS = [
                   "purple"
                 ],
                 "description": "A shape’s new colour."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rect",
+                  "ellipse",
+                  "diamond",
+                  "cylinder",
+                  "parallelogram",
+                  "hexagon"
+                ],
+                "description": "An outline’s new kind. Words on their own and pictures keep theirs."
+              },
+              "fill": {
+                "type": "string",
+                "enum": [
+                  "soft",
+                  "none"
+                ],
+                "description": "An outline’s new fill."
+              },
+              "edge": {
+                "type": "string",
+                "enum": [
+                  "solid",
+                  "dashed",
+                  "none"
+                ],
+                "description": "An outline’s new edge."
+              },
+              "text_size": {
+                "type": "string",
+                "enum": [
+                  "s",
+                  "m",
+                  "l"
+                ],
+                "description": "A shape’s new size of words."
+              },
+              "bold": {
+                "type": "boolean",
+                "description": "Whether a shape’s words are bold."
               }
             },
             "required": [
@@ -287,7 +595,25 @@ const ADDED_TOOLS = [
               },
               "label": {
                 "type": "string",
-                "description": "Its new words. An empty string takes them off."
+                "description": "Its first label’s new words, keeping any others. An empty string takes it off."
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    },
+                    "at": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ]
+                },
+                "description": "All its labels, replacing the ones it has, given as in draw_on_board, after label when that’s given too. An empty list takes them all off."
               },
               "color": {
                 "type": "string",
@@ -308,6 +634,41 @@ const ADDED_TOOLS = [
               "to": {
                 "type": "string",
                 "description": "What it points at now, given the same way."
+              },
+              "route": {
+                "type": "string",
+                "enum": [
+                  "curved",
+                  "elbow",
+                  "straight"
+                ],
+                "description": "How it runs now."
+              },
+              "start": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "arrow",
+                  "open",
+                  "dot",
+                  "bar"
+                ],
+                "description": "What’s drawn where it starts now."
+              },
+              "end": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "arrow",
+                  "open",
+                  "dot",
+                  "bar"
+                ],
+                "description": "What’s drawn where it ends now."
+              },
+              "dashed": {
+                "type": "boolean",
+                "description": "Whether the line is dashed now."
               }
             },
             "required": [
@@ -320,7 +681,7 @@ const ADDED_TOOLS = [
   },
   {
     "name": "erase_from_board",
-    "description": "Takes shapes and links off the board. A shape’s links go with it. Cards, notes and views can’t be erased. Use it only when the user asks for something drawn on the board to go. Returns what was erased, and what was skipped and why.",
+    "description": "Takes shapes, links and ink off the board. A shape’s links go with it. Cards, notes and views can’t be erased. Use it when the user asks for something drawn on the board to go, and to take away what you drew once it’s no longer needed; erase the user’s own only when they ask. Returns what was erased, and what was skipped and why.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -329,7 +690,7 @@ const ADDED_TOOLS = [
           "items": {
             "type": "string"
           },
-          "description": "Ids of shapes and links, from list_board or draw_on_board."
+          "description": "Ids of shapes, links and ink, from list_board, look_at_board or draw_on_board."
         }
       },
       "required": [

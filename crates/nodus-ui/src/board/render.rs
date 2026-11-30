@@ -684,7 +684,7 @@ impl BoardCanvas {
     }
 
     /// The flow rect the canvas shows.
-    fn visible_rect(&self) -> Rect {
+    pub(crate) fn visible_rect(&self) -> Rect {
         let (w, h) = self.canvas_size();
         let vp = self.viewport;
         Rect {
@@ -1057,7 +1057,7 @@ impl Render for BoardCanvas {
         self.share_presence(cx);
         self.take_open_request(cx);
         if let Some(id) = self.pending_link_label.take() {
-            self.ink_open_link_label(id, window, cx);
+            self.ink_open_link_label(id, Some(0), 0.5, window, cx);
         }
 
         let board_cx = self.board_cx(cx);
@@ -1201,6 +1201,31 @@ impl Render for BoardCanvas {
         let group_outlines = self.render_group_outlines(&t);
         let selection = self.render_selection_rect(&t, cx);
         let marquee = self.render_marquee(&t);
+        // BOARD-190: the guides a drag snapped to.
+        let guides = (!self.guides.is_empty()).then(|| {
+            let (lines, vp, accent) = (self.guides.clone(), self.viewport, t.accent);
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let at = |p: Point| {
+                        point(
+                            bounds.origin.x + px((vp.x + p.x * vp.zoom) as f32),
+                            bounds.origin.y + px((vp.y + p.y * vp.zoom) as f32),
+                        )
+                    };
+                    for (a, b) in &lines {
+                        let (a, b) = (at(*a), at(*b));
+                        let r = Bounds::from_corners(
+                            point(a.x.min(b.x) - px(0.5), a.y.min(b.y) - px(0.5)),
+                            point(a.x.max(b.x) + px(0.5), a.y.max(b.y) + px(0.5)),
+                        );
+                        window.paint_quad(fill(r, accent));
+                    }
+                },
+            )
+            .absolute()
+            .size_full()
+        });
         let pill = self.render_zoom_pill(window, cx);
         let minimap = self.render_minimap(cx);
         // Its keys and bar aren't there on a read-only board (SRV-028).
@@ -1241,6 +1266,10 @@ impl Render for BoardCanvas {
                 this.add_images(paths.paths().to_vec(), at, cx);
             }));
         let ink_dock = (!read_only).then(|| self.render_ink_dock(window, cx));
+        // SHAPE-063: the menu of shapes, over the board's surface.
+        let shape_menu = self.render_shape_menu(window, cx);
+        // SHAPE-070, LINK-030: the bar over the selected shape or link.
+        let shape_bar = self.render_shape_bar(window, cx);
         let bubble = if read_only {
             Vec::new()
         } else {
@@ -1306,12 +1335,15 @@ impl Render for BoardCanvas {
             .children(group_outlines)
             .children(selection)
             .children(marquee)
+            .children(guides)
             .children(cursors)
             .children(loupe)
             .child(ink_hitbox)
             .child(drop_layer)
             .children(hint)
             .children(ink_dock)
+            .children(shape_bar)
+            .children(shape_menu)
             .children(read_only_cover)
             .children(following)
             .child(pill)

@@ -91,6 +91,12 @@ impl CardActions for CanvasActions {
     fn edit_shape(&self, shape_id: &str, text: &str, cx: &mut App) {
         self.0.edit_shape(shape_id, text, cx);
     }
+    fn fit_shape(&self, shape_id: &str, h: f64, cx: &mut App) {
+        self.0.fit_shape(shape_id, h, cx);
+    }
+    fn edge_add(&self, shape_id: &str, side: nodus_board::routes::Side, cx: &mut App) {
+        self.0.edge_add(shape_id, side, cx);
+    }
     fn focus_board(&self, window: &mut Window, cx: &mut App) {
         self.0.focus_board(window, cx);
     }

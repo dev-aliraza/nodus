@@ -637,8 +637,47 @@ async fn tools_describe_the_drawing_tools_with_the_ink_colours_and_drawable_kind
     let shape = &draw["inputSchema"]["properties"]["shapes"]["items"];
     assert_eq!(
         shape["properties"]["kind"]["enum"],
-        json!(["rect", "ellipse", "diamond", "text", "image"])
+        json!([
+            "rect",
+            "ellipse",
+            "diamond",
+            "cylinder",
+            "parallelogram",
+            "hexagon",
+            "text",
+            "image"
+        ])
     );
+    // TOOL-115: shapes' styles, and links' routes, heads, line and labels.
+    assert_eq!(shape["properties"]["fill"]["enum"], json!(["soft", "none"]));
+    assert_eq!(shape["properties"]["edge"]["enum"], json!(["solid", "dashed", "none"]));
+    assert_eq!(shape["properties"]["text_size"]["enum"], json!(["s", "m", "l"]));
+    assert_eq!(shape["properties"]["bold"]["type"], "boolean");
+    let link = &draw["inputSchema"]["properties"]["links"]["items"]["properties"];
+    assert_eq!(link["route"]["enum"], json!(["curved", "elbow", "straight"]));
+    assert_eq!(link["start"]["enum"], json!(["none", "arrow", "open", "dot", "bar"]));
+    assert_eq!(link["end"]["enum"], link["start"]["enum"]);
+    assert_eq!(link["dashed"]["type"], "boolean");
+    assert_eq!(link["labels"]["items"]["required"], json!(["text"]));
+    let update = tool("update_drawing");
+    let item = &update["inputSchema"]["properties"]["items"]["items"]["properties"];
+    assert_eq!(
+        item["kind"]["enum"],
+        json!(["rect", "ellipse", "diamond", "cylinder", "parallelogram", "hexagon"])
+    );
+    for key in ["fill", "edge", "text_size", "bold"] {
+        assert_eq!(
+            item[key]["type"], shape["properties"][key]["type"],
+            "update_drawing's items take {key}"
+        );
+        assert_eq!(item[key].get("enum"), shape["properties"][key].get("enum"));
+    }
+    let changed = &update["inputSchema"]["properties"]["links"]["items"]["properties"];
+    for key in [
+        "label", "labels", "color", "from", "to", "route", "start", "end", "dashed",
+    ] {
+        assert!(changed.get(key).is_some(), "update_drawing's links take {key}");
+    }
     let mark = &draw["inputSchema"]["properties"]["ink"]["items"];
     assert_eq!(
         mark["properties"]["kind"]["enum"],

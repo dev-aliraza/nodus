@@ -420,6 +420,10 @@ pub trait CardActions {
     fn start_note(&self, note_id: &str, cx: &mut App);
     /// Puts words in a shape (SHAPE-012).
     fn edit_shape(&self, shape_id: &str, text: &str, cx: &mut App);
+    /// SHAPE-050: a shape's words need it `h` tall.
+    fn fit_shape(&self, _shape_id: &str, _h: f64, _cx: &mut App) {}
+    /// SHAPE-064: a new shape from a side of this one.
+    fn edge_add(&self, _shape_id: &str, _side: nodus_board::routes::Side, _cx: &mut App) {}
     /// Gives the keyboard back to the board.
     fn focus_board(&self, window: &mut Window, cx: &mut App);
     /// A wheel event of the board's gesture that crossed a card (XCARD-027).

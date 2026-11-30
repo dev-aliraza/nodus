@@ -24,9 +24,23 @@ macro_rules! shot {
 
 pub const SLIDES: &[Slide] = &[
     Slide {
+        version: "1.0.38",
+        title: "Shapes from their edges",
+        text: "Hover anything for its dots. Click one for a linked shape, drag one to link, or press {⌥→}.",
+        light: shot!("1.0.38-edges-light"),
+        dark: shot!("1.0.38-edges-dark"),
+    },
+    Slide {
+        version: "1.0.38",
+        title: "Style shapes and arrows",
+        text: "Select a shape or arrow to change its kind, colour, edge, ends and labels. Shapes fit their words.",
+        light: shot!("1.0.38-shape-bar-light"),
+        dark: shot!("1.0.38-shape-bar-dark"),
+    },
+    Slide {
         version: "1.0.35",
         title: "Calmer shapes, tidy arrows",
-        text: "Shapes have soft colours of their own, and new ones start plain. Arrows run in right angles.",
+        text: "Shapes have soft colours of their own, and new ones start plain.",
         light: shot!("1.0.35-shapes-light"),
         dark: shot!("1.0.35-shapes-dark"),
     },

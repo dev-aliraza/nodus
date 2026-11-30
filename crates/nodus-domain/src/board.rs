@@ -272,14 +272,18 @@ impl InkStroke {
 }
 
 string_enum! {
-    /// What a shape on the board is: a box, an ellipse or a diamond with
-    /// words in it, words on their own, or a picture. Emoji stickers
-    /// (`"sticker"`, from 1.0.9) were taken out; a board's are kept unread
-    /// (SHAPE-030).
+    /// What a shape on the board is: a box, an ellipse, a diamond, a
+    /// database, an input/output or a hexagon with words in it, words on
+    /// their own, or a picture. Emoji stickers (`"sticker"`, from 1.0.9) were
+    /// taken out; a board's are kept unread (SHAPE-030), as an older
+    /// version keeps a kind it doesn't know.
     pub enum ShapeKind {
         Rect = "rect",
         Ellipse = "ellipse",
         Diamond = "diamond",
+        Cylinder = "cylinder",
+        Parallelogram = "parallelogram",
+        Hexagon = "hexagon",
         Text = "text",
         Image = "image",
     }
@@ -288,8 +292,106 @@ string_enum! {
 impl ShapeKind {
     /// The kinds that hold words the user writes in them.
     pub fn has_text(self) -> bool {
-        matches!(self, Self::Rect | Self::Ellipse | Self::Diamond | Self::Text)
+        !matches!(self, Self::Image)
     }
+
+    /// The kinds drawn as an outlined body with words in it, which the
+    /// shape menus offer, in their order there.
+    pub const BODIES: &'static [Self] = &[
+        Self::Rect,
+        Self::Ellipse,
+        Self::Diamond,
+        Self::Cylinder,
+        Self::Parallelogram,
+        Self::Hexagon,
+    ];
+
+    /// Whether it's drawn as an outlined body with words in it.
+    pub fn is_body(self) -> bool {
+        Self::BODIES.contains(&self)
+    }
+}
+
+string_enum! {
+    /// A shape's fill: its colour's soft tint, or none.
+    pub enum ShapeFill {
+        Soft = "soft",
+        None = "none",
+    }
+}
+
+string_enum! {
+    /// A shape's edge.
+    pub enum ShapeEdge {
+        Solid = "solid",
+        Dashed = "dashed",
+        None = "none",
+    }
+}
+
+string_enum! {
+    /// How big a shape's words are.
+    pub enum TextSize {
+        Small = "s",
+        Medium = "m",
+        Large = "l",
+    }
+}
+
+/// How a shape looks beyond its colour, added after 1.0.37. Each is left
+/// out of `state.json` while it's the usual one, and a value this version
+/// can't read is taken as the usual one.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fill: Option<ShapeFill>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub edge: Option<ShapeEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub text_size: Option<TextSize>,
+    /// Semibold words unless it's `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub bold: Option<bool>,
+}
+
+impl ShapeStyle {
+    pub fn fill(&self) -> ShapeFill {
+        self.fill.unwrap_or(ShapeFill::Soft)
+    }
+
+    pub fn edge(&self) -> ShapeEdge {
+        self.edge.unwrap_or(ShapeEdge::Solid)
+    }
+
+    pub fn text_size(&self) -> TextSize {
+        self.text_size.unwrap_or(TextSize::Medium)
+    }
+
+    pub fn bold(&self) -> bool {
+        self.bold.unwrap_or(true)
+    }
+
+    /// The same, with the usual values left out, as `state.json` keeps it.
+    pub fn normalized(self) -> Self {
+        Self {
+            fill: self.fill.filter(|f| *f != ShapeFill::Soft),
+            edge: self.edge.filter(|e| *e != ShapeEdge::Solid),
+            text_size: self.text_size.filter(|s| *s != TextSize::Medium),
+            bold: self.bold.filter(|b| !b),
+        }
+    }
+}
+
+/// A value this version can read, or none: an older or newer version's
+/// value doesn't make the record holding it unreadable.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// A shape on the board, drawn by the user with the dock's tools or by a
@@ -315,6 +417,9 @@ pub struct BoardShape {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     pub created_at: f64,
+    /// Its fill, edge and words, beyond its colour.
+    #[serde(flatten)]
+    pub style: ShapeStyle,
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -559,6 +664,67 @@ impl LinkEnd {
     }
 }
 
+string_enum! {
+    /// How a link runs: curved (as lineage edges are), in straight runs at
+    /// right angles, or straight from end to end.
+    pub enum LinkRoute {
+        Curved = "curved",
+        Elbow = "elbow",
+        Straight = "straight",
+    }
+}
+
+string_enum! {
+    /// What's drawn at an end of a link.
+    pub enum LinkHead {
+        None = "none",
+        Arrow = "arrow",
+        Open = "open",
+        Dot = "dot",
+        Bar = "bar",
+    }
+}
+
+/// Words on a link, `at` (0…1) of the way along it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkLabel {
+    pub text: String,
+    pub at: f64,
+}
+
+/// How a link looks beyond its colour and first label, added after 1.0.37.
+/// Each is left out of `state.json` while it's the usual one; older
+/// versions keep them, unread, and go on drawing the link as they did.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub route: Option<LinkRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub start_head: Option<LinkHead>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub end_head: Option<LinkHead>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub dashed: bool,
+    /// Where the first label (`label`) sits; halfway when it's left out.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub label_at: Option<f64>,
+    /// The labels after the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
+    pub more_labels: Vec<LinkLabel>,
+}
+
+fn lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(lenient::<D, bool>(deserializer)?.unwrap_or(false))
+}
+
 /// An arrow on the board from one thing to another. Its ends follow what
 /// they're attached to as it moves; it's drawn while both ends are on the
 /// board (an archived card's links wait for it to come back).
@@ -567,16 +733,20 @@ impl LinkEnd {
 pub struct BoardLink {
     pub id: String,
     pub from: LinkEnd,
-    /// The end with the arrowhead.
+    /// The end with the arrowhead, unless its style says otherwise.
     pub to: LinkEnd,
     pub color: InkColor,
-    /// Words on the link, drawn at its middle.
+    /// Its first label's words. 1.0.37 and before drew it at the middle;
+    /// `style.label_at` says where, and `style.more_labels` holds the rest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// The session that drew it with its board tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     pub created_at: f64,
+    /// How it runs, its ends, its line and its other labels.
+    #[serde(flatten)]
+    pub style: LinkStyle,
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -586,6 +756,48 @@ impl BoardLink {
     /// Whether either end is held by `node`.
     pub fn touches(&self, node: &str) -> bool {
         self.from.node.as_deref() == Some(node) || self.to.node.as_deref() == Some(node)
+    }
+
+    pub fn route(&self) -> LinkRoute {
+        self.style.route.unwrap_or(LinkRoute::Curved)
+    }
+
+    pub fn start_head(&self) -> LinkHead {
+        self.style.start_head.unwrap_or(LinkHead::None)
+    }
+
+    pub fn end_head(&self) -> LinkHead {
+        self.style.end_head.unwrap_or(LinkHead::Arrow)
+    }
+
+    /// Its labels, the first one first, each with words.
+    pub fn labels(&self) -> Vec<LinkLabel> {
+        let first = (!self.label.is_empty()).then(|| LinkLabel {
+            text: self.label.clone(),
+            at: self.style.label_at.unwrap_or(0.5),
+        });
+        first
+            .into_iter()
+            .chain(self.style.more_labels.iter().filter(|l| !l.text.is_empty()).cloned())
+            .collect()
+    }
+
+    /// The same link with these labels: the first in `label`, where an
+    /// older version shows it, the rest after it.
+    pub fn with_labels(mut self, labels: Vec<LinkLabel>) -> Self {
+        let mut labels = labels.into_iter().filter(|l| !l.text.is_empty());
+        match labels.next() {
+            Some(first) => {
+                self.label = first.text;
+                self.style.label_at = (first.at != 0.5).then_some(first.at);
+            }
+            None => {
+                self.label = String::new();
+                self.style.label_at = None;
+            }
+        }
+        self.style.more_labels = labels.collect();
+        self
     }
 }
 
@@ -619,8 +831,8 @@ pub struct BoardSnapshot {
     /// read, from a server on another version, is left out (SHAPE-030).
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
     pub shapes: Vec<BoardShape>,
-    /// Links, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Links, oldest first; one this version can't read is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "readable")]
     pub links: Vec<BoardLink>,
     /// Groups, oldest first (spec 17).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

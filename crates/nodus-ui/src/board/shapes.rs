@@ -5,8 +5,7 @@
 
 use nodus_board::drawing::{Change, Outcome};
 use nodus_board::geometry::Point;
-use nodus_board::shapes::SHAPE_CORNER;
-use nodus_domain::{BoardLink, BoardShape, InkColor, LinkEnd, Rect, ShapeKind};
+use nodus_domain::{BoardLink, BoardShape, InkColor, LinkEnd, LinkLabel, Rect, ShapeKind};
 
 use super::canvas::BoardCanvas;
 use super::scene::{FlowNode, NodeKind};
@@ -20,7 +19,7 @@ pub const LINK_HEAD: f64 = 10.0;
 /// A link drawn shorter than this on screen, both ends loose, is a slip.
 pub const MIN_LINK_PX: f64 = 8.0;
 
-pub use nodus_board::routes::{End, at, distance, head, line_part, route};
+pub use nodus_board::routes::{End, at, distance, head, line_part, nearest, reversed, route_as};
 
 /// How much of a rectangle, ellipse or diamond Claude has drawn `p` (0…1)
 /// through it (MOTION-021): its outline first, then its fill and words.
@@ -32,49 +31,10 @@ pub fn drawn_share(p: f32) -> (f32, f32, f32) {
     (outline, fill, words)
 }
 
-/// A rectangle's (rounded corners), ellipse's or diamond's outline as a
-/// line, clockwise from where Claude starts it: the top-left corner's end
-/// of the top edge, or the top.
+/// A shape's outline as a line, clockwise from where Claude starts it: the
+/// top-left corner's end of the top edge, or the top.
 pub fn outline_line(kind: ShapeKind, r: Rect) -> Vec<Point> {
-    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
-    let pt = |x: f64, y: f64| Point { x, y };
-    match kind {
-        ShapeKind::Ellipse => {
-            let (cx, cy, rx, ry) = (x + w / 2.0, y + h / 2.0, w / 2.0, h / 2.0);
-            (0..=72)
-                .map(|i| {
-                    let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * f64::from(i) / 72.0;
-                    pt(cx + rx * a.cos(), cy + ry * a.sin())
-                })
-                .collect()
-        }
-        ShapeKind::Diamond => vec![
-            pt(x + w / 2.0, y),
-            pt(x + w, y + h / 2.0),
-            pt(x + w / 2.0, y + h),
-            pt(x, y + h / 2.0),
-            pt(x + w / 2.0, y),
-        ],
-        _ => {
-            use std::f64::consts::{FRAC_PI_2, PI};
-            let rad = SHAPE_CORNER.min(w / 2.0).min(h / 2.0);
-            let arc = |cx: f64, cy: f64, from: f64| {
-                (1..=8).map(move |i| {
-                    let a = from + FRAC_PI_2 * f64::from(i) / 8.0;
-                    pt(cx + rad * a.cos(), cy + rad * a.sin())
-                })
-            };
-            let mut line = vec![pt(x + rad, y), pt(x + w - rad, y)];
-            line.extend(arc(x + w - rad, y + rad, -FRAC_PI_2));
-            line.push(pt(x + w, y + h - rad));
-            line.extend(arc(x + w - rad, y + h - rad, 0.0));
-            line.push(pt(x + rad, y + h));
-            line.extend(arc(x + rad, y + h - rad, FRAC_PI_2));
-            line.push(pt(x, y + rad));
-            line.extend(arc(x + rad, y + rad, PI));
-            line
-        }
-    }
+    nodus_board::shapes::outline(kind, r).0
 }
 
 /// Whether a link can hold on to a node: an active card, a free note, a
@@ -113,8 +73,9 @@ pub fn box_between(a: Point, b: Point, square: bool) -> Rect {
 /// zoom 1 (the dock's tools scale it to keep its size on screen).
 pub fn default_size(kind: ShapeKind) -> (f64, f64) {
     match kind {
-        ShapeKind::Rect | ShapeKind::Ellipse => (180.0, 96.0),
+        ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Parallelogram | ShapeKind::Hexagon => (180.0, 96.0),
         ShapeKind::Diamond => (160.0, 112.0),
+        ShapeKind::Cylinder => (160.0, 104.0),
         ShapeKind::Text => (240.0, 40.0),
         ShapeKind::Image => (320.0, 240.0),
     }
@@ -218,6 +179,7 @@ impl BoardCanvas {
             image,
             by: None,
             created_at: crate::parity::now_ms(cx),
+            style: Default::default(),
             extra: serde_json::Map::new(),
         };
         let mut change = Change::default();
@@ -260,25 +222,99 @@ impl BoardCanvas {
     }
 
     /// SHAPE-012: the words written in a shape. Words on their own that
-    /// were emptied go.
+    /// were emptied go. SHAPE-050: it keeps the height it grew to for them.
     pub(crate) fn set_shape_text(&mut self, id: &str, text: &str, cx: &mut Context<'_, Self>) {
         let Some(before) = self.shape(id).cloned() else { return };
+        let grown = self.fitting.remove(id).then(|| self.held.remove(id)).flatten();
         let text = nodus_domain::js::trim_end(text).to_owned();
         if before.kind == ShapeKind::Text && nodus_domain::js::trim(&text).is_empty() {
             self.delete_shapes(&[id.to_owned()], cx);
             return;
         }
+        let (y, h) = grown.map_or((before.y, before.h), |r| (r.y, r.h));
         let mut change = Change::default();
-        change.shape(Some(before.clone()), Some(BoardShape { text, ..before }));
+        change.shape(Some(before.clone()), Some(BoardShape { text, y, h, ..before }));
         self.commit_change(change, cx);
     }
 
-    /// LINK-020: a link's words.
-    pub(crate) fn set_link_label(&mut self, id: &str, label: &str, cx: &mut Context<'_, Self>) {
+    /// SHAPE-050: a shape as tall as its words need (`need`, never less
+    /// than it was made), grown about its middle: held so while they're
+    /// written in, and kept once they aren't.
+    pub(crate) fn fit_shape(&mut self, id: &str, need: f64, cx: &mut Context<'_, Self>) {
+        let Some(s) = self.shape(id).cloned() else { return };
+        // A resize under way decides its size.
+        if self.held.contains_key(id) && !self.fitting.contains(id) {
+            return;
+        }
+        let need = nodus_domain::js::round(need.max(s.h));
+        let grown = Rect {
+            x: s.x,
+            y: nodus_domain::js::round(s.y + s.h / 2.0 - need / 2.0),
+            w: s.w,
+            h: need,
+        };
+        if self.renaming.as_deref() == Some(id) {
+            if need <= s.h {
+                if self.fitting.remove(id) {
+                    self.hold_rect(id.to_owned(), None, cx);
+                }
+            } else if self.held.get(id) != Some(&grown) {
+                self.fitting.insert(id.to_owned());
+                self.hold_rect(id.to_owned(), Some(grown), cx);
+            }
+            return;
+        }
+        if self.fitting.remove(id) {
+            self.held.remove(id);
+        }
+        if need > s.h {
+            let after = BoardShape {
+                y: grown.y,
+                h: grown.h,
+                ..s
+            };
+            self.apply_outcome(
+                Outcome {
+                    save_shapes: vec![after],
+                    ..Outcome::default()
+                },
+                cx,
+            );
+        } else {
+            self.rebuild(cx);
+        }
+    }
+
+    /// LINK-020: a link's labels, each with its words and its place along
+    /// it; one emptied goes.
+    pub(crate) fn set_link_labels(&mut self, id: &str, labels: Vec<LinkLabel>, cx: &mut Context<'_, Self>) {
         let Some(before) = self.link(id).cloned() else { return };
-        let label = nodus_domain::js::trim(label).to_owned();
+        let labels = labels
+            .into_iter()
+            .map(|l| LinkLabel {
+                text: nodus_domain::js::trim(&l.text).to_owned(),
+                ..l
+            })
+            .collect();
+        let after = before.clone().with_labels(labels);
+        if after == before {
+            return;
+        }
         let mut change = Change::default();
-        change.link(Some(before.clone()), Some(BoardLink { label, ..before }));
+        change.link(Some(before), Some(after));
+        self.commit_change(change, cx);
+    }
+
+    /// A link with its style changed, as one step ⌘Z takes back.
+    pub(crate) fn restyle_link(&mut self, id: &str, f: impl FnOnce(&mut BoardLink), cx: &mut Context<'_, Self>) {
+        let Some(before) = self.link(id).cloned() else { return };
+        let mut after = before.clone();
+        f(&mut after);
+        if after == before {
+            return;
+        }
+        let mut change = Change::default();
+        change.link(Some(before), Some(after));
         self.commit_change(change, cx);
     }
 
@@ -362,7 +398,7 @@ impl BoardCanvas {
     /// LINK-001: where a link runs now, as a line; none while either end
     /// isn't drawn.
     pub(crate) fn link_line(&self, link: &BoardLink) -> Option<Vec<Point>> {
-        Some(route(self.end(&link.from)?, self.end(&link.to)?))
+        Some(route_as(link.route(), self.end(&link.from)?, self.end(&link.to)?))
     }
 
     /// The top link within `tol` board units of a point.
