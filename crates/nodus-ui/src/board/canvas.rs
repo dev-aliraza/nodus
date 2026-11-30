@@ -461,12 +461,13 @@ impl BoardCanvas {
             self.board = snapshot.map(|mut b| {
                 // ACT-032: runs aren't on the board, but for a scheduled
                 // action's, which comes out beside its tile (SCHED-026); nor
-                // are the sessions inside the coordinator (COORD-004).
+                // are the sessions inside the coordinator (COORD-004) or
+                // working for a rail (RAIL-140).
                 let tiles: Vec<String> = b.tiles.iter().map(|t| t.id.clone()).collect();
                 b.cards.retain(|c| {
                     c.node.view_of.is_none()
                         && c.node.run_of.as_ref().is_none_or(|r| tiles.contains(r))
-                        && !c.node.inside()
+                        && !c.node.off_board()
                 });
                 b
             });

@@ -148,12 +148,13 @@ pub fn clean_link(link: &BoardLink) -> Option<BoardLink> {
 }
 
 /// Whether something with this id is on the board, archived cards included
-/// (their links wait for them to come back).
+/// (their links wait for them to come back). Rails hold links too (RAIL-020).
 pub fn holds(board: &BoardState, id: &str) -> bool {
     board.nodes.contains_key(id)
         || board.notes.contains_key(id)
         || board.views.contains_key(id)
         || board.shapes.contains_key(id)
+        || board.rails.contains_key(id)
 }
 
 /// Whether both of a link's ends are there to hold it.
@@ -163,7 +164,8 @@ pub fn ends_held(board: &BoardState, link: &BoardLink) -> bool {
         .all(|end| end.node.as_deref().is_none_or(|id| holds(board, id)))
 }
 
-/// Drops the links whose ends lost what held them.
+/// Drops the links whose ends lost what held them, and keeps the rest's
+/// transfers right (RAIL-101).
 pub fn prune_links(board: &mut BoardState) {
     let gone: Vec<String> = board
         .links
@@ -174,6 +176,7 @@ pub fn prune_links(board: &mut BoardState) {
     for id in gone {
         board.links.shift_remove(&id);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 /// Keeps these shapes, new or changed: each is cleaned, and one already on
@@ -211,7 +214,8 @@ pub fn remove_shapes(board: &mut BoardState, ids: &[String]) {
 }
 
 /// Keeps these links, new or changed. One whose ends aren't on the board is
-/// left out.
+/// left out. A link from a rail to a rail keeps its transfer unless it's
+/// given one, settled with the others' (RAIL-101).
 pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
     for link in links {
         let Some(mut clean) = clean_link(link) else {
@@ -224,6 +228,7 @@ pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
             Some(stored) => {
                 clean.created_at = stored.created_at;
                 clean.by.clone_from(&stored.by);
+                clean.transfer = clean.transfer.or(stored.transfer);
                 clean.extra.clone_from(&stored.extra);
             }
             None => {
@@ -237,21 +242,23 @@ pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
         }
         board.links.insert(clean.id.clone(), clean);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 pub fn remove_links(board: &mut BoardState, ids: &[String]) {
     for id in ids {
         board.links.shift_remove(id);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 /// Where something on the board is drawn: an active card, a free note, a
-/// view or a shape. None for anything else (an archived card, a run, a note
-/// stuck to a card).
+/// view, a shape or a rail. None for anything else (an archived card, a
+/// run, a card off the board, a note stuck to a card).
 pub fn item_rect(board: &BoardState, id: &str) -> Option<Rect> {
     let rect = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
     if let Some(n) = board.nodes.get(id) {
-        if n.archived || set(n.run_of.as_deref()) || set(n.view_of.as_deref()) {
+        if n.archived || set(n.run_of.as_deref()) || set(n.view_of.as_deref()) || n.off_board() {
             return None;
         }
         let size = card_size(Some(n));
@@ -267,6 +274,12 @@ pub fn item_rect(board: &BoardState, id: &str) -> Option<Rect> {
     if let Some(v) = board.views.get(id) {
         let size = view_size(v);
         return Some(rect(v.x, v.y, size.w, size.h));
+    }
+    if let Some(rail) = board.rails.get(id) {
+        return Some(crate::rails::diagram::drawn_rect(
+            rail,
+            &crate::rails::Tickets::new(board.tickets.values()),
+        ));
     }
     board.shapes.get(id).map(BoardShape::rect)
 }

@@ -96,7 +96,8 @@ pub fn coordinator_of(board: &BoardState) -> Option<&BoardCoordinator> {
     board.coordinators.values().next()
 }
 
-/// COORD-003: a card that reports to the coordinator `coordinator`.
+/// COORD-003: a card that reports to the coordinator `coordinator`. A
+/// session working for a rail doesn't (RAIL-141).
 pub fn is_member(node: &BoardNode, coordinator: &str) -> bool {
     node.session_id != coordinator
         && !node.archived
@@ -104,6 +105,7 @@ pub fn is_member(node: &BoardNode, coordinator: &str) -> bool {
         && !set(node.run_of.as_deref())
         && !set(node.view_of.as_deref())
         && !node.no_coordinator()
+        && node.rail().is_none()
 }
 
 /// The board's members, in board order.
@@ -516,6 +518,10 @@ mod tests {
         let mut inside = node("m");
         inside.set_inside(true);
         assert!(is_member(&inside, "c"));
+        // RAIL-141
+        let mut rail = node("m");
+        rail.set_rail(Some("r"));
+        assert!(!is_member(&rail, "c"));
     }
 
     #[test]

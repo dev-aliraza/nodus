@@ -101,6 +101,9 @@ impl Board {
                     if archived && !node.archived {
                         effects.stop.push(node.session_id.clone());
                         node.archived_at = Some(now);
+                        // RAIL-142: an ordinary card in the archive.
+                        node.set_rail(None);
+                        node.set_ticket(None);
                     }
                     node.archived = archived;
                 }
@@ -482,7 +485,7 @@ impl Board {
                 n.kind != Some(SessionKind::Terminal)
                     && !set(n.run_of.as_deref())
                     && !set(n.view_of.as_deref())
-                    && !n.inside()
+                    && !n.off_board()
             })
             .map(|n| {
                 // SRV-125: a server card's transcripts are in its worktree.

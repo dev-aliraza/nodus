@@ -1998,3 +1998,67 @@ async fn looks_at_shapes_of_every_kind_and_style_and_links_with_their_heads_and_
     assert_eq!(named(&links[2]), Some(Some(json!("reads"))));
     assert!(named(&links[3]).is_some());
 }
+
+/// RAIL-135, RAIL-140: list_board lists the rails, with their links, and
+/// neither tool lists a session working for one.
+#[tokio::test]
+async fn lists_rails_and_leaves_their_sessions_out() {
+    use nodus_domain::{BoardRail, Transfer};
+    let f = Fixture::new();
+    f.furnish();
+    let mut worker = node("worker", 0.0);
+    worker.set_rail(Some("code"));
+    worker.set_ticket(Some("t1"));
+    f.add("p1", worker);
+    let code = BoardRail::new("code", "Code", 0.0, 1000.0, 1.0);
+    let review = BoardRail::new("review", "Review", 400.0, 1000.0, 2.0);
+    f.store.update(|s| {
+        let board = s.board_mut("p1");
+        board.rails.insert("code".into(), code);
+        board.rails.insert("review".into(), review);
+    });
+    let ticket = f
+        .board
+        .add_ticket(
+            "p1",
+            "code",
+            &nodus_board::rails::NewTicket::from_you("Add the CSV export"),
+        )
+        .unwrap();
+    assert_eq!(ticket.number, 1);
+    let drawn = f
+        .handlers
+        .draw_on_board(
+            "p1",
+            "s1",
+            &json!({ "links": [{ "from": "code", "to": "review" }, { "from": "code", "to": "n1" }] }),
+        )
+        .unwrap();
+    let links = ids(&drawn["links"]);
+    assert_eq!(f.link(&links[0]).unwrap().transfer, Some(Transfer::Move));
+    assert_eq!(f.link(&links[1]).unwrap().transfer, None);
+
+    let listed = f.handlers.list_board("p1", "s1").unwrap();
+    assert_eq!(
+        listed["rails"],
+        json!([
+            { "id": "code", "name": "Code", "x": 0.0, "y": 1000.0, "w": 286.0, "h": 470.0, "tickets": 1 },
+            { "id": "review", "name": "Review", "x": 400.0, "y": 1000.0, "w": 286.0, "h": 470.0, "tickets": 0 }
+        ])
+    );
+    assert_eq!(
+        listed["links"][0]["to"],
+        json!({ "id": "review", "kind": "rail", "name": "Review" })
+    );
+    let cards: Vec<&str> = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(!cards.contains(&"worker"), "{cards:?}");
+    let sessions = f.handlers.list_sessions("p1", "s1", true).unwrap();
+    assert!(sessions.as_array().unwrap().iter().all(|s| s["id"] != "worker"));
+    // A board without rails lists none.
+    assert!(f.handlers.list_board("p2", "d1").unwrap().get("rails").is_none());
+}

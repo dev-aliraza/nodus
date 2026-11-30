@@ -415,18 +415,23 @@ impl BoardToolHandlers for StoreHandlers {
         })
     }
 
-    /// TOOL-035; COORD-032 for the board's coordinator.
+    /// TOOL-035; COORD-032 for the board's coordinator. Sessions working
+    /// for a rail aren't listed (RAIL-140).
     fn list_sessions(&self, project_id: &str, self_id: &str, include_archived: bool) -> Result<Value, ToolError> {
         let items = self
             .board
             .session_list(project_id, Some(self_id), include_archived)
             .map_err(ToolError::of)?;
+        let nodes = self
+            .store
+            .read(|state| state.board(project_id).map(|b| b.nodes.clone()))
+            .unwrap_or_default();
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|i| nodes.get(&i.id).is_none_or(|n| n.rail().is_none()))
+            .collect();
         let mut value = serde_json::to_value(items).map_err(ToolError::of)?;
         if self.board.coordinator_of_session(self_id).is_some() {
-            let nodes = self
-                .store
-                .read(|state| state.board(project_id).map(|b| b.nodes.clone()))
-                .unwrap_or_default();
             for item in value.as_array_mut().into_iter().flatten() {
                 let Some(node) = item.get("id").and_then(Value::as_str).and_then(|id| nodes.get(id)) else {
                     continue;

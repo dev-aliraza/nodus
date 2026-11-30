@@ -675,9 +675,10 @@ pub(crate) fn look(
 
     // Links, then ink, over the things: each along its route, curved
     // unless it's set to run at right angles or straight (LINK-001,
-    // TOOL-115).
+    // TOOL-115). Rails aren't in the picture, nor their links.
     for link in board.links.values() {
         let end = |e: &nodus_domain::LinkEnd| match e.node.as_deref() {
+            Some(id) if board.rails.contains_key(id) => None,
             Some(id) => item_rect(board, id).map(End::Node),
             None => Some(End::Point(Point { x: e.x, y: e.y })),
         };

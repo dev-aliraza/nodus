@@ -347,6 +347,9 @@ fn name_of(board: &BoardState, id: &str, cards: &HashMap<&str, &SessionListItem>
         };
         return ("view", title.to_owned());
     }
+    if let Some(rail) = board.rails.get(id) {
+        return ("rail", rail.name.clone());
+    }
     let shape = board.shapes.get(id);
     let words = shape.map(|s| js::trim(&s.text)).filter(|t| !t.is_empty());
     match (shape, words) {
@@ -527,6 +530,19 @@ pub(crate) fn list_board(board: &BoardState, self_id: &str, cards: &[SessionList
         "shapes": shape_items,
         "links": link_items,
     });
+    // RAIL-135: rails, with how many tickets each has, when there are any.
+    let rail_items: Vec<Value> = nodus_board::rails::rail_rects(board)
+        .into_iter()
+        .map(|(rail, r)| {
+            let mut item = json!({ "id": rail.id, "name": rail.name });
+            put_box(&mut item, r);
+            item["tickets"] = json!(board.tickets.values().filter(|t| t.rail == rail.id).count());
+            item
+        })
+        .collect();
+    if !rail_items.is_empty() {
+        listed["rails"] = Value::Array(rail_items);
+    }
     // FRAME-040, GROUP-040: frames and groups, when there are any.
     let frame_items: Vec<Value> = nodus_board::frames::board_frames(board)
         .into_iter()

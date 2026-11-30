@@ -112,7 +112,8 @@ pub fn import_sessions(board: &mut BoardState, sessions: &[&DiscoveredSession]) 
 /// Archives a card the way the board does: stops its process, takes it out of
 /// its section and puts it on top of the archive stack. For changes made
 /// outside the window, such as an action run's board tools. Doesn't save;
-/// callers do. Whether it archived it (SESS-086).
+/// callers do. Whether it archived it (SESS-086). A rail's session stops
+/// working for it, an ordinary card in the archive (RAIL-142).
 pub fn archive_node(board: &mut BoardState, session_id: &str, now: f64, effects: &mut Effects) -> bool {
     let archive = board.archive;
     let Some(node) = board.nodes.get_mut(session_id) else {
@@ -129,6 +130,8 @@ pub fn archive_node(board: &mut BoardState, session_id: &str, now: f64, effects:
     node.archived_at = Some(now);
     node.section_id = None;
     node.expanded = None;
+    node.set_rail(None);
+    node.set_ticket(None);
     true
 }
 
