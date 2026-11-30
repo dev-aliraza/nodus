@@ -932,8 +932,13 @@ impl BoardCanvas {
             let card = &board.cards[n.card_index().unwrap_or(0)];
             !is_terminal(card) && is_in_archive(n.position, zone, card_size(card))
         });
-        // RAIL-034: a sticky note with its centre over a rail lights it up.
-        let rail = if matches!(node.kind, NodeKind::Note { index: Some(_) }) {
+        // RAIL-034: a sticky note, or a Claude card that can go on a rail
+        // (TICKET-015), with its centre over a rail lights it up.
+        let lights = match node.kind {
+            NodeKind::Note { index: Some(_) } => true,
+            _ => node.is_card() && nodus_board::rails::takes_card(board, &node.id),
+        };
+        let rail = if lights {
             self.rail_at(Point {
                 x: node.position.x + node.size.w / 2.0,
                 y: node.position.y + node.size.h / 2.0,
@@ -1077,12 +1082,38 @@ impl BoardCanvas {
         }
         let on_rail = |id: &str| onto_rails.iter().any(|(_, ids)| ids.iter().any(|n| n == id));
         let moved_notes: Vec<&FlowNode> = moved_notes.into_iter().filter(|n| !on_rail(&n.id)).collect();
+        // TICKET-015: the Claude card grabbed, let go with its centre over a
+        // rail, asks for its next step there, where it was let go. Any other
+        // card let go over a rail (a terminal, the coordinator, a goal's,
+        // one already working for a rail, or more than the one grabbed) goes
+        // back where it was.
+        let mut take: Option<(String, String, Point, Point)> = None;
+        let mut off_rails: Vec<String> = Vec::new();
+        for n in &moved_cards {
+            let centre = Point {
+                x: n.position.x + n.size.w / 2.0,
+                y: n.position.y + n.size.h / 2.0,
+            };
+            let Some(rail) = self.rail_at(centre) else { continue };
+            if take.is_none() && n.id == lead && nodus_board::rails::takes_card(&board, &n.id) {
+                let card = &board.cards[n.card_index().unwrap_or(0)];
+                let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
+                    x: card.node.x,
+                    y: card.node.y,
+                });
+                take = Some((rail, n.id.clone(), centre, back));
+            } else {
+                off_rails.push(n.id.clone());
+            }
+        }
+        let taking = |id: &str| take.as_ref().is_some_and(|(_, s, _, _)| s == id);
+        let moved_cards: Vec<&FlowNode> = moved_cards.into_iter().filter(|n| !taking(&n.id)).collect();
 
         // BOARD-060, BOARD-061: bounces.
         let mut bounced: Vec<(String, Point)> = Vec::new();
         for n in &moved_cards {
             let card = &board.cards[n.card_index().unwrap_or(0)];
-            if is_terminal(card) && is_in_archive(n.position, zone, card_size(card)) {
+            if (is_terminal(card) && is_in_archive(n.position, zone, card_size(card))) || off_rails.contains(&n.id) {
                 let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
                     x: card.node.x,
                     y: card.node.y,
@@ -1243,9 +1274,17 @@ impl BoardCanvas {
             .filter(|n| !is_bounced(&n.id))
             .map(|n| (n.id.clone(), n.position))
             .collect();
-        // TICKET-014: notes going onto a rail stay where they were let go
-        // until they're its tickets.
-        let released: Vec<String> = moved.iter().map(|n| n.id.clone()).filter(|id| !on_rail(id)).collect();
+        // TICKET-014, TICKET-015: notes going onto a rail stay where they
+        // were let go until they're its tickets, and a card until it's put
+        // on it or goes back.
+        let released: Vec<String> = moved
+            .iter()
+            .map(|n| n.id.clone())
+            .filter(|id| !on_rail(id) && !taking(id))
+            .collect();
+        if let Some((rail, session, at, back)) = take {
+            self.ask_to_take(&rail, &session, at, back, cx);
+        }
 
         // BOARD-065: the cards in one patch, then each moved note and view.
         let apply = move |c: &mut BoardCanvas, cx: &mut Context<'_, BoardCanvas>| {

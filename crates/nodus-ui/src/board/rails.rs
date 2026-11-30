@@ -2,16 +2,16 @@
 //! writing its name (RAIL-010…RAIL-013), moving and resizing it (RAIL-027,
 //! RAIL-028), its menus and what they do (RAIL-023, RAIL-030…RAIL-033), its
 //! tickets' clicks, menu, card and add field, and Claude's drafts
-//! (TICKET-010…TICKET-012, TICKET-020…TICKET-025), sticky notes dropped on
-//! it (TICKET-014), links drawn from its ports (RAIL-024) and its arrows'
-//! transfers (RAIL-102). A rail is
+//! (TICKET-010…TICKET-012, TICKET-020…TICKET-025), sticky notes and
+//! sessions dropped on it (TICKET-014, TICKET-015), links drawn from its
+//! ports (RAIL-024) and its arrows' transfers (RAIL-102). A rail is
 //! drawn by `cards/rail.rs` and a ticket by `cards/ticket.rs`; the dialogs
 //! are `rail_dialogs.rs`.
 
 use std::time::{Duration, Instant};
 
 use gpui::component::input::{InputEvent, InputState};
-use gpui::{Context, Entity, Pixels, Point as GPoint, Subscription, Task, WeakEntity, Window};
+use gpui::{AppContext as _, Context, Entity, Pixels, Point as GPoint, Subscription, Task, WeakEntity, Window};
 use nodus_board::geometry::{Point, Size};
 use nodus_board::rails::order::Tickets;
 use nodus_board::rails::{NewTicket, RailPatch, TicketPatch, diagram, outputs};
@@ -104,6 +104,38 @@ impl DraftCard {
     }
 }
 
+/// TICKET-015: a Claude card let go over a rail, asking for its next step.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TakeSession {
+    pub rail: String,
+    pub session: String,
+    /// The popover's title.
+    pub heading: String,
+    /// It has queued messages, so the field may be left empty.
+    pub queued: bool,
+    /// Where it was let go, in board units: the card's middle.
+    pub at: Point,
+    /// Where its drag started, to go back to.
+    pub back: Point,
+    pub error: Option<String>,
+    /// `Put on rail` is on its way to the core.
+    pub busy: bool,
+}
+
+/// TICKET-015: the popover's title.
+pub fn take_heading(card: &str, rail: &str) -> String {
+    format!("Put “{card}” on “{rail}”")
+}
+
+/// TICKET-015: the step field's placeholder.
+pub fn step_placeholder(queued: bool) -> &'static str {
+    if queued {
+        "Its next step. Leave it empty to use its queued message."
+    } else {
+        "Its next step"
+    }
+}
+
 /// TICKET-020: the ticket the pointer rests on, and its card.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Hover {
@@ -132,6 +164,8 @@ pub(crate) struct RailsUi {
     /// TICKET-012: a draft up in the ticket card, and how many there have been.
     pub draft: Option<DraftCard>,
     drafts: u64,
+    /// TICKET-015: a session card let go over a rail, asking for its step.
+    pub take: Option<TakeSession>,
     /// RAIL-084: `Retry with a note…` up for this ticket.
     pub retry_note: Option<String>,
     /// RAIL-048: a chip ringed after its place was clicked, and since when.
@@ -149,7 +183,11 @@ pub(crate) struct RailsUi {
 impl RailsUi {
     /// One of the rails' dialogs is up: the board's keys wait.
     pub fn dialog_open(&self) -> bool {
-        self.job.is_some() || self.edit.is_some() || self.retry_note.is_some() || self.draft.is_some()
+        self.job.is_some()
+            || self.edit.is_some()
+            || self.retry_note.is_some()
+            || self.draft.is_some()
+            || self.take.is_some()
     }
 
     /// How far through its ring a ticket's chip is (RAIL-048).
@@ -1261,6 +1299,106 @@ impl BoardCanvas {
         .detach();
     }
 
+    // ---- a session dropped on a rail (TICKET-015) --------------------------------------
+
+    /// A Claude card let go with its middle at `at` over a rail: the
+    /// popover asks for its next step. It stays where it was let go until
+    /// then.
+    pub(crate) fn ask_to_take(
+        &mut self,
+        rail: &str,
+        session: &str,
+        at: Point,
+        back: Point,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(board) = self.board.as_ref() else { return };
+        let Some(card) = board.cards.iter().find(|c| c.node.session_id == session) else {
+            return;
+        };
+        let card_title = super::layout::card_title(card);
+        let rail_name = self.rail(rail).map(|r| r.name.clone()).unwrap_or_default();
+        let queued = !self.nodus(cx).sessions().queue(session).is_empty();
+        self.rails.hover = None;
+        self.rails.take = Some(TakeSession {
+            rail: rail.to_owned(),
+            session: session.to_owned(),
+            heading: take_heading(&card_title, &rail_name),
+            queued,
+            at,
+            back,
+            error: None,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    /// `Cancel`, Esc or a press elsewhere: the card goes back where its
+    /// drag started.
+    pub(crate) fn cancel_take(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(take) = self.rails.take.take() else { return };
+        if let Some(n) = self.node_mut(&take.session) {
+            n.position = take.back;
+        }
+        self.busy.remove(&take.session);
+        window.focus(&self.focus, cx);
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    /// `Put on rail`: the card becomes a ticket worked in it, its step what
+    /// the field says (its first queued message when it's empty). It leaves
+    /// the board once the core has it; a refusal shows under the field.
+    pub(crate) fn put_on_rail(&mut self, step: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(take) = self.rails.take.as_mut().filter(|t| !t.busy) else {
+            return;
+        };
+        take.busy = true;
+        take.error = None;
+        let (rail, session) = (take.rail.clone(), take.session.clone());
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let project_id = self.project_id.clone();
+        let focus = self.focus.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let s = session.clone();
+            let done = crate::board::on_core(&rt, async move {
+                let step = Some(step.as_str()).filter(|s| !js::trim(s).is_empty());
+                nodus.rails().take_session(&project_id, &rail, &s, step).await
+            })
+            .await;
+            let ok = done.is_ok();
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |c, cx| {
+                    match done {
+                        Ok(_) => {
+                            c.rails.take = None;
+                            window.focus(&focus, cx);
+                        }
+                        Err(err) => {
+                            if let Some(t) = c.rails.take.as_mut().filter(|t| t.session == session) {
+                                t.busy = false;
+                                t.error = Some(err.message().to_owned());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            // Off the board's drawing once the board has it working for
+            // the rail; until then where it was let go.
+            if ok {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let _ = this.update(cx, |c, cx| {
+                    c.busy.remove(&session);
+                    c.rebuild(cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     // ---- links from its ports and their transfers (RAIL-024, RAIL-102) -----------------
 
     /// RAIL-102: an arrow's chip clicked: `moves` ⇄ `copies`.
@@ -1453,6 +1591,19 @@ mod tests {
         assert_eq!(
             card.error.as_deref(),
             Some("Claude couldn’t draft it: Drafting the ticket took too long")
+        );
+    }
+
+    #[test]
+    fn ticket_015_asks_for_the_next_step() {
+        assert_eq!(
+            take_heading("Fix the login", "Review"),
+            "Put “Fix the login” on “Review”"
+        );
+        assert_eq!(step_placeholder(false), "Its next step");
+        assert_eq!(
+            step_placeholder(true),
+            "Its next step. Leave it empty to use its queued message."
         );
     }
 

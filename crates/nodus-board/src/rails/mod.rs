@@ -25,8 +25,8 @@ use std::collections::HashSet;
 
 use nodus_domain::js::{self, slice_utf16, trim};
 use nodus_domain::{
-    BoardNote, BoardRail, BoardTicket, Event, PauseWhy, RailEventKind, RailMode, RailPause, RailProcessor, Rect,
-    SessionKind, TicketSource, TicketSourceKind, TicketStatus, TicketWorktree, Transfer,
+    BoardNode, BoardNote, BoardRail, BoardSnapshot, BoardTicket, Event, PauseWhy, RailEventKind, RailMode, RailPause,
+    RailProcessor, Rect, SessionKind, TicketSource, TicketSourceKind, TicketStatus, TicketWorktree, Transfer,
 };
 use nodus_store::BoardState;
 use serde::Deserialize;
@@ -278,13 +278,32 @@ pub fn takes_session(board: &BoardState, session_id: &str) -> bool {
     let Some(node) = board.nodes.get(session_id) else {
         return false;
     };
+    node_takes(node)
+        && !board.coordinators.values().any(|c| c.session_id == session_id)
+        && !board.goals.values().any(|g| g.session_id == session_id)
+}
+
+/// TICKET-015, as the window has the board: whether a card let go over a
+/// rail asks for its next step, rather than going back where it was.
+pub fn takes_card(board: &BoardSnapshot, session_id: &str) -> bool {
+    board
+        .cards
+        .iter()
+        .find(|c| c.node.session_id == session_id)
+        .is_some_and(|c| node_takes(&c.node))
+        && board.coordinator.as_ref().is_none_or(|c| c.session_id != session_id)
+        && !board.goals.iter().any(|g| g.session_id == session_id)
+}
+
+/// A Claude session on the board, not a run, a view's brain or one
+/// already working for a rail; the coordinator's and goals' are looked
+/// for beside it.
+fn node_takes(node: &BoardNode) -> bool {
     !node.archived
         && node.kind != Some(SessionKind::Terminal)
         && !set(node.run_of.as_deref())
         && !set(node.view_of.as_deref())
         && node.rail().is_none()
-        && !board.coordinators.values().any(|c| c.session_id == session_id)
-        && !board.goals.values().any(|g| g.session_id == session_id)
 }
 
 /// TICKET-013, TICKET-017: tickets put on a rail in the order given, each
@@ -938,7 +957,7 @@ impl Board {
                 .sessions
                 .iter()
                 .filter_map(|s| board.nodes.get(s))
-                .flat_map(nodus_domain::BoardNode::prs)
+                .flat_map(BoardNode::prs)
                 .map(|pr| pr.url)
                 .collect();
             let working = ticket.status == TicketStatus::Working;
@@ -1045,6 +1064,41 @@ pub(crate) mod tests {
             created_at: f64::from(number) * 10.0,
             extra: Map::new(),
         }
+    }
+
+    #[test]
+    fn ticket_015_says_which_cards_go_on_a_rail() {
+        let card = |id: &str, more: serde_json::Value| {
+            let mut card = serde_json::json!({
+                "sessionId": id, "x": 0, "y": 0, "archived": false, "createdAt": 0,
+                "status": "done", "live": false,
+            });
+            card.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            card
+        };
+        let board: BoardSnapshot = serde_json::from_value(serde_json::json!({
+            "project": { "id": "p", "name": "p", "repoPath": "/r", "color": "blue", "createdAt": 0 },
+            "cards": [
+                card("claude", serde_json::json!({})),
+                card("terminal", serde_json::json!({ "kind": "terminal" })),
+                card("run", serde_json::json!({ "runOf": "action" })),
+                card("brain", serde_json::json!({ "viewOf": "view" })),
+                card("ticket", serde_json::json!({ "rail": "r", "ticket": "t" })),
+                card("archived", serde_json::json!({ "archived": true })),
+                card("coordinator", serde_json::json!({})),
+            ],
+            "archive": { "x": 0, "y": 0, "w": 0, "h": 0 }, "sections": [], "notes": [], "views": [], "ink": [],
+            "coordinator": { "sessionId": "coordinator", "createdAt": 0 },
+        }))
+        .unwrap();
+        let takes: Vec<&str> = board
+            .cards
+            .iter()
+            .map(|c| c.node.session_id.as_str())
+            .filter(|id| takes_card(&board, id))
+            .collect();
+        assert_eq!(takes, vec!["claude"]);
+        assert!(!takes_card(&board, "not on the board"));
     }
 
     #[test]

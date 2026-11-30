@@ -1,6 +1,7 @@
 //! Rails' dialogs (spec 23): `What it does…` (RAIL-031), the ticket card
 //! for editing a ticket or checking Claude's draft of one (TICKET-012,
-//! TICKET-023, TICKET-024) and `Retry with a note…` (RAIL-084), each up
+//! TICKET-023, TICKET-024), `Retry with a note…` (RAIL-084) and the
+//! popover a session card dropped on a rail asks with (TICKET-015), each up
 //! while the canvas's `rails` says so.
 
 use gpui::Focusable as _;
@@ -15,15 +16,16 @@ use gpui::{
 use nodus_board::rails::order::{self, Tickets};
 use nodus_board::rails::{NewTicket, TicketPatch};
 use nodus_domain::{BoardTicket, js, label};
+use std::time::Duration;
 
 use super::canvas::BoardCanvas;
-use super::rails::{RailsUi, lines, links_of};
+use super::rails::{RailsUi, lines, links_of, step_placeholder};
 use crate::components::button::button;
 use crate::components::context_menu::MenuItem;
 use crate::components::icon::{Icon, icon};
 use crate::components::modal::Modal;
 use crate::components::text_field::new_input;
-use crate::theme::{self, fonts, tokens::*};
+use crate::theme::{self, fonts, motion, tokens::*};
 
 const LINE: f32 = 13. * 1.45;
 const WRAP_MARGIN: f32 = 10.;
@@ -34,6 +36,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
     out.extend(job_dialog(canvas, window, cx));
     out.extend(ticket_card(canvas, window, cx));
     out.extend(retry_dialog(canvas, window, cx));
+    out.extend(take_popover(canvas, window, cx));
     out
 }
 
@@ -877,4 +880,202 @@ fn retry_dialog(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, 
         .child(foot("rail-retry", None, "Retry", false, close.clone(), go, &t));
     let width = px(460.0_f32.min(f32::from(window.viewport_size().width) - 48.));
     Some(Modal::new(ElementId::Name("rail-retry-modal".into()), width, close).render(content, window, cx))
+}
+
+// ---- Put on rail (TICKET-015) -------------------------------------------------------------
+
+/// The popover's width.
+const TAKE_W: f32 = 320.;
+/// About how tall it is with an error, to keep it on the board.
+const TAKE_H: f32 = 190.;
+
+#[derive(Default)]
+struct TakeUi {
+    session: Option<String>,
+    field: Option<Entity<InputState>>,
+    _sub: Option<Subscription>,
+}
+
+/// TICKET-015: at the drop, `Put “<card>” on “<rail>”` with the step's
+/// field, `Cancel` and `Put on rail` (Return); a refusal under the field.
+/// Esc, `Cancel` or a press elsewhere sends the card back.
+fn take_popover(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, BoardCanvas>) -> Option<AnyElement> {
+    let state = window.use_keyed_state(ElementId::Name("rail-take".into()), cx, |_, _| TakeUi::default());
+    let Some(take) = canvas.rails.take.clone() else {
+        if state.read(cx).session.is_some() {
+            state.update(cx, |s, _| *s = TakeUi::default());
+        }
+        return None;
+    };
+    let t = theme::tokens(cx);
+    let me = cx.entity().downgrade();
+    let go = {
+        let (me, state) = (me.clone(), state.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let step = state
+                .read(cx)
+                .field
+                .as_ref()
+                .map(|f| f.read(cx).value().to_string())
+                .unwrap_or_default();
+            if let Some(c) = me.upgrade() {
+                c.update(cx, |c, cx| c.put_on_rail(step, window, cx));
+            }
+        }
+    };
+    let cancel = {
+        let me = me.clone();
+        move |window: &mut Window, cx: &mut App| {
+            if let Some(c) = me.upgrade() {
+                c.update(cx, |c, cx| c.cancel_take(window, cx));
+            }
+        }
+    };
+    let field = match state
+        .read(cx)
+        .field
+        .clone()
+        .filter(|_| state.read(cx).session.as_deref() == Some(&take.session))
+    {
+        Some(field) => field,
+        None => {
+            let field = new_input("", step_placeholder(take.queued), false, window, cx);
+            let go = go.clone();
+            let sub = window.subscribe(&field, cx, move |_, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    go(window, cx);
+                }
+            });
+            state.update(cx, |s, _| {
+                s.session = Some(take.session.clone());
+                s.field = Some(field.clone());
+                s._sub = Some(sub);
+            });
+            field
+        }
+    };
+    let handle = field.read(cx).focus_handle(cx);
+    crate::views::inputs::focus_once(
+        ElementId::Name(format!("rail-take-focus-{}", take.session).into()),
+        &handle,
+        window,
+        cx,
+    );
+
+    // At the drop, under the card's middle, kept on the board.
+    let vp = canvas.viewport;
+    let (cw, ch) = (
+        f32::from(canvas.bounds.size.width),
+        f32::from(canvas.bounds.size.height),
+    );
+    let x = ((vp.x + take.at.x * vp.zoom) as f32 - TAKE_W / 2.).clamp(12., (cw - TAKE_W - 12.).max(12.));
+    let y = ((vp.y + take.at.y * vp.zoom) as f32 + 12.).clamp(12., (ch - TAKE_H).max(12.));
+    let rise = crate::components::tween::enter(
+        window,
+        cx,
+        ElementId::Name(format!("rail-take-in-{}", take.session).into()),
+        Duration::from_millis(120),
+        motion::ease_out,
+    );
+
+    let esc = cancel.clone();
+    let popover = div()
+        .id("rail-take")
+        .absolute()
+        .left(px(x))
+        .top(px(y + 6. * (1. - rise)))
+        .w(px(TAKE_W))
+        .occlude()
+        .opacity(rise)
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .pt(px(14.))
+        .px(px(14.))
+        .pb(px(12.))
+        .rounded(px(12.))
+        .bg(t.bg_elevated)
+        .border(px(0.5))
+        .border_color(t.border_strong)
+        .shadow(t.lg())
+        .font_family(fonts::UI)
+        .cursor(gpui::CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+            if e.keystroke.key == "escape" {
+                cx.stop_propagation();
+                esc(window, cx);
+            }
+        })
+        .child(
+            div()
+                .text_size(TEXT_MD)
+                .line_height(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary)
+                .line_clamp(2)
+                .text_ellipsis()
+                .child(take.heading.clone()),
+        )
+        .child(one_line(&field, window, cx))
+        .when_some(take.error.clone(), |d, error| {
+            d.child(
+                div()
+                    .py(px(6.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(alpha(t.status_waiting, 0.10))
+                    .text_size(TEXT_SM)
+                    .line_height(px(16.8))
+                    .text_color(t.text_primary)
+                    .child(error),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1())
+                .child({
+                    let cancel = cancel.clone();
+                    button("rail-take-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(move |_, window, cx| cancel(window, cx))
+                })
+                .child(
+                    button("rail-take-go")
+                        .primary()
+                        .child("Put on rail")
+                        .disabled(take.busy)
+                        .on_click(move |_, window, cx| go(window, cx)),
+                ),
+        );
+    // A press anywhere else on the board sends the card back.
+    let backdrop = {
+        let (left, right) = (cancel.clone(), cancel);
+        div()
+            .id("rail-take-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                left(window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                cx.stop_propagation();
+                right(window, cx);
+            })
+    };
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(backdrop)
+            .child(popover)
+            .into_any_element(),
+    )
 }
