@@ -53,7 +53,7 @@ Sources (new files marked so):
 - **RAIL-003** A session that works for a rail says so on its node, in fields left out unless they apply, kept with the fields this version doesn't know as `inside` is (COORD-002):
   - `rail`: the rail's id. Its node is kept in the board's cards but not drawn, as a run's (ACT-032) and an inside session's (COORD-004) are.
   - `ticket`: the ticket it works on now.
-  - The rail's one session (RAIL-068) and its brain (RAIL-121) have `rail` and no `ticket`.
+  - The rail's one session (RAIL-068) has `rail`, and `ticket` only while it works on one; its brain (RAIL-121) has `rail` and no `ticket`.
 - **RAIL-004** `BoardLink` gains `transfer: move|copy`, a field of its own written after `by` and left out when absent (it never uses the link's labels, `label` and `moreLabels`, spec 14). Only a link from a rail to another rail has one (RAIL-101). A copy of Nodus from before rails keeps it with the link's fields it doesn't know.
 - **RAIL-005** `BoardSnapshot` gains `rails` and `tickets`, oldest first, each left out while empty.
 - **RAIL-006** `window.api.rails`, each with the project's id first; a failure's text is shown as ACT-083 has it, with the command's channel:
