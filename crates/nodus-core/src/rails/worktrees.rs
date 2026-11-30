@@ -287,21 +287,28 @@ mod tests {
 
     use super::*;
 
-    /// Git as a test runs it: no user or system config, a fixed author.
+    /// Git as a test runs it: the test's own PATH (so git is found on every
+    /// platform), none of the caller's `GIT_*` settings, an empty config in
+    /// place of the user's and the system's, and a fixed author.
     fn test_env(home: &Path) -> EnvMap {
-        [
-            ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
-            ("HOME", &home.to_string_lossy()),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        let config = home.join("gitconfig");
+        std::fs::write(&config, "").unwrap();
+        let mut env: EnvMap = std::env::vars().filter(|(k, _)| !k.starts_with("GIT_")).collect();
+        let home = home.to_string_lossy().into_owned();
+        let config = config.to_string_lossy().into_owned();
+        for (k, v) in [
+            ("HOME", home.as_str()),
+            ("USERPROFILE", home.as_str()),
+            ("GIT_CONFIG_GLOBAL", config.as_str()),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_AUTHOR_NAME", "Test"),
             ("GIT_AUTHOR_EMAIL", "test@example.com"),
             ("GIT_COMMITTER_NAME", "Test"),
             ("GIT_COMMITTER_EMAIL", "test@example.com"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+        ] {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+        env
     }
 
     struct Repo {
