@@ -421,6 +421,8 @@ impl BoardApi<'_> {
                 let before = self.creators(project_id, &ids, |b, id| b.links.get(id).map(|l| l.created_by()));
                 self.nodus.inner.board.save_links(project_id, links);
                 self.attribute(project_id, &ids, &before, |b, id| b.links.get_mut(id).map(as_created));
+                // RAIL-053, RAIL-101: rails' arrows changed.
+                self.nodus.inner.poke_rails(project_id);
             })
             .await;
     }
@@ -434,6 +436,7 @@ impl BoardApi<'_> {
         self.nodus
             .on_core(async {
                 self.nodus.inner.board.remove_links(project_id, ids);
+                self.nodus.inner.poke_rails(project_id);
             })
             .await;
     }

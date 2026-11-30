@@ -12,6 +12,7 @@
 //! below keep rails and tickets as the window and the core change them;
 //! the core steps the rails and starts their sessions.
 
+mod arrows;
 pub mod brain;
 pub mod diagram;
 pub mod order;
@@ -30,6 +31,7 @@ use nodus_store::BoardState;
 use serde::Deserialize;
 use serde_json::Map;
 
+pub use arrows::RailMessage;
 pub use order::Tickets;
 
 use crate::archive::archive_node;

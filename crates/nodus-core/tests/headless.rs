@@ -1858,3 +1858,188 @@ async fn rails_give_each_ticket_a_worktree_once_claude_code_trusts_the_folder() 
 
     world.stop(nodus).await;
 }
+
+/// A rail named `name`, `pace` at a time, with `processor` working it.
+async fn named_rail(
+    nodus: &Nodus,
+    project_id: &str,
+    name: &str,
+    pace: f64,
+    processor: nodus_core::domain::RailProcessor,
+) -> nodus_core::domain::BoardRail {
+    let rails = nodus.rails();
+    let rail = rails.create(project_id, None, None).await.unwrap();
+    let patch = nodus_core::RailPatch {
+        name: Some(name.into()),
+        pace: Some(pace),
+        processor: Some(processor),
+        ..Default::default()
+    };
+    rails.change(project_id, &rail.id, &patch).await.unwrap()
+}
+
+/// An arrow from one thing on the board to another.
+async fn arrow(nodus: &Nodus, project_id: &str, id: &str, from: &str, to: &str) {
+    let link: nodus_core::domain::BoardLink = serde_json::from_value(json!({
+        "id": id, "from": { "node": from }, "to": { "node": to }, "color": "graphite", "createdAt": 0
+    }))
+    .unwrap();
+    nodus.board().save_links(project_id, &[link]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_send_finished_tickets_along_their_arrows() {
+    use nodus_core::domain::{RailProcessor, TicketStatus, Transfer};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let code = named_rail(&nodus, &project.id, "Code", 2.0, RailProcessor::Fresh).await;
+    let review = named_rail(&nodus, &project.id, "Review", 2.0, RailProcessor::Fresh).await;
+    arrow(&nodus, &project.id, "code-review", &code.id, &review.id).await;
+    // RAIL-101: the only arrow to a rail moves.
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let link = board.links.iter().find(|l| l.id == "code-review").unwrap();
+    assert_eq!(link.transfer, Some(Transfer::Move));
+    // An arrow to a card and one to a sticky note.
+    let card = nodus
+        .sessions()
+        .create(&project.id, &CreateSessionOptions::default())
+        .await
+        .unwrap()
+        .node
+        .session_id;
+    events.printed(&card, "stand-in ready").await;
+    arrow(&nodus, &project.id, "code-card", &code.id, &card).await;
+    let note: nodus_core::domain::BoardNote = serde_json::from_value(json!({
+        "id": "shipped", "text": "Shipped", "color": "yellow", "x": 0, "y": -600, "createdAt": 0
+    }))
+    .unwrap();
+    nodus.board().save_note(&project.id, &note).await;
+    arrow(&nodus, &project.id, "code-note", &code.id, "shipped").await;
+
+    let one = rails
+        .add_ticket(
+            &project.id,
+            &code.id,
+            &new_ticket("Add a CSV export", "Add it.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let two = rails
+        .add_ticket(
+            &project.id,
+            &code.id,
+            &new_ticket("Link it", "Link it.", &[], &[&one.id]),
+        )
+        .await
+        .unwrap();
+    let first = ticket_until(&nodus, &project.id, &one.id, |t| !t.sessions.is_empty()).await;
+    assert_eq!(
+        ticket_now(&nodus, &project.id, &two.id).await.unwrap().status,
+        TicketStatus::Waiting
+    );
+
+    // RAIL-103: done on Code, T-1 moves on to Review and starts there in a
+    // session of its own; its place stays on Code.
+    rails.mark_done(&project.id, &one.id).await.unwrap();
+    let moved = ticket_until(&nodus, &project.id, &one.id, |t| {
+        t.rail == review.id && t.sessions.len() == 2
+    })
+    .await;
+    assert_eq!(moved.status, TicketStatus::Working);
+    assert_eq!(moved.passed, vec![code.id.clone()]);
+    assert_eq!(moved.sessions[0], first.sessions[0]);
+    // RAIL-105: the card hears of it; RAIL-106: the note gets its line.
+    events
+        .printed(&card, "[Nodus] From the rail “Code”: T-1 Add a CSV export is done.")
+        .await;
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let note = board.notes.iter().find(|n| n.id == "shipped").unwrap();
+    assert_eq!(note.text, "Shipped\n• Add a CSV export");
+
+    // RAIL-050: T-2 starts on Code now T-1 was done there, but on Review it
+    // waits for T-1 to be done there too, though the pace has room.
+    ticket_until(&nodus, &project.id, &two.id, |t| t.status == TicketStatus::Working).await;
+    rails.mark_done(&project.id, &two.id).await.unwrap();
+    let waits = ticket_until(&nodus, &project.id, &two.id, |t| t.rail == review.id).await;
+    assert_eq!(waits.status, TicketStatus::Waiting);
+    rails.mark_done(&project.id, &one.id).await.unwrap();
+    ticket_until(&nodus, &project.id, &two.id, |t| t.status == TicketStatus::Working).await;
+    // Review has no arrows: T-1 stays there, done.
+    let kept = ticket_now(&nodus, &project.id, &one.id).await.unwrap();
+    assert_eq!(
+        (kept.rail.as_str(), kept.status),
+        (review.id.as_str(), TicketStatus::Done)
+    );
+    assert_eq!(kept.passed, vec![code.id.clone(), review.id.clone()]);
+
+    // RAIL-101, RAIL-102: a second rail after Code makes both arrows copy,
+    // and `move` is refused while it's there.
+    let release = named_rail(&nodus, &project.id, "Release", 2.0, RailProcessor::None).await;
+    arrow(&nodus, &project.id, "code-release", &code.id, &release.id).await;
+    let err = rails
+        .set_transfer(&project.id, "code-review", Transfer::Move)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.message(),
+        "A ticket can’t be in two places: with more than one rail after this one, every arrow copies."
+    );
+    // RAIL-104: a ticket done on Code is copied to both, with the board's
+    // next numbers; the original stays done on Code.
+    let three = rails
+        .add_ticket(
+            &project.id,
+            &code.id,
+            &new_ticket("Fix the footer", "Fix it.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    ticket_until(&nodus, &project.id, &three.id, |t| t.status == TicketStatus::Working).await;
+    rails.mark_done(&project.id, &three.id).await.unwrap();
+    let original = ticket_now(&nodus, &project.id, &three.id).await.unwrap();
+    assert_eq!(
+        (original.rail.as_str(), original.status),
+        (code.id.as_str(), TicketStatus::Done)
+    );
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let mut copies: Vec<_> = board
+        .tickets
+        .iter()
+        .filter(|t| t.copied_from.as_deref() == Some(three.id.as_str()))
+        .map(|t| (t.number, t.rail.clone()))
+        .collect();
+    copies.sort();
+    assert_eq!(copies, vec![(4, review.id.clone()), (5, release.id.clone())]);
+    // RAIL-069: Release has no session, so its copy is done at once.
+    let shipped = board.tickets.iter().find(|t| t.number == 5).unwrap();
+    let shipped = ticket_until(&nodus, &project.id, &shipped.id, |t| t.status == TicketStatus::Done).await;
+    assert!(shipped.sessions.is_empty());
+    assert_eq!(shipped.passed, vec![release.id.clone()]);
+
+    world.stop(nodus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_stop_a_ticket_going_round_them_20_times() {
+    use nodus_core::domain::{RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "loop").await;
+    let there = named_rail(&nodus, &project.id, "There", 2.0, RailProcessor::None).await;
+    let back = named_rail(&nodus, &project.id, "Back", 2.0, RailProcessor::None).await;
+    arrow(&nodus, &project.id, "there-back", &there.id, &back.id).await;
+    arrow(&nodus, &project.id, "back-there", &back.id, &there.id).await;
+    let ticket = nodus
+        .rails()
+        .add_ticket(&project.id, &there.id, &new_ticket("Spin", "Spin.", &[], &[]))
+        .await
+        .unwrap();
+    // RAIL-103: it needs the user after its 20th move.
+    let stuck = ticket_until(&nodus, &project.id, &ticket.id, |t| t.status == TicketStatus::NeedsYou).await;
+    assert_eq!(stuck.reason.as_deref(), Some("It has gone round the rails 20 times"));
+    assert_eq!(stuck.passed.len(), 21);
+    world.stop(nodus).await;
+}

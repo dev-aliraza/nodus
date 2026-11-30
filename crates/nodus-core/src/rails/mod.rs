@@ -9,6 +9,7 @@
 //! there, and nothing steps them.
 
 mod engine;
+mod outputs;
 mod worktrees;
 
 use std::collections::{HashMap, HashSet};
@@ -444,6 +445,8 @@ impl RailsApi<'_> {
                     .set_transfer(project_id, link_id, transfer)
                     .on(CHANNEL)
             })
-            .await
+            .await?;
+        self.changed(project_id);
+        Ok(())
     }
 }

@@ -136,11 +136,12 @@ impl Nodus {
         }
     }
 
-    /// RAIL-065, RAIL-066: a ticket done on its rail, its fresh session's
-    /// process stopped.
+    /// RAIL-065, RAIL-066, RAIL-100: a ticket done on its rail, its fresh
+    /// session's process stopped; then its rail's arrows act.
     async fn ticket_done(&self, project_id: &str, ticket_id: &str) {
-        if let Err(err) = self.inner.board.ticket_finished(project_id, ticket_id) {
-            tracing::warn!(%err, "[rails] couldn't finish {ticket_id}");
+        match self.inner.board.ticket_finished(project_id, ticket_id) {
+            Ok(_) => self.act_on_outputs(project_id, ticket_id).await,
+            Err(err) => tracing::warn!(%err, "[rails] couldn't finish {ticket_id}"),
         }
     }
 
@@ -372,10 +373,20 @@ impl Nodus {
     }
 
     /// RAIL-084 `Mark done`: done as RAIL-065 has it, with what it has, a
-    /// working one's session stopped first.
+    /// working one's session stopped first; then its rail's arrows act.
     pub(crate) async fn mark_ticket_done(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
         let _step = self.inner.rails.step.lock().await;
-        self.inner.board.mark_done(project_id, ticket_id)
+        let was_done = self
+            .inner
+            .board
+            .ticket(project_id, ticket_id)
+            .is_some_and(|t| t.is_done());
+        let ticket = self.inner.board.mark_done(project_id, ticket_id)?;
+        // RAIL-084: and its rail's arrows act.
+        if !was_done {
+            self.act_on_outputs(project_id, ticket_id).await;
+        }
+        Ok(ticket)
     }
 }
 
