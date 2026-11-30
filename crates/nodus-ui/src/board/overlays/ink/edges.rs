@@ -123,14 +123,14 @@ impl BoardCanvas {
                 .filter(|id| self.attach_rect(id).is_some_and(near))
                 .map(str::to_owned);
             self.attachable_at(Point { x: p[0], y: p[1] }, None)
-                .filter(|id| !self.is_frame_or_tile(id))
+                .filter(|id| !self.has_no_dots(id))
                 .or(keep)
                 .or_else(|| {
                     super::super::super::scene::paint_order(&self.nodes)
                         .into_iter()
                         .rev()
                         .map(|i| &self.nodes[i])
-                        .find(|n| self.attach_rect(&n.id).is_some_and(near))
+                        .find(|n| !self.has_no_dots(&n.id) && self.attach_rect(&n.id).is_some_and(near))
                         .map(|n| n.id.clone())
                 })
         } else {
@@ -147,11 +147,13 @@ impl BoardCanvas {
         changed
     }
 
-    fn is_frame_or_tile(&self, id: &str) -> bool {
+    /// Frames, tiles and goals show no dots; nor do rails, whose ports
+    /// draw their links (RAIL-024).
+    fn has_no_dots(&self, id: &str) -> bool {
         self.node(id).is_some_and(|n| {
             matches!(
                 n.kind,
-                NodeKind::Section { .. } | NodeKind::Tile { .. } | NodeKind::Goal { .. }
+                NodeKind::Section { .. } | NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Rail { .. }
             )
         })
     }
