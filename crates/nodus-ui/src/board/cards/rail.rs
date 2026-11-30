@@ -104,7 +104,6 @@ pub fn ports(w: f64, h: f64, ends: &[(Point, Rgba)]) -> Vec<Port> {
 
 impl BoardCanvas {
     /// A rail's lane and everything in it, `w`×`h` board units as drawn.
-    /// `still` (the loupe's lens) draws it without what the pointer works.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_rail(
         &mut self,
@@ -113,7 +112,6 @@ impl BoardCanvas {
         w: f64,
         h: f64,
         zoom: f32,
-        still: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -125,8 +123,8 @@ impl BoardCanvas {
         let is_rail = |id: &str| board.rails.iter().any(|r| r.id == id);
         let moves_on = outputs::leads_to_a_rail(&board.links, &rail.id, is_rail);
         let rail_name = |id: &str| board.rails.iter().find(|r| r.id == id).map(|r| r.name.clone());
-        let interactive = !still && !self.read_only();
-        let hot = !still && self.rails.hot.as_deref() == Some(rail.id.as_str());
+        let interactive = !self.read_only();
+        let hot = self.rails.hot.as_deref() == Some(rail.id.as_str());
         let now = Instant::now();
         let rid = rail.id.clone();
 
@@ -240,14 +238,11 @@ impl BoardCanvas {
                         el.child(ticket::place(ticket::place_text(tk, &to), place_opacity, zoom, &t))
                     }
                 };
-                let el = if still {
-                    el
-                } else {
-                    let id = tk.id.clone();
-                    el.cursor(CursorStyle::PointingHand)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| this.show_ticket(&id, cx)))
-                };
+                let id = tk.id.clone();
+                let el = el
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_ticket(&id, cx)));
                 chips.push(el.into_any_element());
                 continue;
             }
@@ -255,8 +250,8 @@ impl BoardCanvas {
             // also while it glides back; one gliding into a new rail is drawn
             // over the board until it's there, and a working one held is
             // drawn where it gives.
-            let settling = if still { None } else { self.settling(&tk.id, now) };
-            let lifted = !still && self.lifted_ticket() == Some(tk.id.as_str());
+            let settling = self.settling(&tk.id, now);
+            let lifted = self.lifted_ticket() == Some(tk.id.as_str());
             if settling == Some(false) || (lifted && tk.status == TicketStatus::Working) {
                 continue;
             }
@@ -287,33 +282,30 @@ impl BoardCanvas {
                     ticket::chip(tk, look, zoom, &t, window, cx)
                         .when(ghost, |d| d.opacity(crate::board::ticket_drag::GHOST)),
                 );
-            let el = if still {
-                el
-            } else {
-                let (press, menu, hover) = (tk.id.clone(), tk.id.clone(), tk.id.clone());
-                // TICKET-021, TICKET-026: a press is a click, or lifts it.
-                el.cursor(CursorStyle::PointingHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.press_ticket(&press, e, window, cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_ticket_menu(&menu, e.position, cx);
-                        }),
-                    )
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.ticket_hover(&hover, *hovered, cx)))
-            };
+            let (press, menu, hover) = (tk.id.clone(), tk.id.clone(), tk.id.clone());
+            // TICKET-021, TICKET-026: a press is a click, or lifts it.
+            let el = el
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.press_ticket(&press, e, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_ticket_menu(&menu, e.position, cx);
+                    }),
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.ticket_hover(&hover, *hovered, cx)));
             chips.push(el.into_any_element());
         }
 
         // RAIL-022: the header: the name, then the mode and the pace.
-        let renaming = !still && self.renaming.as_deref() == Some(rail.id.as_str()) && !self.read_only();
+        let renaming = self.renaming.as_deref() == Some(rail.id.as_str()) && !self.read_only();
         let name: AnyElement = if renaming {
             let field = self.rail_name_field(rail, window, cx);
             div()
@@ -344,9 +336,7 @@ impl BoardCanvas {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 // RAIL-013: a double-click on the name writes it again.
-                .when(!still, |d| {
-                    d.on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true))
-                })
+                .on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true))
                 .child(rail.name.clone())
                 .into_any_element()
         };
@@ -520,7 +510,6 @@ impl BoardCanvas {
             moves_on,
             w - 2.0 * INSET,
             &measure,
-            still,
             crate::parity::now_ms(cx),
             &t,
         );
@@ -872,7 +861,6 @@ fn footer(
     moves_on: bool,
     room: f64,
     measure: &dyn Fn(&str) -> f64,
-    still: bool,
     now_ms: f64,
     t: &Tokens,
 ) -> AnyElement {
@@ -918,8 +906,7 @@ fn footer(
             let said = outputs::paused_lines(pause, now_ms);
             let pick = said.iter().position(|s| fits(s)).unwrap_or(said.len() - 1);
             let text = said.into_iter().nth(pick).unwrap_or_default();
-            line.child(cut(text))
-                .when(!still, |d| d.tooltip(native_tooltip(counts_text.into())))
+            line.child(cut(text)).tooltip(native_tooltip(counts_text.into()))
         }
         None => {
             let said = outputs::footer_lines(&counts, moves_on);
