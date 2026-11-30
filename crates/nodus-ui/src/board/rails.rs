@@ -15,7 +15,9 @@ use nodus_board::geometry::{Point, Size};
 use nodus_board::rails::order::Tickets;
 use nodus_board::rails::{NewTicket, RailPatch, TicketPatch, diagram, outputs};
 use nodus_core::{CommandResult, Nodus};
-use nodus_domain::{BoardRail, BoardSnapshot, BoardTicket, PauseWhy, Rect, TicketStatus, Transfer, js};
+use nodus_domain::{
+    BoardRail, BoardSnapshot, BoardTicket, PauseWhy, RailMode, RailProcessor, Rect, TicketStatus, Transfer, js,
+};
 
 use super::canvas::{BoardCanvas, Gesture};
 use super::scene::{FlowNode, NodeKind};
@@ -119,14 +121,21 @@ pub fn delete_question(name: &str, tickets: usize) -> (String, String) {
 /// RAIL-023: what the pace button says.
 pub fn pace_label(rail: &BoardRail) -> String {
     match rail.processor {
-        nodus_domain::RailProcessor::Session => "one session".to_owned(),
-        nodus_domain::RailProcessor::None => "passes tickets on".to_owned(),
-        nodus_domain::RailProcessor::Fresh => format!("{} at a time", rail.pace),
+        RailProcessor::Session => "one session".to_owned(),
+        RailProcessor::None => "passes tickets on".to_owned(),
+        RailProcessor::Fresh => format!("{} at a time", rail.pace),
     }
 }
 
 /// RAIL-023: the paces the menu offers.
 pub const PACES: [u32; 6] = [1, 2, 3, 4, 6, 8];
+
+/// RAIL-023: what may work a rail's tickets, as its menu says it.
+pub const PROCESSORS: [(RailProcessor, &str); 3] = [
+    (RailProcessor::Fresh, "A fresh session for each ticket"),
+    (RailProcessor::Session, "One session takes them in turn"),
+    (RailProcessor::None, "No session: passes them on"),
+];
 
 /// TICKET-023: a ticket card's checks, one a line.
 pub fn lines(text: &str) -> Vec<String> {
@@ -366,6 +375,33 @@ impl BoardCanvas {
                 if let Some(job) = &here.job {
                     r.job = Some(js::trim(job).to_owned()).filter(|j| !j.is_empty());
                 }
+                if let Some(processor) = here.processor {
+                    r.processor = processor;
+                }
+                // RAIL-120: `✦ brain` at 50% while its brain starts.
+                // RAIL-129: made simple, its brain goes.
+                match here.mode {
+                    Some(RailMode::Brain) if r.mode != RailMode::Brain => {
+                        r.mode = RailMode::Brain;
+                        r.brain_id = None;
+                    }
+                    Some(RailMode::Simple) => {
+                        r.mode = RailMode::Simple;
+                        r.brain_id = None;
+                    }
+                    _ => {}
+                }
+                // RAIL-093, RAIL-094: `Go on` lifts any pause; `Pause` is the user's.
+                match here.paused {
+                    Some(true) if r.paused.is_none() => {
+                        r.paused = Some(nodus_domain::RailPause {
+                            why: PauseWhy::You,
+                            until: None,
+                        });
+                    }
+                    Some(false) => r.paused = None,
+                    _ => {}
+                }
             },
             cx,
         );
@@ -580,23 +616,50 @@ impl BoardCanvas {
             }));
         }
         items.push(MenuItem::Separator);
-        match &rail.paused {
-            None => {
+        // RAIL-030, RAIL-120, RAIL-127, RAIL-129: its brain.
+        match rail.mode {
+            RailMode::Simple => {
                 let id = id.clone();
-                items.push(item(me, "Pause", Icon::Ban, move |c, cx| c.pause_rail(&id, true, cx)));
+                items.push(item(me, "Give it a brain", Icon::Sparkles, move |c, cx| {
+                    c.set_rail_mode(&id, RailMode::Brain, cx);
+                }));
             }
-            Some(pause) => {
+            RailMode::Brain => {
                 {
                     let id = id.clone();
-                    items.push(item(me, "Go on", Icon::Play, move |c, cx| c.pause_rail(&id, false, cx)));
+                    items.push(disabled(
+                        item(me, "Open its brain", Icon::Bot, move |c, cx| c.open_rail_brain(&id, cx)),
+                        rail.brain_id.is_none(),
+                    ));
                 }
-                if pause.why == PauseWhy::Limit {
-                    let id = id.clone();
-                    items.push(item(me, "Go on now", Icon::Play, move |c, cx| {
-                        c.pause_rail(&id, false, cx);
-                    }));
-                }
+                let id = id.clone();
+                items.push(MenuItem::Item {
+                    label: "Make it simple".into(),
+                    icon: None,
+                    hint: None,
+                    danger: false,
+                    disabled: false,
+                    on_select: {
+                        let me = me.clone();
+                        std::rc::Rc::new(move |_, cx| {
+                            if let Some(canvas) = me.upgrade() {
+                                canvas.update(cx, |c, cx| c.set_rail_mode(&id, RailMode::Simple, cx));
+                            }
+                        })
+                    },
+                });
             }
+        }
+        // RAIL-030, RAIL-093, RAIL-094: `Pause`; `Go on` from the user's
+        // pause, `Go on now` from the usage limit's.
+        let (label, icon, paused) = match rail.paused.as_ref().map(|p| p.why) {
+            None => ("Pause", Icon::Ban, true),
+            Some(PauseWhy::You) => ("Go on", Icon::Play, false),
+            Some(PauseWhy::Limit) => ("Go on now", Icon::Play, false),
+        };
+        {
+            let id = id.clone();
+            items.push(item(me, label, icon, move |c, cx| c.pause_rail(&id, paused, cx)));
         }
         {
             let id = id.clone();
@@ -618,7 +681,7 @@ impl BoardCanvas {
         let Some(rail) = self.rail(id).cloned() else { return };
         let me = cx.entity().downgrade();
         let mut items = Vec::new();
-        if rail.processor == nodus_domain::RailProcessor::Fresh {
+        if rail.processor == RailProcessor::Fresh {
             for pace in PACES {
                 let id = id.to_owned();
                 items.push(choice(
@@ -638,10 +701,50 @@ impl BoardCanvas {
                 ));
             }
         }
-        if items.is_empty() {
-            return;
+        // RAIL-023: what works its tickets.
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        for (processor, label) in PROCESSORS {
+            let id = id.to_owned();
+            items.push(choice(
+                &me,
+                label.to_owned(),
+                rail.processor == processor,
+                move |c, cx| {
+                    c.change_rail(
+                        &id,
+                        RailPatch {
+                            processor: Some(processor),
+                            ..RailPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ));
         }
         self.open_menu(at, items, cx);
+    }
+
+    /// RAIL-120, RAIL-129: `Give it a brain` and `Make it simple`. Giving
+    /// it one waits for its brain to start; one that can't leaves the rail
+    /// simple and says why (the board comes back as the core has it).
+    fn set_rail_mode(&mut self, id: &str, mode: RailMode, cx: &mut Context<'_, Self>) {
+        let patch = RailPatch {
+            mode: Some(mode),
+            ..RailPatch::default()
+        };
+        self.change_rail(id, patch, cx);
+    }
+
+    /// RAIL-127: a rail's brain in the session window, as `Open its brain`
+    /// and a click on `✦ brain` open it. Nothing while it starts.
+    pub(crate) fn open_rail_brain(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(brain) = self.rail(id).and_then(|r| r.brain_id.clone()) else {
+            return;
+        };
+        self.rails.hover = None;
+        self.state.update(cx, |s, cx| s.open_terminal(&brain, cx));
     }
 
     /// RAIL-094: `Pause`, `Go on`.
@@ -1145,9 +1248,9 @@ mod tests {
     fn rail_023_says_its_pace() {
         let mut rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
         assert_eq!(pace_label(&rail), "2 at a time");
-        rail.processor = nodus_domain::RailProcessor::Session;
+        rail.processor = RailProcessor::Session;
         assert_eq!(pace_label(&rail), "one session");
-        rail.processor = nodus_domain::RailProcessor::None;
+        rail.processor = RailProcessor::None;
         assert_eq!(pace_label(&rail), "passes tickets on");
     }
 

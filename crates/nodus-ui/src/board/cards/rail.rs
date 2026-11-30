@@ -356,7 +356,23 @@ impl BoardCanvas {
         };
         let mode: AnyElement = match rail.mode {
             RailMode::Simple => div().text_color(t.text_tertiary).child("simple").into_any_element(),
-            RailMode::Brain => div().text_color(brain_words).child("✦ brain").into_any_element(),
+            // RAIL-120: at 50% while its brain starts. RAIL-127: a click
+            // opens its session.
+            RailMode::Brain => {
+                let starting = rail.brain_id.is_none();
+                let id = rid.clone();
+                div()
+                    .id(ElementId::Name(format!("rail-brain-{rid}").into()))
+                    .text_color(brain_words)
+                    .when(starting, |d| d.opacity(0.5))
+                    .child("✦ brain")
+                    .when(interactive && !starting, |d| {
+                        d.cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_rail_brain(&id, cx)))
+                    })
+                    .into_any_element()
+            }
         };
         let pace_text = crate::board::rails::pace_label(rail);
         let pace = div()

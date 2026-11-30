@@ -82,11 +82,11 @@ Sources (new files marked so):
 - **RAIL-022** The header sits inside the lane's top, 14 units in from its sides:
   - At 12 from the top, the name (14/20, semibold, `text_primary`, one line cut with `…`).
   - Under it, a line (12/16): the mode chip, ` · `, then the pace button.
-  - The mode chip is `simple` (`text_tertiary`), or `✦ brain` in the purple shape words tone (SHAPE-013).
+  - The mode chip is `simple` (`text_tertiary`), or `✦ brain` in the purple shape words tone (SHAPE-013), at 50% while its brain starts (RAIL-120); a click on it opens its brain (RAIL-127).
   - The header is 56 units tall; the diagram starts 8 below it.
 - **RAIL-023** The pace button reads `<n> at a time` and a 10-unit `ChevronDown` (`text_secondary`); on a rail whose processor is `session` it reads `one session`, and on one with none `passes tickets on`. It opens a menu:
   - `1 at a time`, `2 at a time`, `3 at a time`, `4 at a time`, `6 at a time`, `8 at a time` (not on a `session` or `none` rail), the current one with `✓` as its hint;
-  - a separator;
+  - a separator (only after the paces);
   - `A fresh session for each ticket`, `One session takes them in turn`, `No session: passes them on`, the current one with `✓` as its hint.
   - A pick changes the rail at once (`rails:change`); it applies to tickets that start from then on.
 - **RAIL-024** Ports: each side has a round port, a 10-unit circle in `bg_elevated` with a 1.5-unit `border_strong` edge, centred on the edge.
@@ -106,7 +106,8 @@ Sources (new files marked so):
   - `Add ticket` (`Plus`): opens the add field (TICKET-010).
   - `Rename` (`Pencil`), `What it does…` (`PencilLine`).
   - A separator, then `Give it a brain` (`Sparkles`) on a simple rail, or `Open its brain` (`Bot`) and `Make it simple` on one with a brain.
-  - `Pause` (`Ban`), or `Go on` (`Play`) while paused; `Go on now` while paused at the usage limit.
+  - `Pause` (`Ban`); while paused, `Go on` (`Play`), or `Go on now` (`Play`) in its place while paused at the usage limit.
+  - `Open its brain` is off while its brain starts; `Make it simple` has no icon.
   - `Clear finished` (`Check`), off while nothing is finished.
   - A separator, then `Delete rail…` (red).
   - A read-only board's rail has no menu.
