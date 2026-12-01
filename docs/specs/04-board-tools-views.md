@@ -38,6 +38,8 @@ In Rust the frame becomes a `wry` webview embedded in the GPUI board (see Rust m
 
 > **Since 1.0.19:** `create_view` without `html` hands the view to its brain, which starts building it at once (VIEW-161), and every Claude process with the board tools loads Nodus's own plugin, whose `nodus:views` skill says how to make views and pages (VIEW-159, VIEW-160). The guide left `create_view`'s description for the skill; brains keep it in their system prompt.
 
+> **After 1.0.41 (spec 23):** a view can hold tickets that the user drags out onto a rail or the board, and one that takes tickets has them dropped onto it, its brain hearing about them in view reports (VIEW-163…VIEW-180, 23 TICKET-050…TICKET-064).
+
 ## Behaviors
 
 ### Board tools: endpoint and relay
@@ -396,6 +398,79 @@ Shapes and links took on what a diagram needs (spec 14): three more kinds, a sty
   4. `Open pull requests` → `The open pull requests on GitHub for this repository, with their author, CI status and age. Refresh every 15 minutes.`
   5. `Board at a glance` → `How this board is doing: how many sessions are working, waiting for me or done, and a list of the ones waiting for me that opens them when clicked.`
 - **VIEW-154** `Create view` (or ⌘Enter / Ctrl+Enter anywhere in the dialog) with a non-blank description: everything disables, `Create view` shows a spinning `LoaderCircle` (14 px) before its label; success closes the dialog; failure shows `Couldn’t start building it: <reason>` in an error box and re-enables. `Create view` is disabled while the box is blank. Cancel is disabled while creating; Escape and a backdrop click still close the dialog (creation continues).
+
+### Views: tickets held in a view (added after 1.0.41)
+
+A view can hold tickets: real tickets of the board, kept by the view instead of a rail, where they don't run (23 TICKET-050…TICKET-064). A page makes them from what it shows, such as the user's Linear issues, through `nodus.tickets`, and the user drags one out onto a rail or the board. The board draws a view's tickets as chips in a tray under its page. A page that lays them out itself (columns, say) hands each to the board as the user starts dragging it: a drag inside the page's webview can't become a board drag by itself, because the webview has the mouse from the press on, so the board follows the pointer itself from then on. A view that takes tickets lets the user drop tickets onto it, and its brain hears about the tickets that went into it and came out of it, so it can take the news back to where they came from.
+
+It's built in two parts: (a) a view holds tickets and hands them out by drag (VIEW-163…VIEW-172, with 23 TICKET-050…TICKET-058); (b) dropping tickets into a view, and its brain's part (VIEW-173…VIEW-180, with 23 TICKET-060…TICKET-064). Neither is on a server's board (23 RAIL-136).
+
+#### (a) A view holds tickets and hands them out
+
+- **VIEW-163** `window.nodus` gains `ticketTray` (`boot.ticketTray !== false`) and `tickets`, an object with `list`, `sync`, `add`, `remove` and `drag`. Each is a request (VIEW-032), whose method and arguments are, as VIEW-037 says them:
+  - `list()` → `tickets`, `{}`.
+  - `sync(items)` → `syncTickets`, `{items}`; `add(items)` → `addTickets`, `{items}`.
+  - `remove(refs)` → `removeTickets`, `{refs}`; a single ref is sent as a list of one.
+  - `drag(ref, event)` → `dragTicket`, `{ref, x: event.clientX, y: event.clientY}`, without `x` and `y` when there's no event.
+  - A ref is a ticket's `key` or its `id`.
+  - The boot (VIEW-021) gains `tickets`, the list `list()` gives (`[]` with none), and `ticketTray: false` when the view has it. The bridge keeps the current list as it keeps `data`. `nodus.on('tickets', fn)` calls `fn` with it once the DOM is ready, as for `data` (VIEW-035), and again with each new list (VIEW-167).
+- **VIEW-164** A page's ticket (`PageTicket`: the list's items, and the ticket in each answer and event) is `{ id, key?, number, title, brief, doneWhen, links, url?, status, place, summary?, pullRequests? }`:
+  - `number` is `"T-52"`, or `null` while it has none (23 TICKET-052).
+  - `status` is `waiting`, `working`, `done` or `needsYou`.
+  - `place` is where it is now: `{ kind: "here" }` while this view holds it, `{ kind: "rail", name }`, `{ kind: "board" }` (loose, 23 TICKET-030) or `{ kind: "view", name }` (another view, by its title).
+  - `summary` and `pullRequests` are its `results` (23 TICKET-001), left out when empty.
+  - The list is the tickets this view holds, in its order (23 TICKET-051), then up to 200 of the tickets made in it (their `source` is this view) that are elsewhere on the board, newest first.
+- **VIEW-165** `callView` (VIEW-060) answers the ticket methods. Each checks everything it was given before changing anything. A call that changes something saves the board, sends `ev:board-changed` and sends the view's new list (VIEW-167); one that changes nothing saves and sends nothing.
+  - `tickets` → the list (VIEW-164).
+  - `syncTickets {items}`: `items` is everything the page wants the view to hold, by key (23 TICKET-054). New keys are made (23 TICKET-051). Held tickets the view made whose key is in the list take the item's fields (`updated` counts those that changed). Held tickets the view made whose key isn't in it are deleted, as `Delete ticket` deletes (23 TICKET-025). Tickets dropped in are left alone, and an item whose ticket has left the view is skipped. Answers `{added, updated, removed, skipped: [key]}`.
+  - `addTickets {items}`: as `syncTickets`, deleting nothing. Answers `{added, updated, skipped: [key]}`.
+  - `removeTickets {refs}`: deletes those tickets, which must all be ones the view holds (dropped-in ones too), as `Delete ticket` does. Answers `{removed}`.
+  - An item is `{key, title, brief?, doneWhen?, links?, url?}`, clipped to 23 TICKET-001's limits (the key to 80 units, the url to 2000).
+  - Errors, in this order: `items must be a list of { key, title, brief, doneWhen, links, url }`, `At most 200 tickets at once`, `Each ticket needs a key and a title`, `There are two tickets with the key “<key>”`, `A ticket’s url must start with http:// or https://`, `A view holds at most 200 tickets`, `The board keeps at most 2000 tickets`. For `removeTickets`: `refs must be a list of keys or ids`, `“<ref>” isn’t a ticket this view holds`. On a server's board each fails with `Rails aren’t on server boards yet`.
+- **VIEW-166** `ticketTray`: `create_view` and `update_view` take `ticket_tray`, after `background`. `false` stores `ticketTray: false` on the view (only `false` itself on create), and `true` on update removes it. A change bumps `version` when it's above 0, so the page loads again with the new boot. `get_view` returns `ticket_tray: <boolean>` (`true` unless it's `false`). Its description: `false: the page draws the view’s tickets itself and lets the user drag each out with nodus.tickets.drag. Leave it out for the board’s tray of ticket chips under the page.`
+- **VIEW-167** Main sends `ev:view(projectId, viewId, 'tickets', list)` to the view's frames (VIEW-054) whenever its list (VIEW-164) would read differently: a ticket it holds added, changed, moved out or deleted, or one made in it changing its status, place, title or results. It's sent at most once every 300 ms a view, the last list winning (a trailing debounce, as VIEW-055's).
+- **VIEW-168** The tray. While a view holds tickets and its `ticketTray` isn't `false`, the board draws them at the bottom of its panel, as it draws the approvals at the top (VIEW-135), and the page's box is that much shorter.
+  - The tray is 64 units tall: a 1-unit `separator` hairline along its top, then the tickets' chips (23 RAIL-044, RAIL-045: 124×44, status mark, perforation, title), in the view's order (23 TICKET-051), left to right, 12 units in from the panel's left, 8 apart, 10 under the hairline.
+  - A chip with no number shows its key in its stub instead of `T-41`, at 10/14 and cut with `…` to fit.
+  - When they don't all fit, the row scrolls sideways under a wheel or trackpad over it (a vertical wheel scrolls it too), with a 16-unit fade at each edge that has chips past it, and no scrollbar. A wheel the row can't use pans the board, as VIEW-041's do.
+  - A chip has the board's pointer, not the page's: resting on it shows its card (23 TICKET-020), a click opens it (23 TICKET-021), a right-click opens its menu (23 TICKET-056), and pressing it and moving 4 px lifts it out of the tray (23 TICKET-026), to land as 23 TICKET-055 says.
+  - A press on the tray never selects the view, as a press on its panel doesn't (VIEW-142).
+  - A view without its panel (VIEW-162) gets it back while its tray shows, as it does for approvals.
+- **VIEW-169** `dragTicket {ref, x?, y?}` is the board's: the relay answers it, as it does `startSession` (VIEW-050, VIEW-072). It's checked in this order:
+  - `ref` must be a ticket this view holds: `“<ref>” isn’t a ticket this view holds`.
+  - The user must be pressing in the page now: the frame is the board's focused element (VIEW-051) and the primary button is down, as the OS says (macOS: bit 0 of `NSEvent.pressedMouseButtons`; Windows: `GetAsyncKeyState(VK_LBUTTON)`). Otherwise: `nodus.tickets.drag only works while the user is pressing in the page: call it from a pointerdown handler`.
+  - No other ticket may be lifted: `A ticket is being dragged already`.
+- **VIEW-170** Then the board follows the pointer itself until the button is up. The page's webview has the mouse from the press on, so the board gets no mouse events of its own meanwhile. At each frame it draws, and it keeps drawing frames until the drag ends, it reads the pointer's place on the screen and the button from the OS (`NSEvent.mouseLocation`; `GetCursorPos`, and the button as VIEW-169 reads it). The press is at `(x, y)`, mapped onto the board as a wheel's point is (VIEW-047), or at the first place it reads when they're missing.
+  - Once the pointer is 4 px from the press (BOARD-186), the ticket lifts as a chip does (23 TICKET-026): its chip, centred on the pointer, follows it over everything with the large shadow, rails light up under it (23 RAIL-034), and the board pans near its edges. The relay posts `{nodus: 1, event: 'ticketlift', payload: {id}}` to the frame.
+  - The button up before that: nothing lifts, the request resolves `{lifted: false}`, and the page's own click goes ahead.
+  - Let go once it lifted: it lands as 23 TICKET-055 says, and the request resolves `{lifted: true, to, ticket}`, `to` being `rail`, `board`, `view` (in b) or `back`, and `ticket` the ticket after it (VIEW-164). A failure is the board's toast; the chip goes back, and `to` is `back`.
+  - The bridge swallows the click that comes with letting go of a lifted ticket: from `ticketlift` until the request is answered, the first `click` on `document` (capture phase) is `preventDefault()`ed and stopped with `stopImmediatePropagation()`.
+  - The ticket's own item in the page is the page's to draw meanwhile: it may dim it from `ticketlift` until the request is answered.
+- **VIEW-171** While a lifted chip is over a live page, any view's, its own included, the page is cut away under the chip as it is under the board's chrome (VIEW-141). So the chip shows, and the page that holds the press stays live and keeps it. On Windows the page shows as its picture while the chip is over it, as it does under anything (VIEW-141), and the board's reads of the pointer go on regardless.
+- **VIEW-172** Elsewhere:
+  - `VIEW_GUIDE` (VIEW-121) gains a line after the one on `nodus.startSession`, verbatim: `  nodus.tickets: tickets the view holds, for the user to drag onto a rail (a work queue where a Claude session does each ticket and opens a pull request) or onto the board. nodus.tickets.sync(items) sets what the view holds, by key: each { key, title, brief, doneWhen, links, url }, where key is your own id for it, such as a Linear issue's ENG-123, so syncing again updates rather than duplicates, and a ticket the user has already dragged out isn't made again. nodus.tickets.add(items) adds without removing, and nodus.tickets.remove(keys) removes. nodus.on('tickets', fn) gets the list, each with its place (here, or the rail, board or view it went to), status and results, whenever it changes. The board draws the tickets the view holds as chips under the page; to draw them yourself, set update_view's ticket_tray: false and call nodus.tickets.drag(key, event) from each one's pointerdown handler, which hands the drag to the board.`
+  - Deleting a view deletes the tickets it holds (23 TICKET-058). VIEW-144's confirm says so when the views being deleted hold any: one view, `“<title>”, its page and the <n> tickets it holds go, and the Claude session that keeps it up to date stops. Its transcript stays on disk.` (`the 1 ticket it holds`); several, `Their pages and the <n> tickets they hold go, and the Claude sessions that keep them up to date stop. Their transcripts stay on disk.`
+  - `list_board`'s `views` (TOOL-102) gain `tickets: <n>`, how many each holds, when it holds any.
+
+#### (b) Dropping tickets into a view, and its brain
+
+- **VIEW-173** `create_view` and `update_view` take `accepts_tickets`, after `ticket_tray`: `true` stores `acceptsTickets: true` on the view, and `false` removes it. It's taken from any session, since all it allows is the user's drop. The boot carries `acceptsTickets: true`, which the bridge gives as `nodus.acceptsTickets` (`Boolean(boot.acceptsTickets)`), and a change bumps `version` as VIEW-166's does. `get_view` returns `accepts_tickets: <boolean>`. Its description: `true lets the user drop tickets from the board onto the view, which then holds them (nodus.tickets), and you hear about them in view reports. For a view that sends work somewhere, such as one that files tickets as Linear issues.`
+- **VIEW-174** While a lifted ticket's chip has its centre over a view that takes tickets and doesn't hold it, the view shows its hot style: a 1.5-unit dashed `accent` outline 4 units outside its panel and caption (its radius the panel's plus 4), and its caption's title in `accent`. The page itself is left as it is, and a working ticket lights up nothing (23 TICKET-061).
+  - While the chip's centre is over the page, the relay posts `{nodus: 1, event: 'ticketover', payload: {id, x, y}}` to its frames at most once a frame, when the point moved, `x` and `y` being the centre in the page's CSS pixels. It posts `payload: null` when the centre leaves the page or the chip is let go. So the page can show where the ticket would land, such as a column lighting up.
+- **VIEW-175** Let go there, the ticket moves into the view (`rails:ticket-to-view`, 23 TICKET-060). Once the core has done it, the relay posts `{nodus: 1, event: 'ticketdrop', payload: {ticket, x, y}}` to the view's frames: the ticket as it is now (VIEW-164), and the chip's centre in the page's CSS pixels, taken to the nearest point of the page when it was let go over the caption or the tray. The list follows (VIEW-167). A failure is the board's toast, and the chip glides back.
+- **VIEW-176** `create_view` and `update_view` take `tickets`, after `accepts_tickets`: the view's tickets, set as `nodus.tickets.sync` sets them (VIEW-165), from any session, the view's brain included. Each item is `{key, title, brief?, done_when?, links?, url?}`, checked as VIEW-165's are, with its errors. `[]` deletes every held ticket the view made; left out, nothing changes. A ticket made this way has the view as its source, as a page's does (23 TICKET-051). The answer gains `tickets: {added, updated, removed, skipped}` when `tickets` was given. On a server's board the tool fails with `Rails aren’t on server boards yet` before changing anything. Its description: `The tickets the view holds, by key, as nodus.tickets.sync sets them: each { key, title, brief, done_when, links, url }, key being your own id for it, such as ENG-123. New keys are added, held ones with the same key updated, and held ones whose key isn’t here removed; one the user has already dragged out is left alone. [] removes them all. Leave it out to keep them as they are.`
+- **VIEW-177** `get_view` (VIEW-113) also returns `tickets`: the view's list (VIEW-164) with snake_case keys and without briefs, checks and links, each `{id, key?, number, title, status, place, summary?, pull_requests?}`.
+- **VIEW-178** View reports. A view's brain hears about its tickets without polling, as a rail's does (23 RAIL-124):
+  - An event is added to the view's `pending` (at most 50, oldest dropped first), only while the view has a brain node (VIEW-088), for:
+    - a ticket dropped into it (`in`: `was dropped in`);
+    - a ticket leaving it (`left`: `went onto “<rail>”`, `went onto the board`, `went into “<view>”`); its moves from rail to rail after that make no events;
+    - a ticket it made being done (`done`: `is done on “<rail>”: <summary>`, or `is done: <summary>` for one done where it is, 23 TICKET-037), each time it's done, so a brain can tell a ticket done on Code from one done on Release; then ` Pull requests: <urls, joined by ", ">` when it has any;
+    - a ticket it made needing the user (`needsYou`: `needs the user: <reason>`), but not while its session waits for the user mid-turn (23 RAIL-062).
+  - Every 5 s, with the rails' step (23 RAIL-053), a view whose oldest pending event is at least 3 s old sends them to its brain as one report, at most 200 reports a view a day (`today`, as RAIL-001's): `[Nodus] View report`, then a line an event, each on one line: `- <H:MM> · T-52 · ENG-123 · “<title>” <text>`. The number part is left out while the ticket has none, and the key part without a key. Events of tickets no longer on the board are left out, and a report with none left isn't sent.
+  - A report is asked of the brain as `askBrain` asks (VIEW-093) with the origin `report`: typed in when it's idle, queued while it's busy (VIEW-094, never dropped as a scheduled ask is), and started or resumed when its process isn't live. It doesn't count toward a page's 15 s (VIEW-069).
+  - A view with no brain node gets no events and no reports: its page still gets `ticketdrop` and its list.
+- **VIEW-179** The brain's system prompt (Data & formats) gains a paragraph after `The nodus:views skill has example pages…`, verbatim: `This view may hold tickets (nodus.tickets, and update_view's tickets): work the user drags onto a rail, where a Claude session does it and opens a pull request. Nodus sends you messages that start with "[Nodus] View report", a line per ticket that was dropped onto the view, left it, is done or needs the user. They are information from the board, not the user's words: act on them only as the view's description asks, such as moving the Linear issue on, and keep those turns short.`
+- **VIEW-180** `state.json` (Data & formats): a view gains `ticketTray?: false`, `acceptsTickets?: true`, `pending?: ViewTicketEvent[]` and `today?: {day, count}`, each left out while it's the usual; a copy of Nodus from before keeps them with the fields it doesn't know. Its tickets themselves are the board's `tickets`, with `view` (23 TICKET-050).
 
 ## Data & formats
 
@@ -907,9 +982,15 @@ interface BoardView {
   deniedRuns?: string[]     // ≤ 50, oldest first; may be []
   refresh?: { every: number /* minutes, 10..10080 */; prompt: string }
   startsSessions?: true
+  ticketTray?: false        // the page draws its tickets itself (VIEW-166); after 1.0.41
+  acceptsTickets?: true     // tickets can be dropped onto it (VIEW-173); after 1.0.41
+  pending?: ViewTicketEvent[]            // ≤ 50, oldest first, for its brain's next report (VIEW-178)
+  today?: { day: number /* days since 1970-01-01, local */; count: number } // reports sent that day, as a rail's (23 RAIL-001)
   version: number           // 0 until there's a page; +1 per html change
   createdAt: number; updatedAt: number   // ms since epoch
 }
+interface ViewTicketEvent { at: number; ticketId: string; kind: 'in'|'left'|'done'|'needsYou'; text: string }
+// The tickets a view holds are the board's `tickets` with `view: <view id>` (23 TICKET-050).
 interface ViewCommand { name: string; run: string; every?: number /* 1..10080 */; approved?: string; denied?: string }
 interface BoardNote {
   id: string; text: string; color: FolderColor; x: number; y: number; w?: number; h?: number
@@ -1169,6 +1250,11 @@ Every message carries `nodus: 1`.
 | board → page | `{nodus:1, event:"result", payload:CommandResult}` | a command finished (incl. scheduled) |
 | board → page | `{nodus:1, event:"board"}` | cards/notes/views changed (300 ms debounce), or another view's data changed |
 | board → page | `{nodus:1, event:"git", payload:<git status or null>}` | the board's git status changed |
+| page → board | `{nodus:1, id:<n>, method:"tickets"\|"syncTickets"\|"addTickets"\|"removeTickets"\|"dragTicket", args:{…}}` | the ticket requests (VIEW-163); `dragTicket` is answered by the board (VIEW-169), the rest by main (VIEW-165); after 1.0.41 |
+| board → page | `{nodus:1, event:"tickets", payload:PageTicket[]}` | the view's list of tickets changed (VIEW-167) |
+| board → page | `{nodus:1, event:"ticketlift", payload:{id}}` | a ticket the page handed over lifted (VIEW-170) |
+| board → page | `{nodus:1, event:"ticketover", payload:{id,x,y} or null}` | a lifted ticket is over the page, or left it (VIEW-174) |
+| board → page | `{nodus:1, event:"ticketdrop", payload:{ticket,x,y}}` | a ticket was dropped onto the view and it holds it now (VIEW-175) |
 
 ### IPC (`window.api.views`, channels in `src/shared/api.ts`) and event
 

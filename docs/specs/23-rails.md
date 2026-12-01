@@ -329,6 +329,71 @@ Sources (new files marked so):
 - **RAIL-147** The empty board's hint (09 BOARD-146) doesn't show while the board has rails or tickets, whose sessions aren't drawn: it covered a rail's header.
 - **RAIL-146** `New session` is the board's split button and its chevron's New grid holds the rest in three groups (09 BOARD-147): Sessions (`Terminal`, the coordinator's tile), Work (`Rail`, `Goal…`) and Watch (`View…`, `Automation…`); COORD-010, GOAL-014 and SCHED-045 say where theirs sit. Changed after 1.0.39: the `New` menu's order was `New session`, `New terminal`, `New view…`, a separator, `New automation…`, `New goal…`, `New rail`, then the coordinator's item.
 
+## Tickets held in views
+
+Added after 1.0.41 (T-38), on top of loose tickets (TICKET-030…TICKET-038). A view (spec 04) can hold tickets: real tickets of the board, kept by the view instead of a rail, where they don't run. A view's page makes them from what it shows, such as the user's Linear issues, and the user drags one out onto a rail to queue it, or onto the board. A ticket dropped onto a view that takes tickets moves into it, to be sent somewhere: its brain files it as a Linear issue, say, and hears how the tickets that came out of it are doing. The board draws a view's tickets in a tray under its page, or the page draws them itself and hands each to the board as the user starts dragging it (04 VIEW-163…VIEW-180).
+
+It's built in two parts: (a) a view holds tickets and hands them out by drag (TICKET-050…TICKET-058, with 04 VIEW-163…VIEW-172); (b) dropping tickets into a view, and its brain's part (TICKET-060…TICKET-064, with 04 VIEW-173…VIEW-180).
+
+Code: `crates/nodus-domain/src/rail.rs` (`BoardTicket.view`, `key`, `url`; `TicketSourceKind::View`), `crates/nodus-board/src/rails/held.rs` (new: making, syncing, numbering and moving held tickets), `crates/nodus-core/src/rails/mod.rs` (`rails:ticket-to-view`), `crates/nodus-views/src/views.rs` (the page's ticket methods, a view's list, view reports), `crates/nodus-tools/src/schema.rs` and `handlers.rs` (`tickets`, `accepts_tickets`, `ticket_tray`), `crates/nodus-ui/src/views/parts.rs` (the tray), `relay.rs` (`dragTicket`), `crates/nodus-ui/src/board/ticket_drag.rs` (landing in a view, following the OS's pointer).
+
+### (a) A view holds tickets and hands them out
+
+- **TICKET-050** `BoardTicket` (TICKET-001) gains three fields, each left out when empty:
+  - `view`: the view that holds it, on the same board. A held ticket's `rail` is `""` (still written) and it has no `x`, `y`: it's on no rail and isn't loose. A loose ticket (TICKET-030) is one with an empty `rail` and no `view`.
+  - `key`: the page's own id for it, such as `ENG-123`, trimmed, 1…80 units. It's kept wherever the ticket goes, so the view that made it knows it again (TICKET-054).
+  - `url`: where it lives outside Nodus, such as its Linear issue: `http://` or `https://` only, up to 2000 units, kept wherever it goes.
+  - `number` is `0` while a ticket made in a view hasn't left a view yet (TICKET-052).
+  - `source` gains the kind `view`: `{ kind: view, id: <view id>, title: <the view's title then> }`, for a ticket made in a view.
+  - A view holds at most 200 tickets, and they count toward the board's 2000.
+  - 1.0.41 draws a held ticket nowhere, since `""` is no rail it has. A build that has loose tickets but not this would take it for loose and draw it at (0, 0), should a board go back to one.
+- **TICKET-051** A view makes tickets from its page (`nodus.tickets.sync` and `add`, 04 VIEW-165) and, in (b), from a session's `update_view` `tickets` (04 VIEW-176). An item `{ key, title, brief?, doneWhen?, links?, url? }` makes a ticket as `rails:add-ticket` does (TICKET-001's limits and TICKET-013's title rule), held by the view (`view`, `rail: ""`), with:
+  - `number` `0`, `status` `waiting`, the source `{ kind: view, id, title }`, no needs;
+  - `brief` the item's, or its title when it has none;
+  - `since` now plus its index in the call in ms, so a call's new tickets keep the call's order.
+  - A view's tickets are in the order of their `since`, then their number. That's its tray's order (04 VIEW-168) and its list's (04 VIEW-164).
+- **TICKET-052** A held ticket gets the board's next number (TICKET-002) the first time it leaves a view (TICKET-055, TICKET-060), before anything else is done with it. From then on it keeps it, back in a view too. So a long list in a view takes no numbers until the user uses one.
+  - Until then, wherever the app shows `T-41`, it shows the ticket's key: its chip's stub (04 VIEW-168), its card's header (TICKET-020) and its menu's items.
+  - A ticket with no number can't be needed: `Needs`' `Add…` (TICKET-024) leaves it out, and the tools refuse it as `There’s no ticket <need> on this board`.
+- **TICKET-053** A held ticket doesn't run, as a loose one doesn't (TICKET-032): no session starts for it, it takes no rail's place, it holds nothing up (TICKET-033: tickets that need it go on without it), and it has no ▶ (TICKET-036). `rails:retry` and `rails:mark-done` refuse it with `It’s in a view. Drag it onto a rail first.` It keeps its status: a done ticket dropped into a view stays done.
+- **TICKET-054** Keys and what a view made:
+  - Keys are compared exactly. Within a view's tickets, a key belongs to one ticket at most.
+  - An item whose key is a ticket the view holds and made (its `source` is this view) updates that ticket's title, brief, checks, links and url to the item's: what the user changed with `Edit ticket…` is the page's to overwrite while the ticket is held.
+  - An item whose key is a ticket made in this view that has left it (it's on a rail, loose, or in another view) is skipped: that ticket isn't touched and no second one is made. So is one whose key is a ticket the view holds but didn't make (one dropped in with that key). A ticket deleted from the board frees its key, so the page's next sync makes it again.
+  - `sync` deletes only held tickets the view made whose key isn't in the list (04 VIEW-165). A ticket dropped in (TICKET-060) is deleted only by `remove` or by the user.
+- **TICKET-055** A held ticket is dragged out of its view from the tray (04 VIEW-168) or by its page (04 VIEW-169, VIEW-170). Its chip lands, by the topmost thing under its centre when it's let go:
+  - a rail: into its queue through `rails:move-ticket` (TICKET-027, TICKET-034), `waiting` there from now, after the ones already there;
+  - open board, which a view that doesn't take tickets is too, as a card is (TICKET-030): loose there through `rails:ticket-to-board`, its chip's top-left where it was let go;
+  - in (b), a view that takes tickets: into that view (TICKET-060);
+  - its own view, the archive or the note pad: back where it was, with the board's glide (TICKET-028).
+  - `rails:move-ticket` and `rails:ticket-to-board` take a held ticket: they number it (TICKET-052), drop `view`, and do what they do for a loose one. It keeps its id, title, brief, checks, links, `key`, `url`, source, status, results and anything else it had.
+  - The rails' brains hear it arrive as any ticket's (RAIL-124). Its view's list changes (04 VIEW-167).
+- **TICKET-056** A held ticket's card (TICKET-020) says where it came from as `From “<view>”` (`From a view` once the view is gone), and its state as `In “<view>”. Drag it onto a rail to queue it.` Its menu (TICKET-022) has `Edit ticket…` (`Pencil`), `Open link` (`ExternalLink`, when it has a `url`: `open_url`), then a separator and `Delete ticket` (red), which deletes it as TICKET-025 says, and the view's list changes.
+- **TICKET-057** A ticket's `url`, wherever it is, is the first chip under `Links` in its card (TICKET-020), reading its key, or else the url's host (`linear.app`), with the url as its tooltip; a click opens it (`open_url`). Its first prompt's `Related` line (RAIL-061) starts with the url: `Related: <url>, <links…>`. Its card's header shows its key after its number (`T-52  ENG-123`, the key in `text_tertiary`).
+- **TICKET-058** Deleting a view (04 VIEW-117) deletes the tickets it holds, each as `Delete ticket` does (TICKET-025), and its confirm says so (04 VIEW-172). Tickets that came out of it stay, keeping `source`, `key` and `url`.
+
+### (b) Dropping tickets into a view, and its brain
+
+- **TICKET-060** A view takes tickets when its `acceptsTickets` is true (04 VIEW-173). A ticket's chip let go with its centre over such a view, other than the one holding it, moves into it through `rails:ticket-to-view { ticketId, viewId, at?: { x, y } }` → the ticket. `at` is the chip's centre in board units, passed on to the page (04 VIEW-175).
+  - From a rail, the ticket leaves it as TICKET-030 says: the rail drops it, keeps a place only if it was done there (RAIL-048, its tooltip `T-41 → “<view>”`), a session still on it is stopped as TICKET-027 stops one, and a rail's one session lets go of it.
+  - From the open board, its `x`, `y` go. From another view, it leaves that view (TICKET-052 numbers it then if it had no number).
+  - It gets `view`, `rail: ""` and `since` now (last in the view's order). Its `tries`, `report`, `reason`, `looked` and `step` go, as TICKET-034 has them go. It keeps everything else: its id, number, status, results, sessions, worktree, `passed`, `key`, `url` and source.
+  - It glides from where it was let go into its place in the view's tray (04 VIEW-168) with the board's glide (420 ms, ease out), or, when the page draws them (`ticketTray: false`), it fades out where it was let go (120 ms) and the page shows it.
+  - Several loose tickets let go together over the view each go in, in the order of their numbers, as TICKET-034 has them go into a rail's queue.
+- **TICKET-061** A `working` ticket can't go into a view: lifted, it gives only a little (TICKET-028), no view lights up, and `rails:ticket-to-view` refuses it with those words (`It’s working. Wait for it, or use Mark done.`). A loose ticket working where it is (TICKET-038) can't go in either.
+- **TICKET-062** `rails:ticket-to-view`'s other errors: `That ticket is gone`, `That view is gone`, `That view doesn’t take tickets`, `A view holds at most 200 tickets`. It does nothing for the view that already holds it. On a server's board it fails with `Rails aren’t on server boards yet` (RAIL-136).
+- **TICKET-063** A ticket dropped into a view is the view's to send on: the page gets it (`ticketdrop`, 04 VIEW-175) and so does its brain, in a view report (04 VIEW-178). What happens to it then is the page's and the brain's: it may stay held, be removed once it's been filed somewhere (`nodus.tickets.remove`), or be dragged out again by the user.
+- **TICKET-064** Whatever a ticket made in a view or held by one does later, its view hears it: its list changes (04 VIEW-167), and its brain gets view reports (04 VIEW-178) when one is dropped in or leaves, and when one it made is done or needs the user, so the brain can take the news back to where it came from, such as moving the Linear issue to In Review with the pull request.
+
+### Not covered yet, for tickets in views
+
+- Tickets in views on a Nodus server's board: `nodus.tickets`' calls, `rails:ticket-to-view` and the tools' `tickets` fail with `Rails aren’t on server boards yet`, a server board's view shows no tray, and none takes tickets (RAIL-136).
+- Needs between held tickets, set by a page or a brain; a held ticket put on a rail by its page or its brain rather than dragged by the user (a session can still `add_tickets`, TICKET-016).
+- Dragging several held tickets out at once, from the tray or a page: one drag takes one ticket.
+- ⌘Z for tickets moved into or out of views.
+- `look_at_board` drawing the tray.
+- A page's drag started by touch or a pen: only the primary mouse or trackpad button hands a drag to the board (04 VIEW-169).
+
 ## Not covered yet
 
 - Rails on a Nodus server's board (spec 18): `New rail` isn't offered there, and the server neither steps rails nor makes ticket worktrees.
