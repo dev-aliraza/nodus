@@ -253,6 +253,13 @@ pub fn put_doc(
 /// resized within bounds (DOC-001, DOC-031).
 pub fn change_doc(board: &mut BoardState, id: &str, patch: &DocPatch) -> Result<BoardDoc, DocError> {
     let doc = board.docs.get_mut(id).ok_or(DocError::Gone)?;
+    patch_doc(doc, patch);
+    Ok(doc.clone())
+}
+
+/// A patch on a doc in hand: its spot rounded, its open size rounded and
+/// kept within DOC-001's bounds, `expanded` left out unless it's open.
+pub fn patch_doc(doc: &mut BoardDoc, patch: &DocPatch) {
     let finite = |v: Option<f64>| v.filter(|n| n.is_finite());
     if let Some(x) = finite(patch.x) {
         doc.x = js::round(x);
@@ -269,7 +276,6 @@ pub fn change_doc(board: &mut BoardState, id: &str, patch: &DocPatch) -> Result<
     if let Some(expanded) = patch.expanded {
         doc.expanded = expanded.then_some(true);
     }
-    Ok(doc.clone())
 }
 
 /// DOC-027: takes docs off a board in hand, with the links and group places

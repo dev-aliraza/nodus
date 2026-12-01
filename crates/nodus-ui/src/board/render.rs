@@ -115,6 +115,9 @@ fn card_glow(angle: f64, opacity: f32, w: f32, h: f32, z: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// DOC-030: how long a doc takes to open in place or fold back.
+pub const DOC_GROW_MS: u64 = 300;
+
 /// How a node's drawn box follows its place (`transition` in board.css).
 enum Motion {
     /// No transition: it jumps.
@@ -170,6 +173,18 @@ impl BoardCanvas {
                 }
             }
             NodeKind::Pad | NodeKind::View { .. } => Motion::None,
+            // DOC-030, DOC-034: opening grows it from its card's box to the
+            // open doc's over 300 ms, its top left staying put, and folding
+            // shrinks it back; it follows the pointer while it's resized.
+            NodeKind::Doc { .. } if self.held.contains_key(&node.id) => Motion::None,
+            NodeKind::Doc { .. }
+                if self
+                    .glides
+                    .get(&node.id)
+                    .is_some_and(|g| (g.to.w, g.to.h) != (node.size.w, node.size.h)) =>
+            {
+                Motion::Size(DOC_GROW_MS)
+            }
             NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } => {
                 if self.moving_section {
                     Motion::None
@@ -488,9 +503,11 @@ impl BoardCanvas {
             }
             NodeKind::Doc { index } => {
                 let doc = &snapshot.docs[*index];
-                let (face, status) = {
+                // DOC-030, DOC-035: open in place unless it's in a pane.
+                let open = doc.is_open() && !self.last_in_modal.contains(&crate::terminal::panes::doc_pane(&doc.id));
+                let (read, status, message) = {
                     let s = self.state.read(cx);
-                    let read = s.docs.read.get(&doc.id);
+                    let read = s.docs.read.get(&doc.id).cloned();
                     let change = s.docs.changes.get(&doc.id);
                     let title = |id: &str| {
                         snapshot
@@ -499,17 +516,21 @@ impl BoardCanvas {
                             .find(|c| c.node.session_id == id)
                             .map(super::layout::card_title)
                     };
-                    (
-                        read.map(|r| r.face.clone()),
-                        super::cards::doc::status_line(read, change, crate::parity::now_ms(cx), title),
-                    )
+                    let now = crate::parity::now_ms(cx);
+                    let status = super::cards::doc::status_line(read.as_deref(), change, now, title);
+                    let message = open
+                        .then(|| super::docs::change_message(&doc.path, change, now, title))
+                        .flatten();
+                    (read, status, message)
                 };
                 renderers.doc(
                     DocNode {
                         node: state,
                         doc,
-                        face,
+                        read,
                         status,
+                        open,
+                        message,
                     },
                     board,
                     window,
