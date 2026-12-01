@@ -10,17 +10,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use nodus_board::BoardError;
-use nodus_board::rails::brain_on_board;
 use nodus_board::rails::order::{self, Tickets};
 use nodus_board::rails::text::{self, TryFailure};
+use nodus_board::rails::{Retry, brain_on_board, loose};
 use nodus_domain::{
-    BoardRail, BoardTicket, PauseWhy, RailMode, RailProcessor, SessionStatus, TicketReport, TicketWorktree,
+    BoardRail, BoardTicket, PauseWhy, RailMode, RailProcessor, SessionCard, SessionStatus, TicketReport, TicketWorktree,
 };
 
 use super::limits::RATE_LIMIT;
 use super::{Signal, TurnError};
-use crate::Nodus;
 use crate::wiring::CoreLauncher;
+use crate::{CommandResult, Delivery, Nodus};
 
 /// RAIL-083: the errors that say the account itself stopped working: the
 /// ticket needs the user at once, and isn't retried.
@@ -57,10 +57,13 @@ impl TurnError {
 /// RAIL-064, RAIL-080, RAIL-083, RAIL-090, RAIL-137: how a ticket's turn went, from
 /// the error it ended on (RAIL-085), whether its process still runs, and
 /// its report from that turn. A dropped session's ticket, with no report
-/// to give, is done by a turn that ended well.
+/// to give, is done by a turn that ended well. A loose ticket's session
+/// works for no rail, so the usage limit pauses none: it needs the user,
+/// as an account's error does (TICKET-037).
 fn outcome(ticket: &BoardTicket, failure: Option<&TurnError>, live: bool) -> Outcome {
     match failure {
         Some(failure) if ACCOUNT_ERRORS.contains(&failure.error.as_str()) => Outcome::NeedsYou(failure.said()),
+        Some(failure) if failure.error == RATE_LIMIT && ticket.is_loose() => Outcome::NeedsYou(failure.said()),
         Some(failure) if failure.error == RATE_LIMIT => Outcome::Limit,
         Some(failure) => Outcome::Failed(TryFailure::Error(failure.said())),
         None if !live && ticket.report.is_none() => Outcome::Failed(TryFailure::Stopped),
@@ -102,18 +105,24 @@ impl Nodus {
         self.send_brain_reports(project_id).await;
     }
 
-    /// The ticket a session works on now: while it's that ticket's latest
-    /// session, and the ticket takes a place on its rail (working, or its
-    /// session waiting for the user mid-turn).
-    fn working_ticket(&self, project_id: &str, session_id: &str) -> Option<BoardTicket> {
-        let (project, ticket) = self.inner.board.ticket_of_session(session_id)?;
-        (project == project_id && ticket.latest_session() == Some(session_id) && order::takes_a_place(&ticket))
-            .then_some(ticket)
+    /// The ticket a session's turn worked on (RAIL-068), while the session
+    /// still works on it: it's the ticket's latest session, and the ticket
+    /// takes a place on its rail (working, or its session waiting for the
+    /// user mid-turn), or, loose, its ▶ started that session and it's
+    /// mid-try (TICKET-037).
+    fn working_ticket(&self, project_id: &str, session_id: &str, ticket_id: &str) -> Option<BoardTicket> {
+        let ticket = self.inner.board.ticket(project_id, ticket_id)?;
+        let at_work = self
+            .inner
+            .store
+            .read(|state| state.board(project_id).is_some_and(|b| loose::at_work(b, &ticket)));
+        (ticket.latest_session() == Some(session_id) && at_work).then_some(ticket)
     }
 
-    /// RAIL-062, RAIL-064: what a ticket's session did.
+    /// RAIL-062, RAIL-064: what a ticket's session did, for the ticket its
+    /// turn worked on then.
     async fn on_signal(&self, project_id: &str, signal: &Signal) {
-        let Some(ticket) = self.working_ticket(project_id, &signal.session_id) else {
+        let Some(ticket) = self.working_ticket(project_id, &signal.session_id, &signal.ticket) else {
             return;
         };
         let board = &self.inner.board;
@@ -148,6 +157,7 @@ impl Nodus {
                         summary: board.last_words(session_id).unwrap_or_default(),
                         checks: Vec::new(),
                         prs: Vec::new(),
+                        send_to: None,
                     };
                     board.set_ticket_report(project_id, &ticket.id, report);
                 }
@@ -186,11 +196,7 @@ impl Nodus {
             return;
         }
         if let Some(retry) = board.retry_after_failure(project_id, &ticket.id, failure) {
-            if let Err(err) = self
-                .sessions()
-                .deliver(project_id, &retry.session_id, &retry.prompt)
-                .await
-            {
+            if let Err(err) = self.hand_over(project_id, &retry).await {
                 let why = format!("Couldn’t start its session: {}", err.message());
                 board.ticket_needs_you(project_id, &ticket.id, &why);
             }
@@ -212,7 +218,7 @@ impl Nodus {
             };
             b.tickets
                 .values()
-                .filter(|t| order::takes_a_place(t))
+                .filter(|t| loose::at_work(b, t))
                 .filter_map(|t| {
                     let session = t.latest_session()?;
                     let limited = b
@@ -275,9 +281,9 @@ impl Nodus {
 
     /// RAIL-068: a ready ticket on a `session` rail, worked in the rail's
     /// one session, which takes them in turn (one at a time, whatever the
-    /// pace): delivered into it (16 QUEUE-013), or a new one started on it
-    /// when the rail has none on the board. It's `working` first, so it
-    /// never starts twice.
+    /// pace): handed over to it, or a new one started on it when the rail
+    /// has none on the board. It's `working` first, so it never starts
+    /// twice.
     async fn start_in_one_session(&self, project_id: &str, ticket: &BoardTicket) {
         let board = &self.inner.board;
         let Some(ticket) = board.claim_ticket(project_id, &ticket.id) else {
@@ -291,11 +297,7 @@ impl Nodus {
         let launcher = CoreLauncher(Arc::downgrade(&self.inner));
         match board.start_in_one_session(project_id, &ticket.id, &launcher).await {
             Ok(Some(next)) => {
-                if let Err(err) = self
-                    .sessions()
-                    .deliver(project_id, &next.session_id, &next.prompt)
-                    .await
-                {
+                if let Err(err) = self.hand_over(project_id, &next).await {
                     let why = format!("Couldn’t start its session: {}", err.message());
                     board.ticket_needs_you(project_id, &ticket.id, &why);
                 }
@@ -318,13 +320,26 @@ impl Nodus {
         if let Some(step) = ticket.step.clone() {
             return self.deliver_step(project_id, &ticket, &step).await;
         }
-        let Ok(project) = self.inner.store.read(|state| state.project(project_id).cloned()) else {
-            return;
-        };
+        if let Err(why) = self.work_fresh(project_id, &ticket).await {
+            tracing::warn!("[rails] {} couldn't start: {why}", ticket.label());
+        }
+    }
+
+    /// RAIL-060, RAIL-070…RAIL-075: a claimed ticket's own session: its
+    /// worktree first (one it has already, from an earlier rail or try, it
+    /// keeps), then the session on its first prompt. One that can't start
+    /// leaves the ticket needing the user, with why.
+    async fn work_fresh(&self, project_id: &str, ticket: &BoardTicket) -> Result<SessionCard, String> {
+        let board = &self.inner.board;
+        let project = self
+            .inner
+            .store
+            .read(|state| state.project(project_id).cloned())
+            .map_err(|err| err.to_string())?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut start = None;
         if ticket.worktree.is_none() {
-            match self.inner.ticket_worktree(&project, &ticket, &session_id).await {
+            match self.inner.ticket_worktree(&project, ticket, &session_id).await {
                 Ok(Some((worktree, from))) => {
                     board.set_ticket_worktree(project_id, &ticket.id, &worktree);
                     start = Some(from);
@@ -332,18 +347,42 @@ impl Nodus {
                 Ok(None) => {}
                 Err(why) => {
                     board.ticket_needs_you(project_id, &ticket.id, &why);
-                    return;
+                    return Err(why);
                 }
             }
         }
         self.env().await;
         let launcher = CoreLauncher(Arc::downgrade(&self.inner));
-        if let Err(err) = board
+        board
             .start_ticket(project_id, &ticket.id, &session_id, start.as_deref(), &launcher)
             .await
-        {
-            tracing::warn!(%err, "[rails] {} couldn't start", ticket.label());
+            .map_err(|err| format!("Couldn’t start its session: {err}"))
+    }
+
+    /// TICKET-036: a loose ticket's ▶: it works where it is, in a session
+    /// of its own beside it, as a fresh rail would start it (RAIL-060,
+    /// RAIL-070), told to report with `finish_ticket`. It waits for the
+    /// step under way, and is `working` before its session starts. One
+    /// that can't start needs the user, and says why.
+    pub(crate) async fn start_here(&self, project_id: &str, ticket_id: &str) -> Result<SessionCard, BoardError> {
+        let _step = self.inner.rails.step.lock().await;
+        let ticket = self.inner.board.claim_here(project_id, ticket_id)?;
+        self.work_fresh(project_id, &ticket).await.map_err(BoardError::Invalid)
+    }
+
+    /// RAIL-068: a ticket's prompt (its first, or a retry's) delivered into
+    /// its session (16 QUEUE-013). A session between turns works on the
+    /// ticket from now. One mid-turn has it queued, and works on it once
+    /// the turn it starts begins (`Inner::rail_turn_started`), so the turn
+    /// under way keeps reporting on its own ticket.
+    pub(super) async fn hand_over(&self, project_id: &str, retry: &Retry) -> CommandResult<Delivery> {
+        let sessions = self.sessions();
+        if !sessions.busy(&retry.session_id) {
+            self.inner
+                .board
+                .hand_ticket_to(project_id, &retry.session_id, &retry.ticket_id);
         }
+        sessions.deliver(project_id, &retry.session_id, &retry.prompt).await
     }
 
     /// RAIL-137: a dropped session's step, delivered into it when its
@@ -426,10 +465,7 @@ impl Nodus {
         let _step = self.inner.rails.step.lock().await;
         let retry = self.inner.board.retry_ticket(project_id, ticket_id, note)?;
         if let Some(retry) = retry
-            && let Err(err) = self
-                .sessions()
-                .deliver(project_id, &retry.session_id, &retry.prompt)
-                .await
+            && let Err(err) = self.hand_over(project_id, &retry).await
         {
             let why = format!("Couldn’t start its session: {}", err.message());
             self.inner.board.ticket_needs_you(project_id, ticket_id, &why);
@@ -485,6 +521,7 @@ mod tests {
                 })
                 .collect(),
             prs: Vec::new(),
+            send_to: None,
         }
     }
 
@@ -548,6 +585,12 @@ mod tests {
         assert_eq!(outcome(&t, Some(&limit), true), Outcome::Limit);
         t.report = Some(report(true, &[]));
         assert_eq!(outcome(&t, Some(&limit), false), Outcome::Limit);
+        // TICKET-037: a loose ticket's pauses no rail: it needs the user.
+        t.rail = String::new();
+        assert_eq!(
+            outcome(&t, Some(&limit), true),
+            Outcome::NeedsYou("You've hit your limit · resets 2pm".into())
+        );
     }
 
     #[test]

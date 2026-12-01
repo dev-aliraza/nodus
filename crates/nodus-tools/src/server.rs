@@ -121,6 +121,14 @@ pub trait BoardToolHandlers: Send + Sync {
     fn reply_to_comment(&self, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
         Err(ONLY_FOR_DOC_CLAUDE.into())
     }
+    /// DOC-130: `create_doc`.
+    fn create_doc(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(nodus_board::docs::NOT_ON_SERVERS.into())
+    }
+    /// DOC-132: `open_doc`.
+    fn open_doc(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(nodus_board::docs::NOT_ON_SERVERS.into())
+    }
     /// Every project, saying which one `own` is.
     fn list_projects(&self, own: &str) -> Result<Value, ToolError>;
     /// Adds a folder as a project, making the folder if it isn't there.
@@ -170,6 +178,10 @@ pub trait BoardToolHandlers: Send + Sync {
     fn update_drawing(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError>;
     /// Takes shapes and links off the board.
     fn erase_from_board(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError>;
+    /// FRAME-041: `create_frame`, a frame round things or an empty one.
+    fn create_frame(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err("Frames can’t be made on this board".into())
+    }
 }
 
 impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
@@ -222,6 +234,12 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
     }
     fn reply_to_comment(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         (**self).reply_to_comment(self_id, args)
+    }
+    fn create_doc(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).create_doc(project_id, self_id, args)
+    }
+    fn open_doc(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).open_doc(project_id, self_id, args)
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         (**self).list_projects(own)
@@ -292,6 +310,9 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
     }
     fn erase_from_board(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         (**self).erase_from_board(project_id, self_id, args)
+    }
+    fn create_frame(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).create_frame(project_id, self_id, args)
     }
 }
 
@@ -505,6 +526,11 @@ impl<H: BoardToolHandlers> McpServer<H> {
             // RAIL-131, RAIL-132: rails on this session's own board.
             "list_rails" => handlers.list_rails(&project_id),
             "add_tickets" => handlers.add_tickets(&project_id, session_id, args),
+            // DOC-130, DOC-132: docs on this session's own board.
+            "create_doc" => handlers.create_doc(&project_id, session_id, args),
+            "open_doc" => handlers.open_doc(&project_id, session_id, args),
+            // FRAME-041: frames on this session's own board.
+            "create_frame" => handlers.create_frame(&project_id, session_id, args),
             // RAIL-133
             "finish_ticket" => {
                 if !handlers.is_ticket_session(session_id) {

@@ -11,14 +11,21 @@ use nodus_board::shapes::{place_at, place_beside};
 use nodus_domain::{BoardLink, BoardShape, LinkRoute, Rect};
 
 use super::*;
+use crate::board::cards::anim;
 use crate::board::scene::NodeKind;
 use crate::board::shapes::default_size;
+use crate::components::tween::{Mix as _, transition};
+use crate::theme::tokens::DUR_MED;
 
 /// How far out from a side its dot sits, its radius, and how near a press
 /// must come to take it, in screen px.
 const DOT_OUT_PX: f64 = 14.0;
 const DOT_R_PX: f32 = 5.0;
 const DOT_HIT_PX: f64 = 11.0;
+/// How much bigger the dot under the pointer is, in screen px.
+const DOT_HOT_GROW_PX: f32 = 2.5;
+/// A dot's opacity while the pointer isn't on it; the one it's on is full.
+const DOT_REST_ALPHA: f32 = 0.45;
 /// How far from a thing the pointer can go and keep its dots, in screen px.
 const HOVER_PAD_PX: f64 = 34.0;
 /// A thing shows no dots while it's narrower or shorter than this on screen.
@@ -50,11 +57,26 @@ pub(crate) struct ShapeMenu {
 
 /// What the dots and the preview paint this frame, in board units.
 pub(crate) struct EdgePaint {
-    /// Each dot's middle, and whether it's the one under the pointer.
-    pub dots: Vec<(Pt, bool)>,
+    pub dots: Vec<EdgeDot>,
     /// Where a new shape would go, and the line to it.
     pub preview: Option<(ShapeKind, Rect, Vec<Point>)>,
 }
+
+/// A dot as it's painted this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EdgeDot {
+    /// Its middle, in board units.
+    pub at: Pt,
+    /// How far it has risen to the one under the pointer: 0 at rest, 1 on it.
+    pub hot: f32,
+    /// How far its thing's dots have faded in: 0 gone, 1 shown.
+    pub shown: f32,
+}
+
+/// The things whose dots show or are still fading out, each with its box
+/// as it last was, where a thing no longer on the board fades out.
+#[derive(Default)]
+struct EdgeFades(Vec<(String, Rect)>);
 
 /// A side as the arrow keys name it.
 pub(crate) fn side_for_key(key: &str) -> Option<Side> {
@@ -148,12 +170,17 @@ impl BoardCanvas {
     }
 
     /// Frames, tiles and goals show no dots; nor do rails, whose ports
-    /// draw their links (RAIL-024).
+    /// draw their links (RAIL-024), nor loose tickets, which links don't
+    /// hold yet (TICKET-030).
     fn has_no_dots(&self, id: &str) -> bool {
         self.node(id).is_some_and(|n| {
             matches!(
                 n.kind,
-                NodeKind::Section { .. } | NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Rail { .. }
+                NodeKind::Section { .. }
+                    | NodeKind::Tile { .. }
+                    | NodeKind::Goal { .. }
+                    | NodeKind::Rail { .. }
+                    | NodeKind::Ticket { .. }
             )
         })
     }
@@ -315,17 +342,57 @@ impl BoardCanvas {
         Some((id, like.kind, rect))
     }
 
-    /// The dots and the preview to paint this frame.
-    pub(crate) fn edge_paint(&self) -> EdgePaint {
-        let dots = self
-            .edge_dots()
-            .map(|(_, r)| {
-                Side::ALL
-                    .into_iter()
-                    .map(|s| (self.dot_at(r, s), self.overlays.ink.edge_dot == Some(s)))
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// The dots and the preview to paint this frame. A thing's dots fade in
+    /// as they come and out as they go, following it while it moves, and
+    /// the dot under the pointer glides up to its full size and opacity.
+    pub(crate) fn edge_paint(&self, window: &mut Window, cx: &mut App) -> EdgePaint {
+        let live = self.edge_dots();
+        let fades = window.use_keyed_state("edge-dots", cx, |_, _| EdgeFades::default());
+        let things = fades.update(cx, |f, _| {
+            if let Some((id, r)) = &live {
+                f.0.retain(|(i, _)| i != id);
+                f.0.push((id.clone(), *r));
+            }
+            f.0.clone()
+        });
+        let mut dots = Vec::new();
+        let mut gone = Vec::new();
+        for (id, last) in things {
+            let on = live.as_ref().is_some_and(|(l, _)| *l == id);
+            let shown = enter(window, cx, anim::key(&id, "edge-dots-in"), DUR_MED, motion::ease_out)
+                * transition(
+                    window,
+                    cx,
+                    anim::key(&id, "edge-dots-out"),
+                    if on { 1.0f32 } else { 0.0 },
+                    DUR_MED,
+                    motion::ease_out,
+                );
+            if !on && shown <= 0.0 {
+                gone.push(id);
+                continue;
+            }
+            let r = self.attach_rect(&id).unwrap_or(last);
+            for (i, side) in Side::ALL.into_iter().enumerate() {
+                let hot = on && self.overlays.ink.edge_dot == Some(side);
+                let hot = transition(
+                    window,
+                    cx,
+                    anim::key_n(&id, "edge-dot-hot", i),
+                    if hot { 1.0f32 } else { 0.0 },
+                    DUR_FAST,
+                    motion::ease_out,
+                );
+                dots.push(EdgeDot {
+                    at: self.dot_at(r, side),
+                    hot,
+                    shown,
+                });
+            }
+        }
+        if !gone.is_empty() {
+            fades.update(cx, |f, _| f.0.retain(|(id, _)| !gone.contains(id)));
+        }
         let preview = self.edge_preview().and_then(|(from, kind, rect)| {
             let src = self.attach_rect(&from)?;
             let line = route_as(LinkRoute::Curved, End::Node(src), End::Node(rect));
@@ -512,17 +579,33 @@ pub(crate) fn paint_edges(
         dashed(line, window);
         let _ = zoom;
     }
-    for &(p, hot) in &edges.dots {
-        let c = at(p);
-        let r = px(if hot { DOT_R_PX + 2.5 } else { DOT_R_PX });
-        let b = Bounds::new(point(c.x - r, c.y - r), gpui::size(r * 2.0, r * 2.0));
-        window.paint_quad(gpui::fill(b, accent).corner_radii(r));
-        if !hot {
-            let inner = r - px(1.5);
-            let b = Bounds::new(point(c.x - inner, c.y - inner), gpui::size(inner * 2.0, inner * 2.0));
-            window.paint_quad(gpui::fill(b, fill).corner_radii(inner));
+    for d in &edges.dots {
+        let (r, ring, inside) = dot_look(d, accent, fill);
+        if ring.a <= 0.0 {
+            continue;
         }
+        let c = at(d.at);
+        let r = px(r);
+        let b = Bounds::new(point(c.x - r, c.y - r), gpui::size(r * 2.0, r * 2.0));
+        window.paint_quad(
+            gpui::fill(b, inside)
+                .corner_radii(r)
+                .border_widths(px(1.5))
+                .border_color(ring),
+        );
     }
+}
+
+/// A dot's radius in px, its ring's colour and its inside's: a ring at
+/// rest, filling with the accent as it grows to the one under the pointer,
+/// faint until then, and fading with its thing's dots.
+fn dot_look(d: &EdgeDot, accent: Rgba, fill: Rgba) -> (f32, Rgba, Rgba) {
+    let alpha = DOT_REST_ALPHA.mix(1.0, d.hot) * d.shown;
+    let mut ring = accent;
+    ring.a *= alpha;
+    let mut inside = fill.mix(accent, d.hot);
+    inside.a *= alpha;
+    (DOT_R_PX + DOT_HOT_GROW_PX * d.hot, ring, inside)
 }
 
 #[cfg(test)]
@@ -540,5 +623,64 @@ mod tests {
     fn sizes_the_menu_for_two_rows_of_three() {
         let (w, h) = menu_size();
         assert_eq!((w, h), (104.0, 90.0));
+    }
+
+    const ACCENT: Rgba = Rgba {
+        r: 0.2,
+        g: 0.4,
+        b: 1.0,
+        a: 1.0,
+    };
+    const FILL: Rgba = Rgba {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    const REST: EdgeDot = EdgeDot {
+        at: [0.0, 0.0],
+        hot: 0.0,
+        shown: 1.0,
+    };
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn dots_rest_faint_and_the_one_under_the_pointer_is_full() {
+        let (r, ring, inside) = dot_look(&REST, ACCENT, FILL);
+        assert_eq!(r, DOT_R_PX);
+        assert!(near(ring.a, DOT_REST_ALPHA) && DOT_REST_ALPHA < 1.0);
+        assert!(near(inside.r, FILL.r) && near(inside.a, DOT_REST_ALPHA));
+
+        let (r, ring, inside) = dot_look(&EdgeDot { hot: 1.0, ..REST }, ACCENT, FILL);
+        assert_eq!(r, DOT_R_PX + DOT_HOT_GROW_PX);
+        assert!(near(ring.a, 1.0));
+        assert!(near(inside.r, ACCENT.r) && near(inside.g, ACCENT.g) && near(inside.a, 1.0));
+    }
+
+    #[test]
+    fn a_dot_rising_sits_between_rest_and_full() {
+        let (r, ring, inside) = dot_look(&EdgeDot { hot: 0.5, ..REST }, ACCENT, FILL);
+        assert!(r > DOT_R_PX && r < DOT_R_PX + DOT_HOT_GROW_PX);
+        assert!(ring.a > DOT_REST_ALPHA && ring.a < 1.0);
+        assert!(inside.r < FILL.r && inside.r > ACCENT.r);
+    }
+
+    #[test]
+    fn dots_fade_with_their_thing() {
+        let (_, ring, inside) = dot_look(&EdgeDot { shown: 0.0, ..REST }, ACCENT, FILL);
+        assert_eq!((ring.a, inside.a), (0.0, 0.0));
+        let (_, ring, _) = dot_look(
+            &EdgeDot {
+                hot: 1.0,
+                shown: 0.5,
+                ..REST
+            },
+            ACCENT,
+            FILL,
+        );
+        assert!(near(ring.a, 0.5));
     }
 }
