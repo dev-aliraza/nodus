@@ -80,6 +80,12 @@ impl BoardDoc {
         }
     }
 
+    /// How many comment threads it has (DOC-110, DOC-134), as `comments`
+    /// holds them.
+    pub fn comment_count(&self) -> usize {
+        self.extra.get("comments").and_then(Value::as_array).map_or(0, Vec::len)
+    }
+
     /// DOC-030: it's open in place.
     pub fn is_open(&self) -> bool {
         self.expanded == Some(true)
@@ -132,6 +138,29 @@ impl DocFile {
     pub fn readable(&self) -> bool {
         self.exists && !self.too_large && !self.not_text
     }
+}
+
+/// The text the editor holds for a file's (DOC-040): `\n` between lines,
+/// whatever the file has, and without the file's final line break, which
+/// a save puts back (DOC-052).
+pub fn editor_text(file_text: &str) -> String {
+    let text = file_text.replace("\r\n", "\n");
+    match text.strip_suffix('\n') {
+        Some(body) => body.to_owned(),
+        None => text,
+    }
+}
+
+/// DOC-052: the editor's text as the file is written: with the line endings
+/// the file had (CRLF when its first line break was) and a final line break
+/// as it had one. A new file (`was` none) ends with one.
+pub fn file_text(text: &str, was: Option<&str>) -> String {
+    let crlf = was.is_some_and(|w| w.find('\n').is_some_and(|at| w[..at].ends_with('\r')));
+    let mut out = text.to_owned();
+    if was.is_none_or(|w| w.ends_with('\n')) {
+        out.push('\n');
+    }
+    if crlf { out.replace('\n', "\r\n") } else { out }
 }
 
 /// Who changed a doc's file on disk (DOC-053), as `ev:doc-file`'s `by`
@@ -541,6 +570,22 @@ mod tests {
             mtime: 1.0,
             exists: true,
             ..DocFile::default()
+        }
+    }
+
+    #[test]
+    fn doc_052_writes_the_editors_text_as_the_file_had_it() {
+        assert_eq!(editor_text("# A\nb\n"), "# A\nb");
+        assert_eq!(editor_text("# A\r\nb\r\n\r\n"), "# A\nb\n");
+        assert_eq!(editor_text("no break"), "no break");
+        // Its line endings and final break come back.
+        assert_eq!(file_text("# A\nb!", Some("# A\nb\n")), "# A\nb!\n");
+        assert_eq!(file_text("# A\nb!", Some("# A\r\nb\r\n")), "# A\r\nb!\r\n");
+        assert_eq!(file_text("a\nb", Some("a\nb")), "a\nb", "no final break, none added");
+        assert_eq!(file_text("a\nb", None), "a\nb\n", "a new file ends with one");
+        // Round trip, blank lines at the end kept.
+        for was in ["# A\n\nb\n\n", "x\r\ny\r\n", "", "\n"] {
+            assert_eq!(file_text(&editor_text(was), Some(was)), was);
         }
     }
 

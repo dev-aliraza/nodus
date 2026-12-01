@@ -32,7 +32,10 @@
 //!                                                  middle without x, y), or its card shown
 //!                                                  when the file has one: {docId, card, x, y}
 //! {"cmd":"node","id":"…"}                        a node's box in the window as placed now
-//!                                                  (points): {x, y, w, h, z, open}
+//!                                                  (points): {x, y, w, h, z, open, selected}
+//! {"cmd":"doc-editor","id":"…"}                  a doc's editor as last drawn: {text, sel,
+//!                                                  rows: [{start, end, marks, x, y, w, h}], save,
+//!                                                  message, focused, raw}
 //! {"cmd":"pick","label":"Restore to board"}       the open context menu's row or tile, chosen
 //! {"cmd":"wait","ms":300}
 //! {"cmd":"idle"}                                    until the window stops drawing
@@ -615,9 +618,61 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     .as_ref()
                     .and_then(|b| b.docs.iter().find(|d| d.id == id))
                     .map(nodus_domain::BoardDoc::is_open);
-                Some(json!({ "x": x, "y": y, "w": w, "h": h, "z": z, "open": open }))
+                let selected = canvas.node(&id).is_some_and(|n| n.selected);
+                Some(json!({ "x": x, "y": y, "w": w, "h": h, "z": z, "open": open, "selected": selected }))
             })
             .ok_or_else(|| format!("no node {id}"))
+        }
+        // A doc's editor as last drawn (spec 24): its text, selection, the
+        // rows of its lines on screen, what its title bar and message line
+        // say, whether it has the keyboard and shows the raw markdown.
+        "doc-editor" => {
+            let id = command
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("doc-editor needs an id")?
+                .to_owned();
+            with_window(cx, move |window, cx| {
+                let editor = crate::doc_editor::find(&id, cx).ok_or_else(|| format!("no editor for {id}"))?;
+                let e = editor.read(cx);
+                let rows: Vec<Value> = e
+                    .rows()
+                    .into_iter()
+                    .map(|(range, b, marks)| {
+                        json!({
+                            "start": range.start, "end": range.end, "marks": marks,
+                            "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+                            "w": f32::from(b.size.width), "h": f32::from(b.size.height),
+                        })
+                    })
+                    .collect();
+                let sel = e.selection();
+                // The message line: the editor's own news, else who changed the file.
+                let message = e.message().or_else(|| {
+                    let state = window::main_shell(cx)?.read(cx).state.clone();
+                    let s = state.read(cx);
+                    let board = s.board.as_ref()?;
+                    let doc = board.docs.iter().find(|d| d.id == id)?;
+                    let title = |sid: &str| {
+                        board
+                            .cards
+                            .iter()
+                            .find(|c| c.node.session_id == sid)
+                            .map(crate::board::layout::card_title)
+                    };
+                    let now = crate::parity::now_ms(cx);
+                    crate::board::docs::change_message(&doc.path, s.docs.changes.get(&id), now, title)
+                });
+                Ok(json!({
+                    "text": e.text(),
+                    "sel": [sel.start, sel.end],
+                    "rows": rows,
+                    "save": e.save_state().map(|s| s.label()),
+                    "message": message,
+                    "focused": e.focus.is_focused(window),
+                    "raw": crate::doc_editor::shows_raw(&id, cx),
+                }))
+            })?
         }
         // The open context menu's row or tile with this label, chosen as a click
         // chooses it (closes, then runs); the labels when there's none.

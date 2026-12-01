@@ -1204,13 +1204,10 @@ mod tests {
             status,
         };
         let root = Path::new("/repo");
-        assert_eq!(
-            dragged_file(root, &row("docs/work/plan.md", GitFileStatus::Untracked)),
-            Some(DraggedFile {
-                abs: "/repo/docs/work/plan.md".into(),
-                name: "plan.md".into(),
-            })
-        );
+        let plan = dragged_file(root, &row("docs/work/plan.md", GitFileStatus::Untracked)).unwrap();
+        // As a path: on Windows the join puts a `\` after the root.
+        assert_eq!(Path::new(&plan.abs), Path::new("/repo/docs/work/plan.md"));
+        assert_eq!(&*plan.name, "plan.md");
         assert!(dragged_file(root, &row("README.markdown", GitFileStatus::Modified)).is_some());
         assert_eq!(dragged_file(root, &row("docs/old.md", GitFileStatus::Deleted)), None);
         assert_eq!(dragged_file(root, &row("notes.txt", GitFileStatus::Added)), None);
