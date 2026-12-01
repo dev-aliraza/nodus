@@ -2,6 +2,19 @@
 
 How Nodus is built, signed and released so it installs and runs like 0.9.4 on macOS (arm64, x64) and Windows (x64, arm64), and so every installed copy (macOS 0.6.0+, Windows 0.9.0+) takes the update through its own updater. The behaviors are spec 06 (`docs/specs/06-updater-release.md`, REL-001…REL-047, and its HANDOFF CONTRACT); the decisions are D5 and D9–D12 (`docs/specs/README.md`).
 
+## Linux desktop
+
+The **Linux desktop packages** workflow builds both `Nodus-linux-x64.deb` and `Nodus-linux-arm64.deb` on native Ubuntu 24.04 runners. Run it manually for downloadable workflow artifacts. **Packages** also calls it on pull requests and pushes to main, and **Release** calls it for rehearsals and publication. Each runner installs its package with APT, validates the desktop entry and icon, and runs the desktop smoke test against `/usr/bin/nodus`.
+
+To package a native build locally on Ubuntu 24.04, install the Linux desktop build dependencies and `dpkg-dev`, then run:
+
+```sh
+NODUS_PACKAGED=1 CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release -p nodus
+packaging/linux/package.sh target/release/nodus
+```
+
+The package in `dist/` uses the workspace version. Its runtime library dependencies are derived from the binary with `dpkg-shlibdeps`.
+
 ## What each piece does
 
 - **`packaging/macos/bundle.sh <arm64|x64> [--no-build]`** builds `nodus` with `NODUS_PACKAGED=1` and `MACOSX_DEPLOYMENT_TARGET=13.0` for one target, and lays out `dist/mac-<arch>/Nodus.app`: `Contents/MacOS/Nodus` (the app, and the session host as `Nodus host`), `Info.plist` from the template (version = the workspace version, copyright year = the build year), `PkgInfo`, `Resources/icon.icns`. It checks the binary is thin and `minos 13.0`, then signs it with the hardened runtime and `entitlements.plist`: with `NODUS_SIGN_IDENTITY` (the release sets `Developer ID Application`, found in the throwaway keychain) and a timestamp, otherwise ad-hoc. It checks the signing identifier is `dev.saleem.nodus` (so the designated requirement is 0.9.4's, REL-046). With an identity and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` all set it notarizes (`notarytool submit --wait`, the status must be `Accepted`, else the log is printed), staples and validates. Secret values are never printed.
@@ -17,13 +30,13 @@ How Nodus is built, signed and released so it installs and runs like 0.9.4 on ma
 - **`packaging/server/signing-key.pub.pem`**: the release's ed25519 public key, which the server binary builds in (`include_str!`) and checks its updates against (SRV-200). Until the key is made it's a placeholder comment, and a server refuses to update (`This build has no signing key yet…`). `install-server.sh` holds the same key between its `SIGNING KEY` markers; a test in `nodus-server` (`update.rs`) fails when the two differ.
 - **`packaging/server/sign.sh <file>…`** writes each file's `.sig` (ed25519 over the whole file, with `openssl pkeyutl -rawin`) and `.sha256`, with the private key in `NODUS_SERVER_SIGNING_KEY`. It refuses when that's unset, isn't ed25519, or isn't the key written into `install-server.sh` and `signing-key.pub.pem`.
 - **`scripts/server-signing-key.sh [--backup <file>] [--rotate]`**, run once by hand: makes the ed25519 keypair, sets the repo secret `NODUS_SERVER_SIGNING_KEY` with `gh secret set`, writes the public key into `signing-key.pub.pem` and `install-server.sh` and prints it. Refuses to replace an existing key without `--rotate`, since installed servers trust it.
-- **`.github/workflows/package.yml`** (pull requests and pushes to main touching the Rust app or packaging): macOS builds both bundles and DMGs ad-hoc, gates both, smoke-tests the swapped-in copy directly and with `--open`; Windows builds both installers, runs the install check, the handoff gate from the real 0.9.4 x64 installer, and the smoke test. Artifacts: `mac` (DMGs, screenshots) and `windows` (installers, screenshots).
+- **`.github/workflows/package.yml`** (pull requests and pushes to main touching the Rust app or packaging): macOS builds both bundles and DMGs ad-hoc, gates both, smoke-tests the swapped-in copy directly and with `--open`; Windows builds both installers, runs the install check, the handoff gate from the real 0.9.4 x64 installer, and the smoke test. Linux installs and tests the desktop packages on both architectures. Artifacts include `mac`, `windows`, `linux-desktop-x64`, and `linux-desktop-arm64`.
 - **`.github/workflows/release.yml`**: how to cut a release is in `docs/how-it-works.md` (Releasing). Its secrets, by name: `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`; it refuses to run without them. Beside the app, `server` builds the Linux server on `ubuntu-22.04` and `ubuntu-22.04-arm`, `server-sign` signs both archives and `install-server.sh` with `NODUS_SERVER_SIGNING_KEY`, and `publish-server` adds the nine files to the published release. None of the app's jobs waits on them, so a failure there leaves the app's release as it was, without the server's files.
 
 ## Where it differs from 0.9.4's packaging
 
 - Triggered by hand, not by `v*` tags (REL-002).
-- The release is created as a draft and published only once all four assets are uploaded with their digests (REL-013/REL-014 published first): installed copies never see a release without their asset.
+- The release is created as a draft and published only once all six desktop assets are uploaded with their digests (REL-013/REL-014 published first): installed copies never see a release without their asset.
 - No JIT or unsigned-executable-memory entitlements (V8 only; WKWebView runs pages in WebKit's own process).
 - Info.plist drops `LSEnvironment` (Electron's allocator workaround), `NSPrincipalClass`, `NSMainNibFile`, `ElectronAsarIntegrity`, the `DT*` keys and `app-update.yml`; adds `CFBundleDevelopmentRegion` `en` (no `.lproj` folders).
 - The NSIS plugins and makensis aren't vendored as binaries: they're electron-builder-binaries' pinned archives (the exact files 0.9.4 was built with), checked by SHA-256, so no third-party DLLs of mixed licences (StdUtils and nsis7z are LGPL) sit in the repo. Same for dmgbuild.

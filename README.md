@@ -21,7 +21,7 @@ See which ones need you, give Claude goals, and start new sessions from what the
 <a href="https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-arm64.dmg"><strong>Download for Mac</strong></a> ·
 <a href="https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-x64.dmg">Intel</a> ·
 <a href="https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-Setup-x64.exe"><strong>Windows</strong></a> ·
-<a href="#linux-desktop"><strong>Linux (build from source)</strong></a> ·
+<a href="#linux-desktop"><strong>Linux (.deb)</strong></a> ·
 <a href="https://saleem-hadad.github.io/nodus/">Website</a>
 </p>
 
@@ -29,7 +29,7 @@ See which ones need you, give Claude goals, and start new sessions from what the
 
 ## 🚀 Get started
 
-1. Download Nodus for [Apple Silicon](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-arm64.dmg) or [Intel](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-x64.dmg) and drag it into Applications. On Windows, run the installer for [x64](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-Setup-x64.exe) or [Arm](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-Setup-arm64.exe). On Linux, [build and launch the desktop app](#linux-desktop).
+1. Download Nodus for [Apple Silicon](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-arm64.dmg) or [Intel](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-x64.dmg) and drag it into Applications. On Windows, run the installer for [x64](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-Setup-x64.exe) or [Arm](https://github.com/saleem-hadad/nodus/releases/latest/download/Nodus-Setup-arm64.exe). On Linux, [install the desktop package](#linux-desktop).
 2. Click **New Project** and pick a repo.
 3. In the board’s prompt bar, click the provider name and select **Claude Code** or **OpenAI Codex**. Press **N** to open a card, or type a prompt in the bar to start it with a message.
 
@@ -63,7 +63,14 @@ Local sessions and automations have network access by default, subject to the pr
 
 The visual board runs on X11, including XWayland on Wayland desktops. GPUI draws the board using your graphics driver, and WebKitGTK runs embedded views.
 
-On Ubuntu 24.04 or Pop!_OS 24.04, install [Rust with rustup](https://rustup.rs) and the build dependencies. Run these commands from the repository root.
+For Ubuntu 24.04 and compatible desktops such as Pop!_OS 24.04, download the package for your machine from this repository’s **Releases** page. Run the matching command in your downloads folder, then open **Nodus** from the applications menu.
+
+| Architecture (`dpkg --print-architecture`) | Install command |
+| --- | --- |
+| `amd64` (Intel or AMD) | `sudo apt install ./Nodus-linux-x64.deb` |
+| `arm64` | `sudo apt install ./Nodus-linux-arm64.deb` |
+
+To build from source instead, install [Rust with rustup](https://rustup.rs) and the build dependencies. Run these commands from the repository root.
 
 ```sh
 sudo apt update

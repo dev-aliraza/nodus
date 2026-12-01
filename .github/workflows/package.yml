@@ -2,6 +2,7 @@
 # it, unsigned, and checks the packages as a release would
 # (packaging/README.md): macOS bundles and DMGs for arm64 and x64,
 # replayed through 0.9.4's updater checks and driven through the test driver;
+# Linux desktop packages for x64 and arm64, installed and smoke-tested;
 # Windows installers for x64 and arm64, installed fresh, uninstalled, and
 # taken over from a real 0.9.4 install the way its updater does it.
 name: Packages
@@ -17,6 +18,7 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/workflows/package.yml'
+      - '.github/workflows/linux-desktop-package.yml'
   push:
     branches: [main]
     paths:
@@ -28,6 +30,7 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/workflows/package.yml'
+      - '.github/workflows/linux-desktop-package.yml'
 
 permissions:
   contents: read
@@ -38,6 +41,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  linux-desktop:
+    uses: ./.github/workflows/linux-desktop-package.yml
+
   mac:
     runs-on: macos-latest
     steps:

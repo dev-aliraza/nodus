@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Nodus
+Exec=/usr/bin/nodus
+Icon=dev.saleem.nodus
+StartupWMClass=dev.saleem.nodus
+Terminal=false
+Categories=Development;

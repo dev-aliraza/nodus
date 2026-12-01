@@ -1,7 +1,7 @@
 # Releases Nodus: builds, signs and notarizes the macOS DMGs, builds the
-# Windows installers, runs the handoff gates (decision D12), and only when
+# Windows installers and Linux desktop packages, runs their gates, and only when
 # every gate passed and `publish` is ticked, publishes release v<version> with
-# the four assets every installed Nodus looks for (spec 06, HANDOFF CONTRACT A).
+# all six desktop assets, including the four required by the macOS and Windows updaters.
 #
 # Started by hand (Actions › Release › Run workflow), never by a tag. Without
 # `publish` it's a rehearsal: everything but the release, with the packages
@@ -79,6 +79,10 @@ jobs:
 
       # REL-004: the tests before anything is packaged.
       - run: cargo test --workspace --locked
+
+  linux-desktop:
+    needs: check
+    uses: ./.github/workflows/linux-desktop-package.yml
 
   mac:
     needs: check
@@ -309,7 +313,7 @@ jobs:
   # checked (Windows copies refuse an asset without one, HANDOFF CONTRACT A5),
   # and then it's published, not a prerelease.
   publish:
-    needs: [mac, windows-gate]
+    needs: [mac, windows-gate, linux-desktop]
     if: inputs.publish
     runs-on: ubuntu-latest
     permissions:
@@ -324,13 +328,19 @@ jobs:
           name: installers
           path: dist
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: linux-desktop-*
+          merge-multiple: true
+          path: dist
+
       - name: Publish
         env:
           VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          assets="Nodus-arm64.dmg Nodus-x64.dmg Nodus-Setup-x64.exe Nodus-Setup-arm64.exe"
+          assets="Nodus-arm64.dmg Nodus-x64.dmg Nodus-Setup-x64.exe Nodus-Setup-arm64.exe Nodus-linux-x64.deb Nodus-linux-arm64.deb"
           for asset in $assets; do [ -f "dist/$asset" ] || { echo "::error::No $asset"; exit 1; }; done
           gh release create "v$VERSION" --repo "$REPO" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes --draft
           for asset in $assets; do gh release upload "v$VERSION" "dist/$asset" --repo "$REPO"; done

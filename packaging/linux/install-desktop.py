@@ -38,12 +38,8 @@ def main():
 
     entry = data / "applications" / f"{APP_ID}.desktop"
     entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_text(
-        f"[Desktop Entry]\nType=Application\nName=Nodus\n"
-        f"Exec={desktop_exec(binary)}\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n"
-        "Terminal=false\nCategories=Development;\n",
-        encoding="utf-8",
-    )
+    template = Path(__file__).with_name(entry.name).read_text(encoding="utf-8")
+    entry.write_text(template.replace("Exec=/usr/bin/nodus", f"Exec={desktop_exec(binary)}"), encoding="utf-8")
     print(f"Installed {entry}")
 
 

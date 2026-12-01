@@ -1,0 +1,12 @@
+Source: nodus
+Section: devel
+Priority: optional
+Maintainer: Nodus contributors <noreply@github.com>
+
+Package: nodus
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, git, ca-certificates, libvulkan1, xdg-utils
+Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal
+Description: Visual board for AI coding sessions
+ Organize Claude Code and OpenAI Codex sessions, terminal cards, and live
+ project views on a shared canvas.

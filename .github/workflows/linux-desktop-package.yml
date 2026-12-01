@@ -1,0 +1,64 @@
+name: Linux desktop packages
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    name: Ubuntu 24.04 desktop (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install build and desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config dpkg-dev \
+            libwebkit2gtk-4.1-dev libfontconfig-dev libx11-xcb-dev libxkbcommon-x11-dev \
+            libwayland-dev libssl-dev libzstd-dev mesa-vulkan-drivers desktop-file-utils \
+            xvfb xauth xdotool dbus-daemon
+
+      - name: Build and package
+        env:
+          NODUS_PACKAGED: '1'
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          cargo build --release --locked -p nodus
+          packaging/linux/package.sh target/release/nodus
+
+      - name: Install and test the packaged desktop
+        env:
+          ASSET: dist/Nodus-linux-${{ matrix.arch }}.deb
+          SHELL: /bin/bash
+          GPUI_X11_SCALE_FACTOR: '1.5'
+          GDK_SCALE: '1'
+        run: |
+          sudo apt-get install -y "./$ASSET"
+          version=$(cargo pkgid --locked -p nodus | sed 's/.*[#@]//')
+          test "$(dpkg-query -W -f='${Version}' nodus)" = "$version"
+          desktop-file-validate /usr/share/applications/dev.saleem.nodus.desktop
+          cmp build/icon.svg /usr/share/icons/hicolor/scalable/apps/dev.saleem.nodus.svg
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          xvfb-run -a -s "-screen 0 2400x1600x24" dbus-run-session -- \
+            python3 packaging/smoke.py --views /usr/bin/nodus "$RUNNER_TEMP/nodus-smoke"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-desktop-${{ matrix.arch }}
+          path: dist/Nodus-linux-${{ matrix.arch }}.deb
+          if-no-files-found: error
