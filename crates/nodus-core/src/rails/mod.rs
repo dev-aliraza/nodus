@@ -562,6 +562,29 @@ impl RailsApi<'_> {
         Ok(ticket)
     }
 
+    /// `rails:ticket-to-board` (TICKET-030): a ticket dragged off its rail
+    /// and let go over open board, loose there with its chip's top-left at
+    /// `at`; or a loose one moved there. A working one is refused
+    /// (TICKET-028). It waits for the step under way, so a ticket isn't
+    /// started on the rail it's leaving.
+    pub async fn ticket_to_board(&self, project_id: &str, ticket_id: &str, at: Point) -> CommandResult<BoardTicket> {
+        const CHANNEL: &str = "rails:ticket-to-board";
+        self.local(CHANNEL, project_id)?;
+        let ticket = self
+            .nodus
+            .on_core(async {
+                let _step = self.nodus.inner.rails.step.lock().await;
+                self.nodus
+                    .inner
+                    .board
+                    .ticket_to_board(project_id, ticket_id, at)
+                    .on(CHANNEL)
+            })
+            .await?;
+        self.changed(project_id);
+        Ok(ticket)
+    }
+
     /// `rails:set-transfer` (RAIL-102): whether an arrow from a rail to a
     /// rail moves its tickets or copies them. `move` is refused while its
     /// rail has other rails after it.

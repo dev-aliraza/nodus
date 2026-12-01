@@ -350,10 +350,14 @@ impl BoardCanvas {
         }
     }
 
-    /// A ticket's chip on the board: its rail's node and its slot there.
+    /// A ticket's chip on the board: its rail's node and its slot there,
+    /// or its own node while it's loose (TICKET-030).
     pub(crate) fn ticket_box(&self, ticket_id: &str) -> Option<Rect> {
         let board = self.board.as_ref()?;
         let ticket = board.tickets.iter().find(|t| t.id == ticket_id)?;
+        if ticket.is_loose() {
+            return self.node(ticket_id).map(FlowNode::rect);
+        }
         let rail = board.rails.iter().find(|r| r.id == ticket.rail)?;
         let node = self.node(&rail.id)?;
         let layout = Self::rail_layout(board, rail, node.size.w);
@@ -1190,7 +1194,19 @@ impl BoardCanvas {
         }
         let Some(ticket) = self.ticket(id).cloned() else { return };
         self.rails.hover = None;
-        let me = cx.entity().downgrade();
+        let items = self.ticket_menu(&ticket, &cx.entity().downgrade());
+        self.open_menu(at, items, cx);
+    }
+
+    /// TICKET-022: a ticket's menu. A loose one (TICKET-031) has no
+    /// `Retry` or `Mark done`, since it doesn't run, and its `Delete`
+    /// takes the selected loose tickets when it's among them, as a note's
+    /// does.
+    pub(crate) fn ticket_menu(&self, ticket: &BoardTicket, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        if self.read_only() {
+            return Vec::new();
+        }
+        let id = ticket.id.as_str();
         let mut items = Vec::new();
         let has_session = ticket.latest_session().is_some_and(|s| {
             self.source
@@ -1199,43 +1215,58 @@ impl BoardCanvas {
         });
         if has_session {
             let id = id.to_owned();
-            items.push(item(&me, "Open its session", Icon::Maximize2, move |c, cx| {
+            items.push(item(me, "Open its session", Icon::Maximize2, move |c, cx| {
                 c.open_ticket(&id, cx);
             }));
         }
         {
             let id = id.to_owned();
-            items.push(item(&me, "Edit ticket…", Icon::Pencil, move |c, cx| {
+            items.push(item(me, "Edit ticket…", Icon::Pencil, move |c, cx| {
                 c.rails.edit = Some(id.clone());
                 cx.notify();
             }));
         }
-        if ticket.status == TicketStatus::NeedsYou {
+        let runs = !ticket.is_loose();
+        if runs && ticket.status == TicketStatus::NeedsYou {
             let one = id.to_owned();
-            items.push(item(&me, "Retry", Icon::RotateCw, move |c, cx| {
+            items.push(item(me, "Retry", Icon::RotateCw, move |c, cx| {
                 c.retry_ticket(&one, None, cx);
             }));
             let two = id.to_owned();
-            items.push(item(&me, "Retry with a note…", Icon::RotateCw, move |c, cx| {
+            items.push(item(me, "Retry with a note…", Icon::RotateCw, move |c, cx| {
                 c.rails.retry_note = Some(two.clone());
                 cx.notify();
             }));
         }
-        if ticket.status != TicketStatus::Done {
+        if runs && ticket.status != TicketStatus::Done {
             let id = id.to_owned();
-            items.push(item(&me, "Mark done", Icon::Check, move |c, cx| {
+            items.push(item(me, "Mark done", Icon::Check, move |c, cx| {
                 c.mark_ticket_done(&id, cx);
             }));
         }
         items.push(MenuItem::Separator);
-        let gone = id.to_owned();
+        let sel = if runs { Vec::new() } else { self.selected_tickets() };
+        let gone = if sel.len() > 1 && sel.iter().any(|s| s == id) {
+            sel
+        } else {
+            vec![id.to_owned()]
+        };
+        let label = match gone.len() {
+            1 => "Delete ticket".to_owned(),
+            n => format!("Delete {n} tickets"),
+        };
         items.push(
-            item(&me, "Delete ticket", Icon::Trash2, move |c, cx| {
-                c.delete_ticket(&gone, cx);
+            item(me, label, Icon::Trash2, move |c, cx| {
+                c.delete_tickets(&gone, cx);
             })
             .danger(),
         );
-        self.open_menu(at, items, cx);
+        items
+    }
+
+    /// The selected loose tickets' ids (TICKET-031).
+    pub(crate) fn selected_tickets(&self) -> Vec<String> {
+        self.selected_ids(|k| matches!(k, NodeKind::Ticket { .. }))
     }
 
     /// RAIL-084: `Retry`, or `Retry with a note…`.
@@ -1258,20 +1289,22 @@ impl BoardCanvas {
         );
     }
 
-    /// TICKET-025: `Delete ticket`, at once.
-    fn delete_ticket(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+    /// TICKET-025: `Delete ticket`, at once; ⌫ on loose ones (TICKET-031).
+    pub(crate) fn delete_tickets(&mut self, ids: &[String], cx: &mut Context<'_, Self>) {
         self.state.update(cx, |s, cx| {
             if let Some(board) = s.board.as_mut() {
-                board.tickets.retain(|t| t.id != id);
+                board.tickets.retain(|t| !ids.contains(&t.id));
                 cx.notify();
             }
         });
-        let id = id.to_owned();
-        self.rails_do(
-            cx,
-            move |n, p| async move { n.rails().remove_ticket(&p, &id).await },
-            |_, _, _| {},
-        );
+        for id in ids {
+            let id = id.clone();
+            self.rails_do(
+                cx,
+                move |n, p| async move { n.rails().remove_ticket(&p, &id).await },
+                |_, _, _| {},
+            );
+        }
     }
 
     /// TICKET-023: the ticket card's changes. The card closes on success,

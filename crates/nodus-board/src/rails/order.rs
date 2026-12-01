@@ -76,14 +76,14 @@ pub fn rail_order(a: &BoardTicket, b: &BoardTicket) -> Ordering {
 
 /// RAIL-050: whether the ticket `need` no longer holds up a ticket on
 /// `rail_id`: it, or a copy of it, has been done on that rail; or it and
-/// all its copies are done wherever they are; or it's no longer on the
-/// board.
+/// all its copies are done, or loose on the board (TICKET-033), wherever
+/// they are; or it's no longer on the board.
 pub fn need_met(tickets: &Tickets<'_>, need: &str, rail_id: &str) -> bool {
     let Some(need) = tickets.get(need) else {
         return true;
     };
     let family = tickets.family(need.id.as_str());
-    family.iter().any(|t| t.passed.iter().any(|r| r == rail_id)) || family.iter().all(|t| t.is_done())
+    family.iter().any(|t| t.passed.iter().any(|r| r == rail_id)) || family.iter().all(|t| t.is_done() || t.is_loose())
 }
 
 /// The ticket's needs that still hold it up on its rail, in its order. A
@@ -114,8 +114,12 @@ pub fn is_ready(tickets: &Tickets<'_>, ticket: &BoardTicket, rail: &BoardRail, b
 
 /// RAIL-052: whether a ticket takes one of its rail's places: working, or
 /// needing the user because its session waits for them mid-turn. One that
-/// needs the user after failing doesn't.
+/// needs the user after failing doesn't, and a loose one never does: it
+/// doesn't run, so the rails leave it and its session alone (TICKET-032).
 pub fn takes_a_place(ticket: &BoardTicket) -> bool {
+    if ticket.is_loose() {
+        return false;
+    }
     match ticket.status {
         TicketStatus::Working => true,
         TicketStatus::NeedsYou => ticket.reason.as_deref() == Some(WAITING_FOR_YOU),
@@ -282,6 +286,52 @@ mod tests {
         };
         assert!(need_met(&Tickets::new([&a, &copy]), "a", "release"));
         assert!(need_met(&Tickets::new([&a]), "gone", "code"));
+    }
+
+    #[test]
+    fn ticket_033_a_loose_ticket_holds_nothing_up_on_the_rails() {
+        let a = ticket("a", 1, "code");
+        let b = BoardTicket {
+            needs: vec!["a".into()],
+            ..ticket("b", 2, "code")
+        };
+        assert!(!needs_met(&Tickets::new([&a, &b]), &b));
+        // Off its rail, it no longer holds `b` up; `b` keeps the need.
+        let loose = BoardTicket {
+            rail: String::new(),
+            x: Some(0.0),
+            y: Some(0.0),
+            ..a.clone()
+        };
+        let all = Tickets::new([&loose, &b]);
+        assert!(needs_met(&all, &b) && b.needs == ["a"]);
+        assert!(unmet_needs(&all, &b).is_empty());
+        // A copy of it still on a rail, not done, still does.
+        let copy = BoardTicket {
+            copied_from: Some("a".into()),
+            ..ticket("c", 3, "docs")
+        };
+        assert!(!need_met(&Tickets::new([&loose, &copy, &b]), "a", "code"));
+        // Back on a rail, it holds `b` up again.
+        assert!(!needs_met(&Tickets::new([&a, &b]), &b));
+    }
+
+    #[test]
+    fn ticket_032_a_loose_ticket_takes_no_place_on_the_rails() {
+        let stuck = BoardTicket {
+            status: TicketStatus::NeedsYou,
+            reason: Some(WAITING_FOR_YOU.into()),
+            ..ticket("a", 1, "code")
+        };
+        assert!(takes_a_place(&stuck));
+        let loose = BoardTicket {
+            rail: String::new(),
+            ..stuck
+        };
+        assert!(!takes_a_place(&loose));
+        let all = [loose.clone()];
+        let tickets = Tickets::new(&all);
+        assert!(tickets.on_rail("code").is_empty() && to_start(&tickets, &rail("code"), false).is_empty());
     }
 
     #[test]

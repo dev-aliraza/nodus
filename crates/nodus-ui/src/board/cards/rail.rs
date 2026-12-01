@@ -284,7 +284,7 @@ impl BoardCanvas {
                 faded: tk.status == TicketStatus::Waiting && !order::needs_met(&tickets, tk),
                 ring: self.rails.ring(&tk.id, now),
                 fold,
-                lifted: false,
+                ..ChipLook::default()
             };
             if look.ring.is_some() {
                 window.request_animation_frame();

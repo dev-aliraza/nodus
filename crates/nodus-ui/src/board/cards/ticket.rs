@@ -7,8 +7,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement, PathBuilder, PathStyle, Pixels, Rgba,
-    Styled, Window, canvas, div, point, px,
+    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    PathStyle, Pixels, Rgba, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
 };
 use lyon::tessellation::StrokeOptions;
 use nodus_board::rails::diagram::{CHIP_H, CHIP_W, PLACE_H, PLACE_W};
@@ -238,10 +238,13 @@ pub enum Tone {
     NeedsYou,
 }
 
+/// TICKET-031: what a loose ticket that's waiting says it's doing.
+pub const NOT_ON_A_RAIL: &str = "Not on a rail. Drop it on one to queue it.";
+
 /// TICKET-020: what a ticket is doing: `Waiting for T-40` (`… and 2
 /// more`), `Waiting for the brain`, `Waiting for its turn`, `Working`
 /// (`Working · second try`), `Done`, `Needs you: <reason>`, or `Paused at
-/// the usage limit`.
+/// the usage limit`; loose and waiting, [`NOT_ON_A_RAIL`] (TICKET-031).
 pub fn state_line(
     ticket: &BoardTicket,
     rail: Option<&BoardRail>,
@@ -260,6 +263,7 @@ pub fn state_line(
         TicketStatus::Working if limited => ("Paused at the usage limit".to_owned(), Tone::Plain),
         TicketStatus::Working if ticket.tries >= 2 => ("Working · second try".to_owned(), Tone::Plain),
         TicketStatus::Working => ("Working".to_owned(), Tone::Plain),
+        TicketStatus::Waiting if ticket.is_loose() => (NOT_ON_A_RAIL.to_owned(), Tone::Plain),
         TicketStatus::Waiting => {
             let unmet = order::unmet_needs(tickets, ticket);
             if let Some(first) = unmet.first() {
@@ -300,8 +304,15 @@ pub fn pr_label(url: &str) -> String {
     }
 }
 
-/// RAIL-048: what a place says when the pointer rests on it: `T-41 → Review`.
+/// RAIL-048: what a place says when the pointer rests on it: `T-41 →
+/// Review`, or `T-41 → the board` when it went from here to sit loose
+/// there (TICKET-030), the name of no rail.
 pub fn place_text(ticket: &BoardTicket, to: &str) -> String {
+    let to = if to.is_empty() && ticket.is_loose() {
+        "the board"
+    } else {
+        to
+    };
     format!("{} → {to}", label(ticket.number))
 }
 
@@ -340,6 +351,11 @@ pub struct ChipLook {
     pub fold: f32,
     /// TICKET-026: lifted off its rail, with the large shadow.
     pub lifted: bool,
+    /// TICKET-031: loose on the board, with the small shadow a thing on the
+    /// board has.
+    pub loose: bool,
+    /// TICKET-031: a loose one selected, ringed in `accent`.
+    pub selected: bool,
 }
 
 /// RAIL-044: a ticket's chip, 124×44, at the top-left of its slot.
@@ -353,8 +369,13 @@ pub fn chip(ticket: &BoardTicket, look: ChipLook, z: f32, t: &Tokens, window: &m
     let label_cx = lerp(STUB_W / 2.0, cw / 2.0);
     let label_top = lerp(22.0, (ch - 14.0) / 2.0);
     let rest = (1.0 - 2.0 * e).max(0.0);
-    let ring = look.ring.map(|p| {
-        let a = 1.0 - crate::theme::motion::ease_out(p);
+    // RAIL-048's ring fades out over its second; a selected chip's stays.
+    let ring_alpha = if look.selected {
+        Some(1.0)
+    } else {
+        look.ring.map(|p| 1.0 - crate::theme::motion::ease_out(p))
+    };
+    let ring = ring_alpha.map(|a| {
         div()
             .absolute()
             .left(fu(-3.))
@@ -394,6 +415,7 @@ pub fn chip(ticket: &BoardTicket, look: ChipLook, z: f32, t: &Tokens, window: &m
                 .bg(t.bg_elevated)
                 .border(fu(1.))
                 .border_color(t.border)
+                .when(look.loose && !look.lifted, |d| d.shadow(t.sm()))
                 .when(look.lifted, |d| d.shadow(t.lg())),
         )
         .children(ring)
@@ -558,6 +580,43 @@ pub fn dashed_rect(
     }
 }
 
+impl crate::board::canvas::BoardCanvas {
+    /// TICKET-030, TICKET-031: a loose ticket's chip, as its node draws it:
+    /// ringed while selected, with the large shadow while it's dragged, and
+    /// its card when the pointer rests on it (TICKET-020). Its node takes
+    /// presses, clicks and right-clicks as any thing on the board's does.
+    pub(crate) fn render_loose_ticket(
+        &mut self,
+        ticket: &BoardTicket,
+        selected: bool,
+        dragging: bool,
+        zoom: f32,
+        window: &mut Window,
+        cx: &mut gpui::Context<'_, Self>,
+    ) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let look = ChipLook {
+            ring: self.rails.ring(&ticket.id, std::time::Instant::now()),
+            lifted: dragging,
+            loose: true,
+            selected,
+            ..ChipLook::default()
+        };
+        if look.ring.is_some() {
+            window.request_animation_frame();
+        }
+        let id = ticket.id.clone();
+        div()
+            .id(ElementId::Name(format!("loose-ticket-{}", ticket.id).into()))
+            .relative()
+            .size_full()
+            .when(!dragging, |d| d.cursor(gpui::CursorStyle::PointingHand))
+            .child(chip(ticket, look, zoom, &t, window, cx))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.ticket_hover(&id, *hovered, cx)))
+            .into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +743,38 @@ mod tests {
             state_line(&stuck, None, &tickets, false),
             ("Needs you: Checks failed: the export test".to_owned(), Tone::NeedsYou)
         );
+    }
+
+    #[test]
+    fn ticket_031_a_loose_ticket_says_it_isnt_on_a_rail() {
+        let a = ticket("a", 40, "code");
+        let loose = BoardTicket {
+            needs: vec!["a".into()],
+            ..ticket("t", 41, "")
+        };
+        let all = [a.clone(), loose.clone()];
+        let tickets = Tickets::new(&all);
+        assert_eq!(
+            state_line(&loose, None, &tickets, false),
+            (NOT_ON_A_RAIL.to_owned(), Tone::Plain)
+        );
+        let done = BoardTicket {
+            status: TicketStatus::Done,
+            ..loose.clone()
+        };
+        assert_eq!(state_line(&done, None, &tickets, false).0, "Done");
+        // RAIL-048: a place it left where it was done says where it went.
+        let went = BoardTicket {
+            passed: vec!["code".into()],
+            ..loose.clone()
+        };
+        assert_eq!(place_text(&went, ""), "T-41 → the board");
+        let on = BoardTicket {
+            passed: vec!["code".into(), "review".into()],
+            ..loose
+        };
+        assert_eq!(place_text(&on, "Review"), "T-41 → Review");
+        assert_eq!(place_text(&a, "Review"), "T-40 → Review");
     }
 
     #[test]

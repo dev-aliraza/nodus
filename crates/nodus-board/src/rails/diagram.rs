@@ -158,6 +158,17 @@ pub fn moved_to<'a>(ticket: &'a BoardTicket, rail_id: &str) -> &'a str {
         .unwrap_or(&ticket.rail)
 }
 
+/// TICKET-030: a loose ticket's chip on the board, the size it is on a rail.
+pub fn loose_rect(ticket: &BoardTicket) -> Option<Rect> {
+    let (x, y) = ticket.loose_at()?;
+    Some(Rect {
+        x,
+        y,
+        w: CHIP_W,
+        h: CHIP_H,
+    })
+}
+
 /// RAIL-029: how tall a rail is drawn: the height it was given, or taller,
 /// down to its diagram's end.
 pub fn drawn_height(rail: &BoardRail, layout: &Layout) -> f64 {
@@ -753,6 +764,43 @@ mod tests {
         a.rail = "release".into();
         assert_eq!(moved_to(&a, "code"), "review");
         assert_eq!(moved_to(&a, "review"), "release");
+    }
+
+    #[test]
+    fn ticket_030_a_loose_ticket_leaves_no_slot_and_no_arrow() {
+        let a = needing("a", 1, &[]);
+        let b = needing("b", 2, &["a"]);
+        let c = needing("c", 3, &[]);
+        let loose = |t: &BoardTicket| BoardTicket {
+            rail: String::new(),
+            x: Some(500.0),
+            y: Some(80.0),
+            ..t.clone()
+        };
+        // Waiting, it just leaves: `b` moves up into row 0, with no arrow.
+        let l = layout(&rail("code"), &Tickets::new([&loose(&a), &b, &c]));
+        assert_eq!(l.slots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!((at(&l, "b"), at(&l, "c"), l.rows), ((0, 0), (0, 1), 1));
+        assert!(l.arrows.is_empty());
+        assert_eq!(
+            loose_rect(&loose(&a)),
+            Some(Rect {
+                x: 500.0,
+                y: 80.0,
+                w: CHIP_W,
+                h: CHIP_H
+            })
+        );
+        assert_eq!(loose_rect(&a), None);
+        // Done here, it keeps its place (RAIL-048), gone to the board.
+        let done = BoardTicket {
+            status: TicketStatus::Done,
+            passed: vec!["code".into()],
+            ..loose(&a)
+        };
+        let l = layout(&rail("code"), &Tickets::new([&done, &b, &c]));
+        assert_eq!(l.slot("a").unwrap().moved_to.as_deref(), Some(""));
+        assert_eq!((at(&l, "a"), at(&l, "b"), l.arrows.len()), ((0, 0), (1, 0), 1));
     }
 
     #[test]

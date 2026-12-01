@@ -1,6 +1,6 @@
 //! The handlers ipc.ts gives the board tools, on a real store and board with
 //! fake session processes (TOOL-026 to TOOL-039), and the drawing tools
-//! added since (TOOL-101 to TOOL-115).
+//! added since (TOOL-101 to TOOL-116).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,9 +10,9 @@ use nodus_board::geometry::{GAP, intersects};
 use nodus_board::notes::NotePatch;
 use nodus_board::{Board, BoardSessions, BoxFuture as BoardFuture};
 use nodus_domain::{
-    BoardLink, BoardNode, BoardNote, BoardShape, BoardView, Event, EventSink, FolderColor, InkColor, LinkEnd, LinkHead,
-    LinkLabel, LinkRoute, Project, RecordingSink, Rect, SessionCard, SessionStatus, SessionUsage, ShapeEdge, ShapeFill,
-    ShapeKind, ShapeStyle, TextSize,
+    BoardLink, BoardNode, BoardNote, BoardSection, BoardShape, BoardView, Event, EventSink, FolderColor, InkColor,
+    LinkEnd, LinkHead, LinkLabel, LinkRoute, Project, RecordingSink, Rect, SessionCard, SessionStatus, SessionUsage,
+    ShapeEdge, ShapeFill, ShapeKind, ShapeStyle, TextSize,
 };
 use nodus_store::Store;
 use nodus_tools::{
@@ -1695,6 +1695,422 @@ async fn draws_and_lists_through_the_server_end_to_end() {
         )
         .await;
     assert_eq!(bad["result"]["isError"], true);
+}
+
+// ---------------------------------------------------------------------------
+// Frames a session makes (TOOL-116, FRAME-041)
+
+/// A free note `id` with its top left at (`x`, `y`), 216 square.
+fn put_note(f: &Fixture, id: &str, x: f64, y: f64) {
+    let note: BoardNote =
+        serde_json::from_value(json!({ "id": id, "text": id, "color": "yellow", "x": x, "y": y, "createdAt": 1 }))
+            .unwrap();
+    f.store.update(|s| {
+        s.board_mut("p1").notes.insert(id.into(), note);
+    });
+}
+
+fn note_at(f: &Fixture, id: &str) -> (f64, f64) {
+    f.store.read(|s| {
+        let note = &s.board("p1").unwrap().notes[id];
+        (note.x, note.y)
+    })
+}
+
+fn frame(f: &Fixture, id: &str) -> Option<BoardSection> {
+    f.store
+        .read(|s| s.board("p1").and_then(|b| b.sections.get(id).cloned()))
+}
+
+fn frame_count(f: &Fixture) -> usize {
+    f.store.read(|s| s.board("p1").unwrap().sections.len())
+}
+
+/// A frame's box, as create_frame answered it.
+fn boxed(made: &Value) -> Rect {
+    let n = |key: &str| made[key].as_f64().unwrap();
+    Rect {
+        x: n("x"),
+        y: n("y"),
+        w: n("w"),
+        h: n("h"),
+    }
+}
+
+fn centre_in(frame: Rect, (x, y): (f64, f64)) -> bool {
+    let (cx, cy) = (x + 108.0, y + 108.0);
+    cx >= frame.x && cx <= frame.x + frame.w && cy >= frame.y && cy <= frame.y + frame.h
+}
+
+#[tokio::test]
+async fn frames_things_where_they_are_and_list_board_lists_the_frame() {
+    let f = Fixture::new();
+    f.furnish();
+    put_note(&f, "n2", 900.0, 600.0);
+    let made = f
+        .handlers
+        .create_frame(
+            "p1",
+            "s1",
+            &json!({ "name": "  Release ideas ", "around": ["n1", "n2", "n1"] }),
+        )
+        .unwrap();
+    assert_eq!(f.events.take(), changed("p1"));
+    // FRAME-020: 24 at the sides and bottom, the 44-unit header on top, and
+    // nothing moved: the box takes in nothing else.
+    let id = made["frame_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        made,
+        json!({ "frame_id": id, "x": 576.0, "y": 556.0, "w": 564.0, "h": 284.0, "holds": ["n1", "n2"] })
+    );
+    let saved = frame(&f, &id).unwrap();
+    assert_eq!(
+        (
+            saved.name.as_str(),
+            saved.color,
+            saved.x,
+            saved.y,
+            saved.w,
+            saved.h,
+            saved.created_at
+        ),
+        (
+            "Release ideas",
+            FolderColor::Blue,
+            576.0,
+            556.0,
+            Some(564.0),
+            Some(284.0),
+            NOW
+        )
+    );
+    assert_eq!((note_at(&f, "n1"), note_at(&f, "n2")), ((600.0, 600.0), (900.0, 600.0)));
+
+    // FRAME-040: list_board lists it, so its id works in the other tools.
+    let listed = f.handlers.list_board("p1", "s1").unwrap();
+    assert_eq!(
+        listed["frames"],
+        json!([{ "id": id, "name": "Release ideas", "x": 576.0, "y": 556.0, "w": 564.0, "h": 284.0 }])
+    );
+
+    // FRAME-021: the next frame takes the next colour, unless it's given one;
+    // "self" frames this session's card.
+    let mine = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Me", "around": ["self"] }))
+        .unwrap();
+    assert_eq!(
+        boxed(&mine),
+        Rect {
+            x: 1976.0,
+            y: -44.0,
+            w: 336.0,
+            h: 284.0
+        }
+    );
+    assert_eq!(
+        frame(&f, mine["frame_id"].as_str().unwrap()).unwrap().color,
+        FolderColor::Purple
+    );
+    let green = f
+        .handlers
+        .create_frame(
+            "p1",
+            "s1",
+            &json!({ "name": "Deploys", "around": ["v1"], "color": "green" }),
+        )
+        .unwrap();
+    assert_eq!(
+        frame(&f, green["frame_id"].as_str().unwrap()).unwrap().color,
+        FolderColor::Green
+    );
+}
+
+#[tokio::test]
+async fn moves_things_together_first_when_the_frame_round_them_would_take_in_others() {
+    let f = Fixture::new();
+    put_note(&f, "n1", 600.0, 1200.0);
+    put_note(&f, "between", 900.0, 1200.0);
+    put_note(&f, "n2", 1200.0, 1200.0);
+    let made = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Ideas", "around": ["n1", "n2"] }))
+        .unwrap();
+    assert_eq!(made["moved"], json!(["n1", "n2"]));
+    let frame = boxed(&made);
+    // Packed in a row, 32 apart, in a frame that fits them.
+    assert_eq!((frame.w, frame.h), (512.0, 284.0));
+    let (n1, n2) = (note_at(&f, "n1"), note_at(&f, "n2"));
+    assert_eq!((n1.0 + 248.0, n1.1), n2);
+    assert!(centre_in(frame, n1) && centre_in(frame, n2), "{frame:?} {n1:?} {n2:?}");
+    // What was between them stays where it was, out of the frame.
+    assert_eq!(note_at(&f, "between"), (900.0, 1200.0));
+    let between = Rect {
+        x: 900.0,
+        y: 1200.0,
+        w: 216.0,
+        h: 216.0,
+    };
+    assert!(!intersects(frame, between, 0.0), "{frame:?}");
+}
+
+#[tokio::test]
+async fn frames_what_is_glued_to_them_and_frames_with_what_is_in_them() {
+    let f = Fixture::new();
+    put_note(&f, "n1", 600.0, 1200.0);
+    put_note(&f, "n2", 1200.0, 1200.0);
+    put_note(&f, "in", 2100.0, 1300.0);
+    put_note(&f, "between", 900.0, 1200.0);
+    f.store.update(|s| {
+        let board = s.board_mut("p1");
+        let group: nodus_domain::BoardGroup =
+            serde_json::from_value(json!({ "id": "g1", "members": ["n1", "n2"], "createdAt": 1 })).unwrap();
+        board.groups.insert("g1".into(), group);
+        let inner: BoardSection = serde_json::from_value(json!({
+            "id": "f0", "name": "Inner", "color": "blue", "x": 2000, "y": 1200, "w": 600, "h": 400, "createdAt": 1
+        }))
+        .unwrap();
+        board.sections.insert("f0".into(), inner);
+    });
+    // n2 is glued to n1; the frame f0 takes "in" along (FRAME-012). The box
+    // round them all would take in "between", so they're moved first.
+    let made = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Outer", "around": ["n1", "f0"] }))
+        .unwrap();
+    assert_eq!(made["holds"], json!(["n1", "f0", "n2"]));
+    let moved = ids(&made["moved"]);
+    assert_eq!(moved.len(), 4, "{moved:?}");
+    assert!(
+        ["n1", "n2", "f0", "in"]
+            .iter()
+            .all(|id| moved.contains(&(*id).to_owned()))
+    );
+    let outer = boxed(&made);
+    let inner = frame(&f, "f0").unwrap();
+    // The inner frame keeps its size and what it holds, and sits wholly in the new one.
+    let (dx, dy) = (inner.x - 2000.0, inner.y - 1200.0);
+    assert_eq!(note_at(&f, "in"), (2100.0 + dx, 1300.0 + dy));
+    assert_eq!((inner.w, inner.h), (Some(600.0), Some(400.0)));
+    assert!(
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.x + 600.0 <= outer.x + outer.w
+            && inner.y + 400.0 <= outer.y + outer.h,
+        "{outer:?} {inner:?}"
+    );
+    assert!(centre_in(outer, note_at(&f, "n1")) && centre_in(outer, note_at(&f, "n2")));
+    assert!(!centre_in(outer, note_at(&f, "between")));
+}
+
+#[tokio::test]
+async fn puts_an_empty_frame_beside_the_sessions_card_at_a_point_or_inside_a_frame() {
+    let f = Fixture::new();
+    // FRAME-005's size, beside s1's card at (2000, 0), as a drawing goes.
+    let first = f.handlers.create_frame("p1", "s1", &json!({ "name": "Q1" })).unwrap();
+    assert_eq!(
+        boxed(&first),
+        Rect {
+            x: 2320.0,
+            y: 0.0,
+            w: 768.0,
+            h: 818.0
+        }
+    );
+    assert!(first.get("holds").is_none() && first.get("moved").is_none());
+    // The next keeps clear of it, still beside the card.
+    let second = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Q2", "w": 400, "h": 300 }))
+        .unwrap();
+    let b = boxed(&second);
+    assert_eq!((b.w, b.h), (400.0, 300.0));
+    assert!(!intersects(b, boxed(&first), GAP / 2.0), "{b:?}");
+    assert!(!intersects(
+        b,
+        Rect {
+            x: 2000.0,
+            y: 0.0,
+            w: 288.0,
+            h: 216.0
+        },
+        GAP / 2.0
+    ));
+    // At a point, as given; sizes stay within FRAME-002's.
+    let at = f
+        .handlers
+        .create_frame(
+            "p1",
+            "s1",
+            &json!({ "name": "Here", "at": { "x": 100.4, "y": -500 }, "w": 10, "h": 90000 }),
+        )
+        .unwrap();
+    assert_eq!(
+        boxed(&at),
+        Rect {
+            x: 100.0,
+            y: -500.0,
+            w: 200.0,
+            h: 40000.0
+        }
+    );
+    // Inside a frame: its first free slot (FRAME-024), which it grows to hold.
+    let q1 = first["frame_id"].as_str().unwrap();
+    let small = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Idea A", "at": q1, "w": 300, "h": 200 }))
+        .unwrap();
+    assert_eq!(
+        boxed(&small),
+        Rect {
+            x: 2344.0,
+            y: 44.0,
+            w: 300.0,
+            h: 200.0
+        }
+    );
+    assert!(small.get("grew").is_none());
+    let big = f
+        .handlers
+        .create_frame("p1", "s1", &json!({ "name": "Idea B", "at": q1 }))
+        .unwrap();
+    let inner = boxed(&big);
+    assert_eq!(big["grew"], q1);
+    let grown = frame(&f, q1).unwrap();
+    assert_eq!((grown.x, grown.y), (2320.0, 0.0));
+    let (w, h) = (grown.w.unwrap(), grown.h.unwrap());
+    assert!(
+        inner.x >= 2320.0 && inner.y >= 0.0 && inner.x + inner.w + 24.0 <= 2320.0 + w && inner.y + inner.h + 24.0 <= h,
+        "{inner:?} in {w}×{h}"
+    );
+    assert!(!intersects(inner, boxed(&small), 0.0), "{inner:?}");
+    assert_eq!(frame_count(&f), 5);
+}
+
+#[tokio::test]
+async fn refuses_a_frame_it_cant_make_and_changes_nothing() {
+    let f = Fixture::new();
+    f.furnish();
+    put_rail(&f, "code", "Code", 1.0);
+    f.store.update(|s| {
+        let link: BoardLink = serde_json::from_value(json!({
+            "id": "l1", "from": { "node": "s1", "x": 0, "y": 0 }, "to": { "node": "n1", "x": 0, "y": 0 },
+            "color": "graphite", "label": "", "createdAt": 1
+        }))
+        .unwrap();
+        s.board_mut("p1").links.insert("l1".into(), link);
+    });
+    f.handlers
+        .draw_on_board("p1", "s1", &json!({ "ink": [{ "kind": "circle", "around": "n1" }] }))
+        .unwrap();
+    let ink = f
+        .store
+        .read(|s| s.board("p1").unwrap().ink.as_ref().unwrap()[0].id.clone());
+    f.events.take();
+    let tries = [
+        (json!({}), "name is required: a few words for what the frame holds".to_owned()),
+        (json!({ "name": "  " }), "name is required: a few words for what the frame holds".to_owned()),
+        (json!({ "name": 4 }), "name must be a string".to_owned()),
+        (json!({ "name": "x".repeat(81) }), "name is too long: at most 80 characters".to_owned()),
+        (
+            json!({ "name": "A", "color": "teal" }),
+            "color must be blue, purple, pink, red, orange, yellow, green or graphite".to_owned(),
+        ),
+        (json!({ "name": "A", "around": "n1" }), "around must be a list of ids from list_board".to_owned()),
+        (
+            json!({ "name": "A", "around": ["nope"] }),
+            "around[0]: there’s nothing with the id “nope” on this board; list_board lists what’s there".to_owned(),
+        ),
+        // The first problem, before anything moves or is made.
+        (
+            json!({ "name": "A", "around": ["n1", "s2", "gone"] }),
+            "around[2]: there’s nothing with the id “gone” on this board; list_board lists what’s there".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "around": ["n1", 5] }),
+            "around[1] must be an id from list_board, or “self”".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "around": ["code"] }),
+            "around[0]: “code” is a rail, which can’t go in a frame".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "around": ["l1"] }),
+            "around[0]: “l1” is a link, which can’t go in a frame; frame what it joins".to_owned(),
+        ),
+        (json!({ "name": "A", "around": [ink] }), format!("around[0]: “{ink}” is ink, which can’t go in a frame")),
+        (
+            json!({ "name": "A", "around": ["old"] }),
+            "around[0]: “old” isn’t drawn on the board right now (an archived card, an action run or a note stuck to a card can’t go in a frame)".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "around": ["n1"], "at": { "x": 0, "y": 0 } }),
+            "A frame round things fits them where they are, so it takes no at, w or h; leave around out for an empty frame".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "around": ["n1"], "w": 900 }),
+            "A frame round things fits them where they are, so it takes no at, w or h; leave around out for an empty frame".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "at": "nope" }),
+            "at: there’s no frame with the id “nope” on this board; list_board lists the frames".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "at": "n1" }),
+            "at: “n1” isn’t a frame; at takes a frame’s id from list_board, or {\"x\": …, \"y\": …}".to_owned(),
+        ),
+        (
+            json!({ "name": "A", "at": { "x": 1 } }),
+            "at must be {\"x\": …, \"y\": …} in board coordinates as list_board gives them, or a frame’s id from list_board".to_owned(),
+        ),
+        (json!({ "name": "A", "w": "big" }), "w must be a number".to_owned()),
+    ];
+    for (args, expected) in tries {
+        assert_eq!(err(f.handlers.create_frame("p1", "s1", &args)), expected, "{args}");
+    }
+    // A session with no card on the board has no "self" to frame.
+    assert_eq!(
+        err(f
+            .handlers
+            .create_frame("p1", "nobody", &json!({ "name": "A", "around": ["self"] }))),
+        "around[0]: this session has no card on the board to frame"
+    );
+    assert_eq!(frame_count(&f), 0);
+    assert_eq!(note_at(&f, "n1"), (600.0, 600.0));
+    assert_eq!(f.node("p1", "s2").map(|n| (n.x, n.y)), Some((600.0, 0.0)));
+    assert!(f.events.take().is_empty());
+}
+
+#[tokio::test]
+async fn frames_two_notes_through_the_server_end_to_end() {
+    let f = Fixture::new();
+    put_note(&f, "n1", 600.0, 600.0);
+    put_note(&f, "n2", 900.0, 600.0);
+    let server = McpServer::new("1.0.41", Some(f.handlers));
+    let call = |id: i64, name: &str, args: Value| json!({ "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    let made = server
+        .answer(
+            "s1",
+            &call(1, "create_frame", json!({ "name": "Ideas", "around": ["n1", "n2"] })),
+        )
+        .await;
+    assert!(made["result"].get("isError").is_none(), "{made}");
+    let made: Value = serde_json::from_str(made["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let listed = server.answer("s1", &call(2, "list_board", json!({}))).await;
+    let listed: Value = serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed["frames"][0]["id"], made["frame_id"]);
+    assert_eq!(listed["frames"][0]["name"], "Ideas");
+    let bad = server
+        .answer(
+            "s1",
+            &call(3, "create_frame", json!({ "name": "X", "around": ["nope"] })),
+        )
+        .await;
+    assert_eq!(bad["result"]["isError"], true);
+    assert_eq!(
+        bad["result"]["content"][0]["text"],
+        "around[0]: there’s nothing with the id “nope” on this board; list_board lists what’s there"
+    );
 }
 
 // ---------------------------------------------------------------------------

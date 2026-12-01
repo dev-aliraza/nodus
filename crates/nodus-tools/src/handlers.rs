@@ -18,6 +18,7 @@ use nodus_store::{BoardState, Store};
 use serde_json::{Value, json};
 
 use crate::drawing::{self, Picture};
+use crate::frames;
 use crate::look::{self, Look};
 use crate::server::{BoardToolHandlers, BoxFuture, ToolError};
 
@@ -908,5 +909,16 @@ impl BoardToolHandlers for StoreHandlers {
             self.board_changed(project_id);
         }
         Ok(erased)
+    }
+
+    /// FRAME-041
+    fn create_frame(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.project(project_id)?;
+        let now = (self.clock)();
+        let made = self
+            .store
+            .update(|state| frames::create(state.board_mut(project_id), self_id, args, now))?;
+        self.board_changed(project_id);
+        Ok(made)
     }
 }
