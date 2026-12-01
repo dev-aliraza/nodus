@@ -117,7 +117,7 @@ pub fn tile_update_label(status: Option<&ServerUpdateStatus>) -> String {
 
 /// SRV-120: `Add from GitHub on <server>…`, which opens the server's Add
 /// from GitHub dialog (UI-329); none while the server isn't connected. In
-/// the grid's New Project menu (UI-308) and a server board's `New`
+/// the grid's New Project menu (UI-308) and a server board's New grid
 /// (BOARD-147).
 pub fn add_from_github(state: &Entity<AppState>, server: &ServerInfo) -> Option<MenuItem> {
     if server.state != ServerState::Connected {
