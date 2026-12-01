@@ -342,6 +342,8 @@ impl AppState {
     /// UI-031, UI-032: goes to the grid or a board, clearing what belonged to
     /// the old route.
     pub fn navigate(&mut self, route: Route, cx: &mut Context<'_, Self>) {
+        // DOC-051: the board closing writes its docs' pending saves.
+        crate::doc_editor::flush_all(cx);
         // SRV-180: nobody is on a board left behind.
         if let Some(left) = self.route.project_id().filter(|id| route.project_id() != Some(*id)) {
             let left = [left.to_owned()];

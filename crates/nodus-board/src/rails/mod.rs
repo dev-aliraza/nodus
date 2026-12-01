@@ -215,10 +215,11 @@ pub struct TicketPatch {
 }
 
 /// What `Retry` asks of the core (RAIL-084): the message to deliver into
-/// the ticket's session. None when the ticket is waiting again instead, to
-/// start as any other.
+/// the ticket's session, which the core hands the ticket over to (RAIL-068).
+/// None when the ticket is waiting again instead, to start as any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retry {
+    pub ticket_id: String,
     pub session_id: String,
     pub prompt: String,
 }
@@ -828,9 +829,10 @@ impl Board {
     }
 
     /// RAIL-084 `Retry` and `Retry with a note…`: a ticket that needs the
-    /// user works again in its latest session, on one try. One whose
-    /// session isn't on the board (it couldn't start, or was archived or
-    /// removed) waits again instead, to start as any other.
+    /// user works again in its latest session, on one try, which the core
+    /// hands it over to (RAIL-068). One whose session isn't on the board
+    /// (it couldn't start, or was archived or removed) waits again instead,
+    /// to start as any other.
     pub fn retry_ticket(
         &self,
         project_id: &str,
@@ -858,10 +860,11 @@ impl Board {
                     t.tries = 1;
                     // RAIL-064: the try is judged by its own report.
                     t.report = None;
-                    if let Some(node) = board.nodes.get_mut(&session_id) {
-                        node.set_ticket(Some(ticket_id));
-                    }
-                    Ok(Some(Retry { session_id, prompt }))
+                    Ok(Some(Retry {
+                        ticket_id: ticket_id.to_owned(),
+                        session_id,
+                        prompt,
+                    }))
                 }
                 None => {
                     t.status = TicketStatus::Waiting;
