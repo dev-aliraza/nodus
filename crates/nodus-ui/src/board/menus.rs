@@ -215,6 +215,15 @@ impl BoardCanvas {
                 }
                 items
             }
+            // TICKET-031: a loose ticket's menu is a ticket's (TICKET-022).
+            NodeKind::Ticket { index } => {
+                self.rails.hover = None;
+                let items = self.ticket_menu(&board.tickets[*index], &me);
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
             NodeKind::Archive { .. } => return,
         };
         self.open_menu(at, items, cx);

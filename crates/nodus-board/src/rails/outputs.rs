@@ -145,6 +145,8 @@ pub fn move_ticket(board: &mut BoardState, ticket_id: &str, to_rail: &str, now: 
 /// since they were the last rail's.
 pub fn moved_on(ticket: &mut BoardTicket, to_rail: &str, now: f64) {
     ticket.rail = to_rail.to_owned();
+    ticket.x = None;
+    ticket.y = None;
     ticket.status = TicketStatus::Waiting;
     ticket.since = now;
     ticket.tries = 0;
@@ -152,6 +154,15 @@ pub fn moved_on(ticket: &mut BoardTicket, to_rail: &str, now: f64) {
     ticket.reason = None;
     ticket.looked = false;
     ticket.step = None;
+}
+
+/// TICKET-030: a ticket off its rail, loose on the board with its chip's
+/// top-left at (`x`, `y`). It's the same ticket as it was, status and all,
+/// on no rail.
+pub fn went_loose(ticket: &mut BoardTicket, x: f64, y: f64) {
+    ticket.rail = String::new();
+    ticket.x = Some(x);
+    ticket.y = Some(y);
 }
 
 /// RAIL-104: a copy of a ticket on `to_rail`, with the board's next number,
@@ -179,6 +190,8 @@ pub fn copy_ticket(board: &mut BoardState, ticket_id: &str, to_rail: &str, now: 
         links: original.links.clone(),
         source: TicketSource::from(TicketSourceKind::Rail, &original.rail, &from),
         rail: to_rail.to_owned(),
+        x: None,
+        y: None,
         status: TicketStatus::Waiting,
         since: now,
         looked: false,

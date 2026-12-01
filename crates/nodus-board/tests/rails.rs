@@ -576,6 +576,162 @@ async fn ticket_027_a_rails_one_session_lets_go_of_a_ticket_dragged_away() {
     assert_eq!((n.rail(), n.ticket()), (Some(code.id.clone()), None));
 }
 
+/// A rail's diagram and what it starts now, as the board has them.
+fn on_rail(f: &Fixture, rail_id: &str) -> (nodus_board::rails::diagram::Layout, Vec<String>) {
+    let (rails, tickets) = f.board.rails_and_tickets("p");
+    let rail = rails.iter().find(|r| r.id == rail_id).unwrap();
+    let all = nodus_board::rails::Tickets::new(&tickets);
+    let starts = nodus_board::rails::order::to_start(&all, rail, false)
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect();
+    (nodus_board::rails::diagram::layout(rail, &all), starts)
+}
+
+#[tokio::test]
+async fn ticket_030_a_ticket_dropped_on_open_board_leaves_the_rails() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let a = add(&f, &code.id, "Import the old orders");
+    let b = needing(&f, &code.id, "Show them", &[&a.id]);
+    let done = add(&f, &code.id, "Export");
+    let stuck = add(&f, &code.id, "Sync");
+    f.put(node(
+        A,
+        json!({ "rail": code.id, "ticket": stuck.id, "createdByApp": true }),
+    ));
+    f.store.update(|s| {
+        let board = s.board_mut("p");
+        let d = board.tickets.get_mut(&done.id).unwrap();
+        d.status = TicketStatus::Done;
+        d.passed = vec![code.id.clone()];
+        let t = board.tickets.get_mut(&stuck.id).unwrap();
+        t.status = TicketStatus::NeedsYou;
+        t.tries = 2;
+        t.reason = Some("Checks failed: the sync test".into());
+        t.sessions = vec![A.into()];
+    });
+    let (before, _) = on_rail(&f, &code.id);
+    assert_eq!(before.arrows.len(), 1, "a → b");
+    f.events.take();
+
+    // TICKET-030: the same ticket, on no rail, its chip's top-left where it
+    // was let go, rounded.
+    let at = Point { x: 812.4, y: 300.6 };
+    let loose = f.board.ticket_to_board("p", &a.id, at).unwrap();
+    assert!(loose.is_loose());
+    assert_eq!((loose.x, loose.y), (Some(812.0), Some(301.0)));
+    assert_eq!(
+        (&loose.id, loose.number, &loose.title, &loose.brief, loose.status),
+        (&a.id, a.number, &a.title, &a.brief, TicketStatus::Waiting)
+    );
+    assert_eq!(f.board.ticket("p", &a.id).unwrap(), loose);
+    assert!(
+        f.events
+            .take()
+            .contains(&nodus_domain::Event::BoardChanged { project_id: "p".into() })
+    );
+    // The rail drops it cleanly: no slot, no arrow to it, nothing to start.
+    let (after, starts) = on_rail(&f, &code.id);
+    assert!(after.slot(&a.id).is_none());
+    assert!(after.arrows.is_empty());
+    assert!(!starts.contains(&a.id));
+    // TICKET-033: what needed it goes on without it, and keeps the need.
+    assert!(starts.contains(&b.id));
+    assert_eq!(f.board.ticket("p", &b.id).unwrap().needs, std::slice::from_ref(&a.id));
+    // Notes and views placed from now on keep clear of its chip.
+    let rects = f
+        .store
+        .read(|s| nodus_board::notes::obstacles(s.board("p").unwrap(), None));
+    assert!(
+        rects
+            .iter()
+            .any(|r| (r.x, r.y, r.w, r.h) == (812.0, 301.0, 124.0, 44.0))
+    );
+
+    // RAIL-048: one done there leaves its place behind; a waiting one doesn't.
+    f.board.ticket_to_board("p", &done.id, at).unwrap();
+    let (after, _) = on_rail(&f, &code.id);
+    assert_eq!(after.slot(&done.id).and_then(|s| s.moved_to.as_deref()), Some(""));
+
+    // Its idle session is stopped, as on a move to another rail; it keeps
+    // its state, and doesn't run: no retry, no Mark done (TICKET-032).
+    let stuck_loose = f.board.ticket_to_board("p", &stuck.id, at).unwrap();
+    assert!(f.sessions.log().contains(&format!("stop:{A}")));
+    assert_eq!(stuck_loose.status, TicketStatus::NeedsYou);
+    assert_eq!(
+        err(f.board.retry_ticket("p", &stuck.id, None)),
+        nodus_board::rails::NOT_ON_A_RAIL
+    );
+    assert_eq!(err(f.board.mark_done("p", &a.id)), nodus_board::rails::NOT_ON_A_RAIL);
+
+    // A loose one moved on the board just moves.
+    let moved = f
+        .board
+        .ticket_to_board("p", &a.id, Point { x: -40.0, y: 12.0 })
+        .unwrap();
+    assert_eq!((moved.rail.as_str(), moved.x, moved.y), ("", Some(-40.0), Some(12.0)));
+
+    // TICKET-028: a working ticket stays on its rail.
+    f.store.update(|s| {
+        s.board_mut("p").tickets.get_mut(&b.id).unwrap().status = TicketStatus::Working;
+    });
+    assert_eq!(
+        err(f.board.ticket_to_board("p", &b.id, at)),
+        "It’s working. Wait for it, or use Mark done."
+    );
+    assert_eq!(f.board.ticket("p", &b.id).unwrap().rail, code.id);
+    assert_eq!(err(f.board.ticket_to_board("p", "gone", at)), "That ticket is gone");
+}
+
+#[tokio::test]
+async fn ticket_034_a_loose_ticket_dropped_on_a_rail_is_back_on_the_rails() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let review = rail(&f);
+    let a = add(&f, &code.id, "Import the old orders");
+    let b = needing(&f, &code.id, "Show them", &[&a.id]);
+    let queued = add(&f, &review.id, "Review the export");
+    // It came onto Review a while ago (the fixture's clock stands still).
+    f.store.update(|s| {
+        s.board_mut("p").tickets.get_mut(&queued.id).unwrap().since = NOW - 60_000.0;
+    });
+    f.board
+        .ticket_to_board("p", &a.id, Point { x: 900.0, y: 40.0 })
+        .unwrap();
+    f.events.take();
+
+    // TICKET-034: onto a rail through the move path: in its queue, after
+    // the ones there, waiting from now, with no spot on the board.
+    let back = f.board.move_ticket("p", &a.id, &review.id).unwrap();
+    assert_eq!(
+        (back.rail.as_str(), back.status, back.since, back.x, back.y),
+        (review.id.as_str(), TicketStatus::Waiting, NOW, None, None)
+    );
+    assert!(!back.is_loose());
+    assert!(
+        f.events
+            .take()
+            .contains(&nodus_domain::Event::BoardChanged { project_id: "p".into() })
+    );
+    let (layout, starts) = on_rail(&f, &review.id);
+    let order: Vec<&str> = layout.slots.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(order, [queued.id.as_str(), a.id.as_str()]);
+    assert_eq!(starts, [queued.id.clone(), a.id.clone()]);
+    // Back on a rail, it holds up what needs it again (RAIL-050).
+    let (_, code_starts) = on_rail(&f, &code.id);
+    assert!(!code_starts.contains(&b.id));
+
+    // Back onto the rail it came from, too: drawn there again, with its arrow.
+    f.board
+        .ticket_to_board("p", &a.id, Point { x: 900.0, y: 40.0 })
+        .unwrap();
+    f.board.move_ticket("p", &a.id, &code.id).unwrap();
+    let (layout, _) = on_rail(&f, &code.id);
+    assert!(layout.slot(&a.id).is_some());
+    assert_eq!(layout.arrows.len(), 1);
+}
+
 #[tokio::test]
 async fn rail_140_a_rails_session_is_off_the_board() {
     let f = Fixture::new();
