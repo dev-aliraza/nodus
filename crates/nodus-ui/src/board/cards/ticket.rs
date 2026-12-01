@@ -11,7 +11,7 @@ use gpui::{
     Styled, Window, canvas, div, point, px,
 };
 use lyon::tessellation::StrokeOptions;
-use nodus_board::rails::diagram::{CHIP_H, CHIP_W};
+use nodus_board::rails::diagram::{CHIP_H, CHIP_W, PLACE_H, PLACE_W};
 use nodus_board::rails::order::{self, Tickets};
 use nodus_domain::{BoardRail, BoardTicket, PauseWhy, RailMode, SessionStatus, TicketSourceKind, TicketStatus, label};
 
@@ -26,9 +26,9 @@ use crate::theme::tokens::Tokens;
 pub const STUB_W: f32 = 44.0;
 const PERF_FROM: f32 = 6.0;
 const PERF_TO: f32 = 38.0;
-/// RAIL-110: the ID pill a chip folds down to.
-pub const PILL_W: f32 = 40.0;
-pub const PILL_H: f32 = 20.0;
+/// RAIL-110: the ID pill a chip folds down to, which its place is (RAIL-048).
+pub const PILL_W: f32 = PLACE_W as f32;
+pub const PILL_H: f32 = PLACE_H as f32;
 /// RAIL-044: the title's room: 8 in from the perforation and the right edge.
 const TITLE_W: f32 = CHIP_W as f32 - STUB_W - 16.0;
 /// RAIL-044: its font size, and how many lines it may take.
@@ -300,7 +300,7 @@ pub fn pr_label(url: &str) -> String {
     }
 }
 
-/// RAIL-048: a place's words: `T-41 → Review`.
+/// RAIL-048: what a place says when the pointer rests on it: `T-41 → Review`.
 pub fn place_text(ticket: &BoardTicket, to: &str) -> String {
     format!("{} → {to}", label(ticket.number))
 }
@@ -459,7 +459,7 @@ pub fn chip(ticket: &BoardTicket, look: ChipLook, z: f32, t: &Tokens, window: &m
 }
 
 /// The lane's own colour in a chip's box, so arrows passing under a faded
-/// chip or a place don't show through it.
+/// chip don't show through it.
 pub fn underlay(t: &Tokens) -> Div {
     div()
         .absolute()
@@ -472,57 +472,44 @@ pub fn underlay(t: &Tokens) -> Div {
         .child(div().size_full().rounded(fu(8.)).bg(t.bg_sunken))
 }
 
-/// RAIL-048: where a ticket that moved on was: the chip's box, no fill, a
-/// dashed edge, `T-41 → Review`.
+/// RAIL-048: where a ticket that moved on was: the ID pill its chip folded
+/// down to (RAIL-110), no fill, a dashed edge, `T-41`.
 pub fn place(text: String, opacity: f32, z: f32, t: &Tokens) -> Div {
     let color = t.border_strong;
     div()
         .absolute()
         .left_0()
         .top_0()
-        .w(fu(CHIP_W as f32))
-        .h(fu(CHIP_H as f32))
-        .child(underlay(t))
+        .w(fu(PILL_W))
+        .h(fu(PILL_H))
+        .opacity(opacity)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    dashed_rect(bounds.origin, w, h, h / 2.0, z, (4.0 * z, 3.0 * z), color, window);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
         .child(
             div()
                 .absolute()
                 .inset_0()
-                .opacity(opacity)
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let w = f32::from(bounds.size.width);
-                            let h = f32::from(bounds.size.height);
-                            dashed_rect(bounds.origin, w, h, 8.0 * z, z, (4.0 * z, 3.0 * z), color, window);
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .px(fu(8.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(fu(11.))
-                        .line_height(fu(14.))
-                        .font_features(fonts::tabular())
-                        .text_color(t.text_tertiary)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(text),
-                        ),
-                ),
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(fu(11.))
+                .line_height(fu(14.))
+                .font_features(fonts::tabular())
+                .text_color(t.text_tertiary)
+                .whitespace_nowrap()
+                .child(text),
         )
 }
 
