@@ -18,6 +18,26 @@ pub const ONE_SESSION: &str = "This session takes the rail’s tickets in turn: 
 /// RAIL-137: what ends a dropped session's step.
 pub const STEP_END: &str = "When it’s done, end your turn with a short summary of what you did and checked.";
 
+/// `"Code, Review and Release"`, with `word` before the last.
+pub fn joined(names: &[&str], word: &str) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} {word} {last}", rest.join(", ")),
+    }
+}
+
+/// RAIL-061, RAIL-148: what a ticket's first prompt says about `send_to`
+/// when its rail's arrows lead to two or more rails (`after`, their names).
+pub fn routing(after: &[&str]) -> Option<String> {
+    (after.len() > 1).then(|| {
+        format!(
+            "This rail sends finished tickets on to {}. Pick where this one goes with finish_ticket’s send_to: the names of the rails it should go to, or [] to keep it done here. Leave it out and it goes to all of them.",
+            joined(after, "and")
+        )
+    })
+}
+
 /// RAIL-060: `T-41 <title>`, cut to 60 units.
 pub fn session_name(ticket: &BoardTicket) -> String {
     slice_utf16(&format!("{} {}", ticket.label(), ticket.title), 0, SESSION_NAME_MAX)
@@ -77,12 +97,14 @@ pub enum Checkout<'a> {
 }
 
 /// RAIL-061: a ticket's first prompt. `earlier_rail` names the rail it was
-/// last done on, and `needs` are what it waits for, as tickets.
+/// last done on, `needs` are what it waits for, as tickets, and `after`
+/// names the rails its rail's arrows lead to (RAIL-148).
 pub fn first_prompt(
     ticket: &BoardTicket,
     rail: &BoardRail,
     earlier_rail: Option<&str>,
     needs: &[&BoardTicket],
+    after: &[&str],
     checkout: Checkout<'_>,
 ) -> String {
     let mut sections: Vec<String> = vec![lead(ticket, rail), ticket.brief.clone()];
@@ -129,6 +151,7 @@ pub fn first_prompt(
         _ => "Work only on this ticket.".to_owned(),
     });
     sections.push(FINISH_RULES.to_owned());
+    sections.extend(routing(after));
     join_sections(sections)
 }
 
@@ -351,6 +374,7 @@ mod tests {
             &code(),
             Some("Plan"),
             &[&need],
+            &["Review"],
             Checkout::Worktree { start: "origin/main" },
         );
         assert_eq!(
@@ -372,6 +396,7 @@ mod tests {
             &code(),
             Some("Plan"),
             &[],
+            &[],
             Checkout::Worktree {
                 start: "nodus/t-40-orders",
             },
@@ -390,7 +415,7 @@ mod tests {
             links: Vec::new(),
             ..t41()
         };
-        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::Folder);
+        let prompt = first_prompt(&t, &rail("code"), None, &[], &[], Checkout::Folder);
         assert_eq!(
             prompt,
             format!(
@@ -398,9 +423,29 @@ mod tests {
             )
         );
         // RAIL-068: a rail's one session takes them in turn.
-        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::OneSession);
+        let prompt = first_prompt(&t, &rail("code"), None, &[], &[], Checkout::OneSession);
         assert!(prompt.contains(&format!("\n\n{ONE_SESSION}\n\n{FINISH_RULES}")));
         assert!(!prompt.contains("Work only on this ticket."));
+    }
+
+    #[test]
+    fn rail_148_a_rail_with_two_rails_after_it_says_how_to_pick() {
+        let t = t41();
+        // One rail after it, or none: nothing to pick, so nothing said.
+        for after in [&[][..], &["Review"][..]] {
+            let prompt = first_prompt(&t, &rail("code"), None, &[], after, Checkout::Folder);
+            assert!(prompt.ends_with(FINISH_RULES), "{after:?}");
+        }
+        let prompt = first_prompt(&t, &rail("router"), None, &[], &["Fixer", "Building"], Checkout::Folder);
+        assert!(prompt.ends_with(&format!(
+            "{FINISH_RULES}\n\nThis rail sends finished tickets on to Fixer and Building. Pick where this one goes with finish_ticket’s send_to: the names of the rails it should go to, or [] to keep it done here. Leave it out and it goes to all of them."
+        )));
+        assert!(
+            routing(&["Fixer", "Building", "Docs"])
+                .unwrap()
+                .contains("on to Fixer, Building and Docs.")
+        );
+        assert_eq!(joined(&["Code", "Review"], "or"), "Code or Review");
     }
 
     #[test]
@@ -452,7 +497,7 @@ mod tests {
     #[test]
     fn rail_068_a_tickets_prompts_say_which_ticket() {
         let mut t = t41();
-        let first = first_prompt(&t, &code(), None, &[], Checkout::OneSession);
+        let first = first_prompt(&t, &code(), None, &[], &[], Checkout::OneSession);
         assert_eq!(prompt_ticket(&first), Some(41));
         assert_eq!(prompt_ticket(&step_prompt(&t, &code(), "Go on")), Some(41));
         let why = TryFailure::NoReport.for_claude();
@@ -466,7 +511,7 @@ mod tests {
             ..code()
         };
         assert_eq!(
-            prompt_ticket(&first_prompt(&t, &rail, None, &[], Checkout::OneSession)),
+            prompt_ticket(&first_prompt(&t, &rail, None, &[], &[], Checkout::OneSession)),
             Some(41)
         );
         // Anything else isn't a ticket's.
@@ -511,6 +556,7 @@ mod tests {
                 })
                 .collect(),
             prs: Vec::new(),
+            send_to: None,
         };
         assert_eq!(verdict(Some(&report(true, &[("a", true)]))), Ok(()));
         assert_eq!(verdict(None), Err(TryFailure::NoReport));

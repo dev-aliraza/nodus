@@ -13,6 +13,7 @@ use nodus_domain::{
 use nodus_store::BoardState;
 
 use super::order::{Tickets, WAITING_FOR_YOU, takes_a_place};
+use super::outputs::rails_after;
 use super::text::{self, Checkout, TryFailure};
 use super::{Retry, diagram};
 use crate::board::Board;
@@ -35,7 +36,8 @@ fn ticket_start(
         .map(|r| r.name.clone())
         .or_else(|| ticket.copied_from.as_ref().and(ticket.source.title.clone()));
     let needs: Vec<&BoardTicket> = ticket.needs.iter().filter_map(|n| board.tickets.get(n)).collect();
-    let prompt = text::first_prompt(&ticket, &rail, earlier.as_deref(), &needs, checkout);
+    let after: Vec<&str> = rails_after(board, &rail.id).iter().map(|r| r.name.as_str()).collect();
+    let prompt = text::first_prompt(&ticket, &rail, earlier.as_deref(), &needs, &after, checkout);
     let at = beside_rail(board, &rail);
     Some((ticket, rail, prompt, at))
 }

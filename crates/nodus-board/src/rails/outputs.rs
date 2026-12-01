@@ -74,6 +74,40 @@ pub fn outputs_of<'a>(links: impl IntoIterator<Item = &'a BoardLink>, rail_id: &
     out
 }
 
+/// RAIL-100, RAIL-148: the links that act for a ticket done on a rail: the
+/// rail's outputs, oldest first, less those to rails its session left out
+/// of `send_to` (every one when it's empty). Links to anything but a rail
+/// act whatever it picked, and with no `send_to` every link acts.
+pub fn routed<'a>(
+    links: impl IntoIterator<Item = &'a BoardLink>,
+    rail_id: &str,
+    send_to: Option<&[String]>,
+    is_rail: impl Fn(&str) -> bool,
+) -> Vec<&'a BoardLink> {
+    let mut out = outputs_of(links, rail_id);
+    if let Some(picked) = send_to {
+        out.retain(|l| match l.to.node.as_deref() {
+            Some(to) if is_rail(to) => picked.iter().any(|p| p == to),
+            _ => true,
+        });
+    }
+    out
+}
+
+/// RAIL-148: the rails a rail's arrows lead to, each once, in the order of
+/// its oldest arrow to each.
+pub fn rails_after<'a>(board: &'a BoardState, rail_id: &str) -> Vec<&'a BoardRail> {
+    let mut out: Vec<&BoardRail> = Vec::new();
+    for l in outputs_of(board.links.values(), rail_id) {
+        if let Some(to) = l.to.node.as_deref().and_then(|to| board.rails.get(to))
+            && !out.iter().any(|r| r.id == to.id)
+        {
+            out.push(to);
+        }
+    }
+    out
+}
+
 /// RAIL-025: whether a rail has an arrow to another rail, so its tickets
 /// move on rather than stay done.
 pub fn leads_to_a_rail<'a>(
@@ -442,6 +476,28 @@ mod tests {
     }
 
     #[test]
+    fn rail_148_send_to_leaves_out_the_rails_it_didnt_pick() {
+        let mut board = board_with_rails(&["code", "review", "docs"]);
+        board.links.insert("l1".into(), link("l1", "code", "review", 1.0));
+        board.links.insert("note".into(), link("note", "code", "n1", 2.0));
+        board.links.insert("l2".into(), link("l2", "code", "docs", 3.0));
+        board.links.insert("again".into(), link("again", "code", "review", 4.0));
+        let is_rail = |id: &str| board.rails.contains_key(id);
+        let acting = |send_to: Option<&[String]>| -> Vec<String> {
+            routed(board.links.values(), "code", send_to, is_rail)
+                .iter()
+                .map(|l| l.id.clone())
+                .collect()
+        };
+        assert_eq!(acting(None), ["l1", "note", "l2", "again"]);
+        assert_eq!(acting(Some(&["docs".to_owned()])), ["note", "l2"]);
+        assert_eq!(acting(Some(&[])), ["note"], "the note's arrow acts whatever was picked");
+        let after: Vec<&str> = rails_after(&board, "code").iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(after, ["review", "docs"], "each once, by its oldest arrow");
+        assert!(rails_after(&board, "docs").is_empty());
+    }
+
+    #[test]
     fn rail_065_a_done_ticket_keeps_its_report_and_pull_requests() {
         let mut t = ticket("t", 41, "code");
         t.status = TicketStatus::Working;
@@ -454,6 +510,7 @@ mod tests {
             summary: " Built the export. ".into(),
             checks: Vec::new(),
             prs: vec!["https://github.com/a/b/pull/93".into()],
+            send_to: None,
         });
         ticket_done(
             &mut t,
@@ -499,6 +556,7 @@ mod tests {
             summary: "Built it.".into(),
             checks: Vec::new(),
             prs: Vec::new(),
+            send_to: None,
         });
         board.tickets.insert("t".into(), t);
         assert_eq!(move_ticket(&mut board, "t", "review", 99.0), Some(Moved::On));

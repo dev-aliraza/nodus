@@ -2255,6 +2255,108 @@ async fn finish_ticket_keeps_the_report_of_a_ticket_session() {
     assert!(report.done);
     assert_eq!(report.prs, vec!["https://github.com/o/shop/pull/93"]);
     assert_eq!(report.checks.len(), 1);
+    assert_eq!(report.send_to, None, "left out, every arrow acts");
+}
+
+/// RAIL-148: finish_ticket's send_to names rails its ticket's rail leads
+/// to, kept on the report as their ids; any other rail is refused, naming
+/// the ones it can send to.
+#[tokio::test]
+async fn finish_ticket_sends_a_ticket_only_to_rails_its_rail_leads_to() {
+    let f = Fixture::new();
+    put_rail(&f, "router", "Router", 1.0);
+    put_rail(&f, "fixer", "Fixer", 2.0);
+    put_rail(&f, "building", "Building", 3.0);
+    put_rail(&f, "release", "Release", 4.0);
+    let arrow = |id: &str, from: &str, to: &str, at: f64| BoardLink {
+        id: id.into(),
+        from: LinkEnd::on(from),
+        to: LinkEnd::on(to),
+        color: InkColor::Graphite,
+        label: String::new(),
+        by: None,
+        transfer: None,
+        created_at: at,
+        style: Default::default(),
+        extra: Default::default(),
+    };
+    f.board.save_links(
+        "p1",
+        &[
+            arrow("to-fixer", "router", "fixer", 1.0),
+            arrow("to-building", "router", "building", 2.0),
+            arrow("on", "building", "release", 3.0),
+        ],
+    );
+    let ticket = f
+        .board
+        .add_ticket(
+            "p1",
+            "router",
+            &nodus_board::rails::NewTicket::from_you("Fix the footer"),
+        )
+        .unwrap();
+    let mut worker = node("worker", 0.0);
+    worker.set_rail(Some("router"));
+    worker.set_ticket(Some(&ticket.id));
+    f.add("p1", worker);
+    f.store.update(|s| {
+        let t = s.board_mut("p1").tickets.get_mut(&ticket.id).unwrap();
+        t.status = nodus_domain::TicketStatus::Working;
+        t.sessions = vec!["worker".into()];
+    });
+    let finish = |send_to: Value| {
+        f.handlers.finish_ticket(
+            "worker",
+            &json!({ "done": true, "summary": "It’s a fix.", "send_to": send_to }),
+        )
+    };
+    let sent_to = || f.board.ticket("p1", &ticket.id).unwrap().report.unwrap().send_to;
+    // By name (case aside) or id, each once, in the order given.
+    assert_eq!(
+        finish(json!(["fixer", "building", "Fixer"])).unwrap(),
+        json!({ "ok": true, "ticket": "T-1" })
+    );
+    assert_eq!(sent_to(), Some(vec!["fixer".to_owned(), "building".to_owned()]));
+    finish(json!(["Building"])).unwrap();
+    assert_eq!(sent_to(), Some(vec!["building".to_owned()]));
+    // None of them: it stays done on Router.
+    finish(json!([])).unwrap();
+    assert_eq!(sent_to(), Some(Vec::new()));
+    // A rail Router has no arrow to, on the board or not, is refused.
+    for asked in ["Release", "Router", "Ship"] {
+        assert_eq!(
+            err(finish(json!(["Fixer", asked]))),
+            format!("There’s no arrow from “Router” to “{asked}”. It can send to: Fixer, Building.")
+        );
+    }
+    assert_eq!(
+        err(finish(json!(3))),
+        "send_to lists rails by name, as list_rails gives them in after"
+    );
+    assert_eq!(
+        err(finish(json!([3]))),
+        "send_to lists rails by name, as list_rails gives them in after"
+    );
+    assert_eq!(
+        sent_to(),
+        Some(Vec::new()),
+        "a refused call leaves the last report as it was"
+    );
+    // A lone name is a list of one; null is left out.
+    finish(json!("Fixer")).unwrap();
+    assert_eq!(sent_to(), Some(vec!["fixer".to_owned()]));
+    finish(Value::Null).unwrap();
+    assert_eq!(sent_to(), None);
+    // A rail with no arrows to other rails can send it nowhere.
+    f.board
+        .remove_links("p1", &["to-fixer".to_owned(), "to-building".to_owned()]);
+    assert_eq!(
+        err(finish(json!(["Fixer"]))),
+        "There’s no arrow from “Router” to “Fixer”. It sends to no other rail, so leave send_to out."
+    );
+    finish(json!([])).unwrap();
+    assert_eq!(sent_to(), Some(Vec::new()));
 }
 
 /// RAIL-136: a server's board has no rails yet.

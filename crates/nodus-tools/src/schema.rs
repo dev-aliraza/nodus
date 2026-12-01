@@ -794,13 +794,14 @@ fn doc_tools() -> Vec<Value> {
 fn ticket_tools() -> Vec<Value> {
     vec![json!({
         "name": "finish_ticket",
-        "description": "Reports on the ticket you're working on, at the end of your work: done (true when every \"done when\" check passes), a two- or three-sentence summary of what you did and checked, the pull request's URL, and how each check went. Call it once, last, then end your turn.",
+        "description": "Reports on the ticket you're working on, at the end of your work: done (true when every \"done when\" check passes), a two- or three-sentence summary of what you did and checked, the pull request's URL, and how each check went. When it's done, its rail's arrows send it on to the next rails; send_to picks which of them it goes to, and [] keeps it done on this rail. Call it once, last, then end your turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "done": { "type": "boolean", "description": "true when every \"done when\" check passes." },
                 "summary": { "type": "string", "description": "Two or three sentences on what you did and checked, or what’s in the way." },
                 "pull_requests": { "type": "array", "items": { "type": "string" }, "description": "The pull requests’ URLs." },
+                "send_to": { "type": "array", "items": { "type": "string" }, "description": "The rails this ticket goes on to, by name, from those its rail's arrows lead to (list_rails gives them as after). [] keeps it done on this rail. Leave it out to send it along every arrow." },
                 "checks": {
                     "type": "array",
                     "description": "How each \"done when\" check went.",
