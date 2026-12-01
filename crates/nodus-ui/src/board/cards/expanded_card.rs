@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, CursorStyle, DispatchPhase, FontWeight, Global, HitboxBehavior, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Rgba, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, px,
-    radians, svg,
+    MouseButton, ParentElement, Rgba, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, radians,
+    svg,
 };
 use nodus_domain::{AgentInfo, SessionUsage};
 use nodus_git::labels;
@@ -240,7 +240,10 @@ pub fn body(
         .when_some(term, |d, el| d.child(div().size_full().child(el)))
         .when_some(overlay, ParentElement::child)
         .when(chat, |d| {
-            // The list scrolls in bubble. Keep vertical input local even at its ends.
+            // XCARD-027: the board's capture has already sent sideways runs
+            // to the board. What it left here is the chat's: the list
+            // scrolls it in bubble, and it stays here even at either end.
+            // Messages too short to scroll leave it to the board.
             let actions = env.actions.clone();
             let chat_id = id.clone();
             let chats = host.clone();
@@ -263,10 +266,9 @@ pub fn body(
                             if !hitbox.should_handle_scroll(window) {
                                 return;
                             }
-                            let delta = e.delta.pixel_delta(px(20.));
                             match chats.as_ref().and_then(|h| h.messages_scrollable(&chat_id, window, cx)) {
-                                Some(true) if delta.y.abs() >= delta.x.abs() => list_took_scroll.set(true),
-                                Some(_) => {
+                                Some(true) => list_took_scroll.set(true),
+                                Some(false) => {
                                     actions.wheel(e, cx);
                                     cx.stop_propagation();
                                 }

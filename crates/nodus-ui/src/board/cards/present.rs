@@ -574,18 +574,27 @@ impl ExpandedStart {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoardPan {
-    Free,
-    Horizontal,
-}
-
-/// The board observes the start of each gesture in capture. Once an event
-/// moves the viewport, subsequent packets stay with it until a new gesture.
+/// Where each wheel event over the board goes (XCARD-027, XCARD-028). Over
+/// a card that scrolls, an event up or down is the card's and never pans
+/// the board, and one sideways pans the board sideways only. Anywhere else
+/// the board pans either way, and once it has, it pans either way for the
+/// rest of the scrolling, over cards that scroll too, until the scrolling
+/// stops for [`GESTURE_GAP`]. Which way a run of events over a card goes is
+/// kept until another way clearly wins ([`SWITCH`]), so a swipe's wobble
+/// doesn't hand it back and forth; a new touch, a pause of [`GESTURE_GAP`]
+/// or leaving the card decides afresh.
 #[derive(Debug, Clone, Default)]
 pub struct WheelArbiter {
     last: Option<Instant>,
-    pan: Option<BoardPan>,
+    /// The board panned in this gesture: its momentum is the board's.
+    board: bool,
+    /// The board panned either way in this scrolling: it keeps all of it,
+    /// whatever comes under the pointer.
+    free: bool,
+    /// Over a card, whether the events go across it (pan the board
+    /// sideways) rather than along it (scroll the card); `None` until one
+    /// over a card says.
+    across: Option<bool>,
     /// The fingers left the trackpad: the gesture's events are its momentum
     /// until they touch it again.
     coasting: bool,
@@ -602,39 +611,78 @@ pub enum WheelPhase {
 
 pub const GESTURE_GAP: Duration = Duration::from_millis(250);
 
+/// How many times the other way a wheel event over a card must go to turn
+/// the run of events that way.
+pub const SWITCH: f64 = 2.0;
+
 impl WheelArbiter {
+    /// A wheel event at `now`, before anything under the pointer sees it.
     pub fn saw(&mut self, now: Instant, phase: WheelPhase) {
-        if phase == WheelPhase::Began || self.last.is_none_or(|t| now.saturating_duration_since(t) > GESTURE_GAP) {
-            self.pan = None;
-            self.coasting = false;
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) > GESTURE_GAP) {
+            *self = Self::default();
         }
         self.last = Some(now);
-        if phase == WheelPhase::Ended {
-            self.coasting = true;
+        match phase {
+            WheelPhase::Began => {
+                self.coasting = false;
+                self.across = None;
+            }
+            WheelPhase::Ended => self.coasting = true,
+            WheelPhase::Moved => {}
         }
     }
 
+    /// An event moving `dx`, `dy` over a card that scrolls: whether it pans
+    /// the board sideways, rather than being the card's. A card's own
+    /// momentum stays the card's.
+    pub fn across(&mut self, dx: f64, dy: f64) -> bool {
+        let (x, y) = (dx.abs(), dy.abs());
+        if x == 0.0 && y == 0.0 {
+            return self.across.unwrap_or(false);
+        }
+        let across = if self.coasting && !self.board {
+            false
+        } else {
+            match self.across {
+                Some(true) => y <= x * SWITCH,
+                Some(false) => x > y * SWITCH,
+                None => x > y,
+            }
+        };
+        self.across = Some(across);
+        across
+    }
+
+    /// The pointer isn't over a card that scrolls: the next one it meets
+    /// decides afresh.
+    pub fn off_card(&mut self) {
+        self.across = None;
+    }
+
+    /// Whether the board has panned in this gesture.
     pub fn board_scrolls(&self) -> bool {
-        self.pan.is_some()
+        self.board
     }
 
-    pub fn horizontal_pan(&self) -> bool {
-        self.pan == Some(BoardPan::Horizontal)
+    /// The board panned either way (not just across a card): the rest of
+    /// the scrolling is its.
+    pub fn pan_freely(&mut self) {
+        self.free = true;
     }
 
-    pub fn start_horizontal_pan(&mut self) {
-        if self.pan.is_none() && !self.coasting {
-            self.pan = Some(BoardPan::Horizontal);
-        }
+    /// Whether the board keeps the rest of the scrolling, over cards that
+    /// scroll too.
+    pub fn pans_freely(&self) -> bool {
+        self.free
     }
 
-    /// Take an unhandled wheel gesture. Momentum from an inner scroll area
+    /// Take an unhandled wheel event. Momentum from an inner scroll area
     /// stops at its edge; momentum from a board gesture continues panning.
     pub fn claim_board(&mut self) -> bool {
-        if self.coasting && self.pan.is_none() {
+        if self.coasting && !self.board {
             return false;
         }
-        self.pan.get_or_insert(BoardPan::Free);
+        self.board = true;
         true
     }
 }
@@ -1340,49 +1388,101 @@ mod tests {
     }
 
     #[test]
-    fn hands_wheel_gestures_to_one_owner() {
-        // XCARD-027, XCARD-028
+    fn over_a_card_up_and_down_is_the_cards_and_sideways_the_boards() {
+        // XCARD-027
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut w = WheelArbiter::default();
+        w.saw(ms(0), WheelPhase::Began);
+        // A touch's first event carries nothing and decides nothing.
+        assert!(!w.across(0.0, 0.0));
+        w.saw(ms(16), WheelPhase::Moved);
+        assert!(!w.across(1.0, 8.0));
+        // A swipe's wobble keeps it on the card; a clear turn hands it over.
+        w.saw(ms(32), WheelPhase::Moved);
+        assert!(!w.across(6.0, 5.0));
+        w.saw(ms(48), WheelPhase::Moved);
+        assert!(w.across(12.0, 5.0));
+        w.saw(ms(64), WheelPhase::Moved);
+        assert!(w.across(5.0, 6.0));
+        w.saw(ms(80), WheelPhase::Moved);
+        assert!(!w.across(2.0, 9.0));
+        // A new touch decides afresh, with no lean either way.
+        w.saw(ms(96), WheelPhase::Began);
+        w.saw(ms(112), WheelPhase::Moved);
+        assert!(w.across(6.0, 5.0));
+        // So does leaving the card.
+        w.off_card();
+        w.saw(ms(128), WheelPhase::Moved);
+        assert!(!w.across(5.0, 6.0));
+    }
+
+    #[test]
+    fn a_tilt_wheel_switches_at_each_notch() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut w = WheelArbiter::default();
         w.saw(ms(0), WheelPhase::Moved);
-        assert!(!w.board_scrolls());
+        assert!(w.across(100.0, 0.0));
+        w.saw(ms(40), WheelPhase::Moved);
+        assert!(!w.across(0.0, 100.0));
+        w.saw(ms(80), WheelPhase::Moved);
+        assert!(w.across(-100.0, 0.0));
+    }
+
+    #[test]
+    fn momentum_stays_with_what_it_moved() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // A card's fling stays the card's, even as it trails off sideways,
+        // and never pans the board.
+        let mut w = WheelArbiter::default();
+        w.saw(ms(0), WheelPhase::Began);
+        w.saw(ms(16), WheelPhase::Moved);
+        assert!(!w.across(0.0, 20.0));
+        w.saw(ms(32), WheelPhase::Ended);
+        w.saw(ms(48), WheelPhase::Moved);
+        assert!(!w.across(3.0, 0.5));
+        assert!(!w.claim_board());
+        // The board's fling goes on panning it.
+        let mut w = WheelArbiter::default();
+        w.saw(ms(0), WheelPhase::Began);
         assert!(w.claim_board());
-        // Fast packets crossing a card, including two in the same frame.
-        for at in [0, 1, 90, 200] {
-            w.saw(ms(at), WheelPhase::Moved);
-            assert!(w.board_scrolls());
-        }
-        w.saw(ms(201), WheelPhase::Began);
-        assert!(!w.board_scrolls());
+        w.saw(ms(16), WheelPhase::Ended);
+        w.saw(ms(32), WheelPhase::Moved);
         assert!(w.claim_board());
-        w.saw(ms(500), WheelPhase::Moved);
+        assert!(w.across(20.0, 1.0));
+        // A pause of a quarter second starts a new gesture.
+        w.saw(ms(300), WheelPhase::Moved);
         assert!(!w.board_scrolls());
     }
 
     #[test]
-    fn card_horizontal_pan_stays_on_its_axis_until_the_next_gesture() {
-        let start = Instant::now();
-        let mut wheel = WheelArbiter::default();
-        wheel.saw(start, WheelPhase::Began);
-        wheel.start_horizontal_pan();
-        assert!(wheel.claim_board());
-        assert!(wheel.horizontal_pan());
-        wheel.saw(start + Duration::from_millis(20), WheelPhase::Ended);
-        assert!(wheel.horizontal_pan());
-
-        wheel.saw(start + Duration::from_millis(40), WheelPhase::Began);
-        assert!(!wheel.board_scrolls());
-        assert!(!wheel.horizontal_pan());
-        // Momentum from a vertical scroll inside the card cannot start a pan.
-        wheel.saw(start + Duration::from_millis(60), WheelPhase::Ended);
-        wheel.start_horizontal_pan();
-        assert!(!wheel.claim_board());
-        // An existing free canvas pan can still cross a card diagonally.
-        wheel.saw(start + Duration::from_millis(500), WheelPhase::Moved);
-        assert!(wheel.claim_board());
-        wheel.start_horizontal_pan();
-        assert!(!wheel.horizontal_pan());
+    fn a_pan_under_way_keeps_the_board_until_the_scrolling_stops() {
+        // XCARD-027
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut w = WheelArbiter::default();
+        w.saw(ms(0), WheelPhase::Began);
+        assert!(w.claim_board());
+        w.pan_freely();
+        // Through the fling, and a swipe straight after it.
+        w.saw(ms(16), WheelPhase::Ended);
+        w.saw(ms(32), WheelPhase::Moved);
+        assert!(w.pans_freely());
+        w.saw(ms(200), WheelPhase::Began);
+        w.saw(ms(216), WheelPhase::Moved);
+        assert!(w.pans_freely());
+        // Stopping hands the next scroll to what's under the pointer.
+        w.saw(ms(500), WheelPhase::Began);
+        assert!(!w.pans_freely());
+        assert!(!w.across(1.0, 8.0));
+        // Panning sideways across a card doesn't.
+        let mut w = WheelArbiter::default();
+        w.saw(ms(0), WheelPhase::Moved);
+        assert!(w.across(12.0, 1.0));
+        assert!(w.claim_board());
+        assert!(!w.pans_freely());
     }
 
     #[test]

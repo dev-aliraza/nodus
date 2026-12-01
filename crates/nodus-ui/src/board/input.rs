@@ -1401,38 +1401,38 @@ impl BoardCanvas {
 
     // ---- the wheel and pinch -------------------------------------------------------------
 
+    /// XCARD-027: the board sees each wheel event first (capture) and
+    /// whatever nothing under the pointer took (bubble).
     pub(crate) fn route_scroll(&mut self, e: &ScrollEvent, phase: gpui::DispatchPhase, cx: &mut Context<'_, Self>) {
         use super::cards::present::WheelPhase;
         if phase == gpui::DispatchPhase::Capture {
-            let (dx, dy) = dom_delta(e.delta);
-            // A tilt wheel can switch axes without a touch-start or a pause.
-            let vertical_notch = matches!(e.delta, ScrollDelta::Lines(_)) && dy != 0.0 && dy.abs() >= dx.abs();
             let contact = match e.touch_phase {
                 gpui::TouchPhase::Started => WheelPhase::Began,
                 gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => WheelPhase::Ended,
-                gpui::TouchPhase::Moved if vertical_notch && self.wheel_gesture.horizontal_pan() => WheelPhase::Began,
                 gpui::TouchPhase::Moved => WheelPhase::Moved,
             };
             self.wheel_gesture.saw(std::time::Instant::now(), contact);
-            if !self.wheel_gesture.board_scrolls()
-                && !self.space
-                && !e.modifiers.control
-                && !e.modifiers.platform
-                && !e.modifiers.shift
-            {
-                if dx.abs() > dy.abs()
-                    && self.node_at(self.to_flow(e.position)).is_some_and(|n| {
-                        matches!(
-                            n.kind,
-                            NodeKind::Card { .. }
-                                | NodeKind::Archive { .. }
-                                | NodeKind::View { .. }
-                                | NodeKind::Doc { .. }
-                        )
-                    })
-                {
-                    self.wheel_gesture.start_horizontal_pan();
-                } else {
+            let m = e.modifiers;
+            // A pinch, the zoom key, Shift and Space are the board's wherever
+            // the pointer is (XCARD-028). So is the rest of a pan under way,
+            // over cards that scroll too, until the scrolling stops.
+            let board = self.space || m.control || m.platform || m.shift || self.wheel_gesture.pans_freely();
+            if !board {
+                if self.scrolls_under(e.position) {
+                    let (dx, dy) = dom_delta(e.delta);
+                    if self.wheel_gesture.across(dx, dy) {
+                        let notched = matches!(e.delta, ScrollDelta::Lines(_));
+                        saw_scroll(notched);
+                        self.scroll(e, notched, true, cx);
+                        cx.stop_propagation();
+                    }
+                    // Up or down is the card's: what in it scrolls takes it,
+                    // and what doesn't hands it back below.
+                    return;
+                }
+                self.wheel_gesture.off_card();
+                // A pan under way carries on over whatever doesn't scroll.
+                if !self.wheel_gesture.board_scrolls() {
                     return;
                 }
             }
@@ -1441,34 +1441,53 @@ impl BoardCanvas {
         cx.stop_propagation();
     }
 
+    /// Whether the pointer is over a card with something to scroll: an open
+    /// session's chat or terminal, an open doc, or the open archive's
+    /// results (BOARD-077).
+    fn scrolls_under(&self, position: gpui::Point<Pixels>) -> bool {
+        let p = self.to_flow(position);
+        if self.stack_open()
+            && contains_point(self.zone(), p)
+            && super::layout::stack_scroll_max(self.stack_results().len()) > 0.0
+        {
+            return true;
+        }
+        let Some(board) = &self.board else { return false };
+        match self.node_at(p).map(|n| &n.kind) {
+            Some(NodeKind::Card { index, .. }) => board.cards.get(*index).is_some_and(is_expanded),
+            Some(NodeKind::Doc { index }) => board.docs.get(*index).is_some_and(|d| d.expanded == Some(true)),
+            _ => false,
+        }
+    }
+
     /// A wheel event over the board (the pane or a node that didn't take it).
     pub(crate) fn wheel(&mut self, e: &ScrollEvent, cx: &mut Context<'_, Self>) {
         let notched = matches!(e.delta, ScrollDelta::Lines(_));
         saw_scroll(notched);
-        self.scroll(e, notched, cx);
+        self.scroll(e, notched, false, cx);
     }
 
     /// A wheel a view's page didn't use (VIEW-047): a mouse's when the last
     /// scroll the app saw was. A ctrl-wheel is a pinch there (a touchpad's
-    /// arrives that way off a Mac), so it zooms as one.
+    /// arrives that way off a Mac), so it zooms as one. Over the page, a
+    /// sideways run pans the board sideways only.
     pub(crate) fn page_wheel(&mut self, e: &ScrollEvent, cx: &mut Context<'_, Self>) {
         self.wheel_gesture
             .saw(std::time::Instant::now(), super::cards::present::WheelPhase::Moved);
-        let (dx, dy) = dom_delta(e.delta);
-        if dx.abs() > dy.abs() && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.shift {
-            self.wheel_gesture.start_horizontal_pan();
-        }
         let notched = LAST_NOTCHED.load(Ordering::Relaxed) && !e.modifiers.control;
-        self.scroll(e, notched, cx);
+        let m = e.modifiers;
+        let (dx, dy) = dom_delta(e.delta);
+        let across = !(m.control || m.platform || m.shift || self.wheel_gesture.pans_freely())
+            && self.wheel_gesture.across(dx, dy);
+        self.scroll(e, notched, across, cx);
     }
 
     /// `notched`: the scroll came from a mouse's wheel, not a trackpad or a
-    /// Magic Mouse.
-    fn scroll(&mut self, e: &ScrollEvent, notched: bool, cx: &mut Context<'_, Self>) {
+    /// Magic Mouse. `across`: it crosses a card that scrolls, so it pans the
+    /// board sideways only.
+    fn scroll(&mut self, e: &ScrollEvent, notched: bool, across: bool, cx: &mut Context<'_, Self>) {
         let platform = Platform::CURRENT;
         let (dx, mut dy) = dom_delta(e.delta);
-        let across =
-            self.wheel_gesture.horizontal_pan() && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.shift;
         if across {
             dy = 0.0;
         }
@@ -1477,17 +1496,19 @@ impl BoardCanvas {
         }
         let m = e.modifiers;
         let (px, py) = self.local(e.position);
-        // BOARD-077: the open panel's results scroll.
+        // BOARD-077: the open panel's results scroll, unless the board is
+        // panning through them.
         if self.stack_open()
-            && !self.wheel_gesture.board_scrolls()
+            && !across
             && !m.control
             && !m.platform
             && !m.shift
             && !self.space
+            && !self.wheel_gesture.pans_freely()
         {
             let max = super::layout::stack_scroll_max(self.stack_results().len());
             let next = (self.stack_scroll.min(max) + dy / self.viewport.zoom).clamp(0.0, max);
-            if max > 0.0 && dy.abs() >= dx.abs() && contains_point(self.zone(), self.to_flow(e.position)) {
+            if max > 0.0 && contains_point(self.zone(), self.to_flow(e.position)) {
                 if next == self.stack_scroll {
                     return;
                 }
@@ -1508,6 +1529,9 @@ impl BoardCanvas {
         }
         if !self.wheel_gesture.claim_board() {
             return;
+        }
+        if !across {
+            self.wheel_gesture.pan_freely();
         }
         let zoom_key = if platform.is_mac() { m.platform } else { m.control };
         let wheel_zooms = notched && !self.space && self.state.read(cx).wheel_zoom();
