@@ -150,6 +150,7 @@ impl Nodus {
                         summary: board.last_words(session_id).unwrap_or_default(),
                         checks: Vec::new(),
                         prs: Vec::new(),
+                        send_to: None,
                     };
                     board.set_ticket_report(project_id, &ticket.id, report);
                 }
@@ -491,6 +492,7 @@ mod tests {
                 })
                 .collect(),
             prs: Vec::new(),
+            send_to: None,
         }
     }
 

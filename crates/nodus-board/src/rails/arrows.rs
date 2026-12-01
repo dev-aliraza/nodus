@@ -1,11 +1,11 @@
 //! What a rail's arrows do with a ticket done on it, the board's side
-//! (RAIL-100…RAIL-106): moved or copied to the next rail, a line added to a
-//! sticky note, and the messages a linked Claude card is to get, which the
-//! core delivers.
+//! (RAIL-100…RAIL-106, RAIL-148): moved or copied to the next rail its
+//! session picked, a line added to a sticky note, and the messages a linked
+//! Claude card is to get, which the core delivers.
 
 use nodus_domain::{RailEventKind, SessionKind, Transfer};
 
-use super::outputs::{GONE_ROUND, Moved, add_line, copy_ticket, move_ticket, note_line, outputs_of};
+use super::outputs::{GONE_ROUND, Moved, add_line, copy_ticket, move_ticket, note_line, routed};
 use super::{brain, text};
 use crate::board::Board;
 use crate::cards::set;
@@ -23,8 +23,9 @@ impl Board {
     /// (RAIL-103, RAIL-104), to a free sticky note it adds a line (RAIL-106),
     /// and to a Claude card on the board it sends a message, given back for
     /// the core to deliver (RAIL-105). Links to anything else do nothing,
-    /// and a rail with none keeps the ticket, done. Nothing for a ticket
-    /// that isn't done.
+    /// and a rail with none keeps the ticket, done. When its session picked
+    /// rails with `send_to`, only the links to those rails act (RAIL-148).
+    /// Nothing for a ticket that isn't done.
     pub fn send_along(&self, project_id: &str, ticket_id: &str) -> Vec<RailMessage> {
         let now = self.now();
         let mut changed = false;
@@ -36,10 +37,13 @@ impl Board {
             let Some(rail) = board.rails.get(&ticket.rail).cloned() else {
                 return Vec::new();
             };
-            let links: Vec<_> = outputs_of(board.links.values(), &rail.id)
-                .into_iter()
-                .cloned()
-                .collect();
+            let send_to = ticket.report.as_ref().and_then(|r| r.send_to.as_deref());
+            let links: Vec<_> = routed(board.links.values(), &rail.id, send_to, |id| {
+                board.rails.contains_key(id)
+            })
+            .into_iter()
+            .cloned()
+            .collect();
             let mut messages = Vec::new();
             let mut moved = false;
             for link in links {
