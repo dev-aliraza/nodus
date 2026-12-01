@@ -93,7 +93,7 @@ pub use board::BoardApi;
 pub use board::images_dir as board_images_dir;
 pub use capture::{CaptureApi, CaptureSystem, WindowSize};
 pub use coordinator::CoordinatorApi;
-pub use docs::{DocSave, DocsApi};
+pub use docs::{DocAsked, DocSave, DocsApi};
 pub use error::{CommandError, CommandResult};
 pub use feedback::{AreaShot, FeedbackApi};
 pub use git::GitApi;

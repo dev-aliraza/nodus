@@ -4,7 +4,7 @@
 //! opening them in place and in the session window, folding them back, and
 //! taking them off.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -158,6 +158,8 @@ pub struct DocFiles {
     pub read: HashMap<String, Rc<ReadDoc>>,
     pub changes: HashMap<String, DocChange>,
     pub said: HashMap<String, DocSaid>,
+    /// DOC-084: the docs whose Claude shows beside them, while the app runs.
+    pub claude_shown: HashSet<String>,
 }
 
 impl DocFiles {
@@ -294,6 +296,63 @@ impl AppState {
         self.session_window.contains(&doc_pane(doc_id))
     }
 
+    /// DOC-084: whether a doc's Claude shows beside it (on the board, or in
+    /// its pane when the window was full).
+    pub fn shows_doc_claude(&self, doc_id: &str) -> bool {
+        self.docs.claude_shown.contains(doc_id)
+    }
+
+    /// DOC-084: `Its Claude` pressed: it shows beside the doc, or, showing,
+    /// it hides.
+    pub(crate) fn toggle_doc_claude(&mut self, doc_id: &str, cx: &mut Context<'_, Self>) {
+        if self.docs.claude_shown.remove(doc_id) {
+            cx.notify();
+            return;
+        }
+        // Read here, not through the editor, which reads this state.
+        let claude = crate::doc_editor::find(doc_id, cx)
+            .and_then(|e| e.read(cx).known_claude_id())
+            .or_else(|| {
+                let board = self.board.as_ref()?;
+                board.docs.iter().find(|d| d.id == doc_id)?.session_id.clone()
+            });
+        if let Some(id) = claude.filter(|id| self.session_window.contains(id)) {
+            self.close_pane(&id, cx);
+            return;
+        }
+        self.show_doc_claude(doc_id, cx);
+    }
+
+    /// DOC-084, DOC-081: a doc's Claude shown beside it, started idle when it
+    /// has none: in a pane of its own beside the doc's in the session window
+    /// while there's room (SPLIT-004), else in a column beside its text.
+    pub(crate) fn show_doc_claude(&mut self, doc_id: &str, cx: &mut Context<'_, Self>) {
+        let Some(board) = self.board.as_ref() else { return };
+        let (project_id, doc) = (board.project.id.clone(), doc_id.to_owned());
+        let nodus = self.nodus.clone();
+        let rt = crate::board::core_rt(cx);
+        cx.spawn(async move |this, cx| {
+            let asked = doc.clone();
+            let claude =
+                crate::board::on_core(&rt, async move { nodus.docs().claude(&project_id, &asked).await }).await;
+            let _ = this.update(cx, |s, cx| match claude {
+                Ok(id) => {
+                    if let Some(editor) = crate::doc_editor::find(&doc, cx) {
+                        editor.update(cx, |e, _| e.set_claude_id(id.clone()));
+                    }
+                    if s.doc_in_window(&doc) && s.session_window.has_room() {
+                        s.open_beside(&id, cx);
+                    } else {
+                        s.docs.claude_shown.insert(doc);
+                    }
+                    cx.notify();
+                }
+                Err(err) => tracing::warn!("[docs] couldn’t show its Claude: {}", err.message),
+            });
+        })
+        .detach();
+    }
+
     /// A doc the core put on the board, there at once.
     pub(crate) fn upsert_doc(&mut self, doc: BoardDoc, cx: &mut Context<'_, Self>) {
         let Some(board) = self.board.as_mut() else { return };
@@ -382,6 +441,7 @@ impl AppState {
             self.docs.read.remove(id);
             self.docs.changes.remove(id);
             self.docs.said.remove(id);
+            self.docs.claude_shown.remove(id);
             // Its pane closes with it, and the lists drop it (SPLIT-021).
             self.session_window.remove(&doc_pane(id));
         }
@@ -632,16 +692,35 @@ impl BoardCanvas {
     /// `h` as its text's size. The board takes the new box before letting
     /// go of the live one, or the doc would glide back to its old size.
     pub(crate) fn resize_doc(&mut self, doc_id: &str, rect: nodus_domain::Rect, cx: &mut Context<'_, Self>) {
+        // DOC-031: its Claude's column isn't its text's.
+        let claude = if self.state.read(cx).shows_doc_claude(doc_id) {
+            BoardDoc::CLAUDE_W
+        } else {
+            0.0
+        };
         let patch = DocPatch {
             x: Some(rect.x),
             y: Some(rect.y),
-            w: Some(rect.w),
+            w: Some(rect.w - claude),
             h: Some(rect.h),
             expanded: None,
         };
         self.state.update(cx, |s, cx| s.change_doc(doc_id, patch, cx));
         self.sync(cx);
         self.hold_rect(doc_id.to_owned(), None, cx);
+    }
+
+    /// DOC-084: `Its Claude`, from the open doc or its menu: a closed doc
+    /// opens with it beside its text.
+    pub(crate) fn toggle_doc_claude(&mut self, doc_id: &str, cx: &mut Context<'_, Self>) {
+        let Some(doc) = self.doc(doc_id).cloned() else { return };
+        let in_window = self.state.read(cx).doc_in_window(doc_id);
+        if !doc.is_open() && !in_window {
+            self.open_doc(doc_id, cx);
+            self.state.update(cx, |s, cx| s.show_doc_claude(doc_id, cx));
+            return;
+        }
+        self.state.update(cx, |s, cx| s.toggle_doc_claude(doc_id, cx));
     }
 
     /// DOC-035: `Open in the session window`: in a pane beside the panes on

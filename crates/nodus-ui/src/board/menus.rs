@@ -614,8 +614,8 @@ impl BoardCanvas {
         ]
     }
 
-    /// DOC-025: a doc's menu: `Open`, `Open in the session window`, then
-    /// where its file is, then taking it off; its Claude comes with Part 3.
+    /// DOC-025: a doc's menu: `Open`, `Open in the session window`, `Its
+    /// Claude`, then where its file is, then taking it off.
     /// Remove acts on the selected docs when this one is among them. A
     /// read-only board's has `Open` and `Copy path` only.
     fn doc_menu(&self, doc: &nodus_domain::BoardDoc, folder: &str, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
@@ -624,6 +624,10 @@ impl BoardCanvas {
         let window_id = doc.id.clone();
         let in_window = item(me, "Open in the session window", Icon::Maximize2, move |c, cx| {
             c.doc_to_window(&window_id, cx);
+        });
+        let claude_id = doc.id.clone();
+        let its_claude = item(me, "Its Claude", Icon::Sparkles, move |c, cx| {
+            c.toggle_doc_claude(&claude_id, cx);
         });
         let copy = doc.path.clone();
         let copy_path = MenuItem::Item {
@@ -659,7 +663,7 @@ impl BoardCanvas {
         } else {
             vec![doc.id.clone()]
         };
-        [open, in_window, MenuItem::Separator, reveal, copy_path]
+        [open, in_window, its_claude, MenuItem::Separator, reveal, copy_path]
             .into_iter()
             .chain(self.thing_items(&doc.id, me))
             .chain([

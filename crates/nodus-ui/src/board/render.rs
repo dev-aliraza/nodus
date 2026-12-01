@@ -527,6 +527,15 @@ impl BoardCanvas {
                 // DOC-040: the doc's editor, once it's open.
                 let editor =
                     open.then(|| crate::doc_editor::editor(&doc.id, &self.project_id, &doc.path, &self.state, cx));
+                // DOC-022, DOC-084: its Claude, which isn't on the canvas's cards.
+                let (claude, shows_claude) = {
+                    let s = self.state.read(cx);
+                    let claude = doc.session_id.as_ref().and_then(|id| {
+                        let card = s.board.as_ref()?.cards.iter().find(|c| &c.node.session_id == id)?;
+                        Some((id.clone(), card.status, card.live))
+                    });
+                    (claude, s.shows_doc_claude(&doc.id))
+                };
                 renderers.doc(
                     DocNode {
                         node: state,
@@ -537,6 +546,8 @@ impl BoardCanvas {
                         message,
                         editor,
                         read_only: self.read_only(),
+                        claude,
+                        shows_claude,
                     },
                     board,
                     window,

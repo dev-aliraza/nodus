@@ -4,7 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use nodus_domain::{BoardDoc, Rect, is_markdown, js};
+use nodus_domain::{BoardDoc, BoardNode, Rect, claude_title, is_markdown, js};
 use nodus_store::BoardState;
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -479,7 +479,65 @@ pub fn remove_docs(board: &mut BoardState, ids: &[String]) -> Vec<BoardDoc> {
         crate::shapes::prune_links(board);
         crate::frames::prune_groups(board);
     }
+    // DOC-027: its Claude's node goes with it, as a view's brain's does;
+    // its transcript stays, hidden from discovery.
+    for claude in gone.iter().filter_map(|d| d.session_id.as_deref()) {
+        if board.nodes.shift_remove(claude).is_some() && !board.hidden.iter().any(|h| h == claude) {
+            board.hidden.push(claude.to_owned());
+        }
+    }
     gone
+}
+
+/// DOC-002, DOC-081: a doc's Claude's node, kept in the board's cards but
+/// not drawn (DOC-083), and the doc given its session. Gives the session
+/// the doc had before, to put back if this one can't start; none when the
+/// doc is gone.
+pub fn give_claude(board: &mut BoardState, doc_id: &str, session_id: &str, now: f64) -> Option<Option<String>> {
+    let doc = board.docs.get_mut(doc_id)?;
+    let mut node = BoardNode {
+        session_id: session_id.to_owned(),
+        kind: None,
+        x: doc.x,
+        y: doc.y,
+        archived: false,
+        title: Some(claude_title(&doc.path)),
+        parents: None,
+        created_by_app: Some(true),
+        run_of: None,
+        expanded: None,
+        view_of: None,
+        // DOC-080: in auto mode, as the board's sessions and brains are.
+        auto_mode: Some(true),
+        from_view: None,
+        created_at: now,
+        w: None,
+        h: None,
+        archived_at: None,
+        section_id: None,
+        extra: Map::new(),
+    };
+    node.set_doc_of(Some(doc_id));
+    let previous = doc.session_id.replace(session_id.to_owned());
+    board.nodes.insert(session_id.to_owned(), node);
+    Some(previous)
+}
+
+/// A doc's Claude that couldn't start: its node goes, and the doc gets
+/// back the session it had before (DOC-081).
+pub fn take_back_claude(board: &mut BoardState, doc_id: &str, session_id: &str, previous: Option<String>) {
+    board.nodes.shift_remove(session_id);
+    if let Some(doc) = board.docs.get_mut(doc_id)
+        && doc.session_id.as_deref() == Some(session_id)
+    {
+        doc.session_id = previous;
+    }
+}
+
+/// DOC-080: a doc's Claude's node, while the doc and its node are there.
+pub fn claude_node<'a>(board: &'a BoardState, doc_id: &str) -> Option<&'a BoardNode> {
+    let id = board.docs.get(doc_id)?.session_id.as_deref()?;
+    board.nodes.get(id).filter(|n| n.doc_of().as_deref() == Some(doc_id))
 }
 
 impl Board {
@@ -519,7 +577,7 @@ impl Board {
             state
                 .board(project_id)
                 .and_then(|b| b.nodes.get(session_id))
-                .and_then(nodus_domain::BoardNode::worktree)
+                .and_then(BoardNode::worktree)
                 .map(|w| PathBuf::from(w.path))
         });
         Ok(session_doc_path(&folder, worktree.as_deref(), given)?)
@@ -747,6 +805,44 @@ mod tests {
     }
 
     #[test]
+    fn doc_002_doc_081_its_claude_is_a_node_not_drawn() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "docs/work/billing/spec.md", at(2000.0, 2000.0), None, 1.0)
+            .unwrap()
+            .doc;
+        assert_eq!(give_claude(&mut board, &doc.id, "s1", 7.0), Some(None));
+        let node = claude_node(&board, &doc.id).unwrap();
+        assert_eq!(
+            nodus_domain::json::to_string(node).unwrap(),
+            format!(
+                r#"{{"sessionId":"s1","x":{x},"y":{y},"archived":false,"title":"billing/spec.md’s Claude","createdByApp":true,"autoMode":true,"createdAt":7,"docOf":"{id}"}}"#,
+                x = doc.x,
+                y = doc.y,
+                id = doc.id
+            )
+        );
+        assert!(node.off_board(), "DOC-083");
+        assert!(active_cards(&board).next().is_none(), "not among the active cards");
+        // One that can't start goes, and the doc gets back what it had.
+        assert_eq!(give_claude(&mut board, &doc.id, "s2", 8.0), Some(Some("s1".into())));
+        take_back_claude(&mut board, &doc.id, "s2", Some("s1".into()));
+        assert!(!board.nodes.contains_key("s2"));
+        assert_eq!(claude_node(&board, &doc.id).unwrap().session_id, "s1");
+        assert_eq!(give_claude(&mut board, "gone", "s3", 9.0), None);
+    }
+
+    #[test]
+    fn doc_027_its_claude_goes_with_it_and_its_transcript_stays_hidden() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "a.md", at(2000.0, 2000.0), None, 1.0).unwrap().doc;
+        give_claude(&mut board, &doc.id, "s1", 2.0);
+        let gone = remove_docs(&mut board, std::slice::from_ref(&doc.id));
+        assert_eq!(gone[0].session_id.as_deref(), Some("s1"));
+        assert!(board.nodes.is_empty());
+        assert_eq!(board.hidden, ["s1"], "its transcript isn't discovered as a card");
+    }
+
+    #[test]
     fn doc_063_slugs_a_new_docs_name() {
         assert_eq!(doc_slug("Saved searches"), "saved-searches");
         assert_eq!(doc_slug("  Team billing: v2!! "), "team-billing-v2");
@@ -895,7 +991,7 @@ mod tests {
         );
     }
 
-    fn card(id: &str, x: f64, y: f64) -> nodus_domain::BoardNode {
+    fn card(id: &str, x: f64, y: f64) -> BoardNode {
         serde_json::from_value(
             serde_json::json!({ "sessionId": id, "x": x, "y": y, "archived": false, "createdAt": 1 }),
         )
