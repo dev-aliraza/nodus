@@ -822,10 +822,7 @@ mod tests {
             )
         );
         assert!(node.off_board(), "DOC-083");
-        assert!(
-            active_cards(&board).next().is_none(),
-            "not among the active cards"
-        );
+        assert!(active_cards(&board).next().is_none(), "not among the active cards");
         // One that can't start goes, and the doc gets back what it had.
         assert_eq!(give_claude(&mut board, &doc.id, "s2", 8.0), Some(Some("s1".into())));
         take_back_claude(&mut board, &doc.id, "s2", Some("s1".into()));
