@@ -1,10 +1,11 @@
-//! The ring (spec 11 RING): a long press on the empty board opens a pie of
-//! things to make there, around the pointer. A flick toward one and letting
-//! go makes it; let go in the middle, the ring stays for a click. Held still
-//! in its middle instead, the board listens there (RING-010, `spot`).
+//! The ring (spec 11 RING): a second's press on the empty board opens a pie
+//! of things to make there, around the pointer. A flick toward one and
+//! letting go makes it; let go in the middle, the ring stays for a click, and
+//! dragged well past it, it closes. One wedge speaks instead: the board
+//! listens on the spot (RING-010, `spot`) until a press on it lets go.
 //!
-//! The hold and the rest in the middle are timed by the frames that draw
-//! their arcs, so nothing here runs between frames.
+//! The hold is timed by the frames that draw its arc, so nothing here runs
+//! between frames.
 
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use gpui::{
 use nodus_board::geometry::Point;
 use nodus_board::ink_draw::size_at;
 use nodus_domain::{Rect, SessionKind, ShapeKind};
+use nodus_voice::controller::Phase;
 
 use super::icons::{OvIcon, ov_icon};
 use crate::board::canvas::{BoardCanvas, Gesture};
@@ -27,10 +29,9 @@ use crate::components::tween::enter;
 use crate::theme::tokens::{DUR_FAST, TEXT_SM};
 use crate::theme::{self, motion};
 
-/// RING-001: how long a press holds still before the ring opens.
-pub(crate) const HOLD: Duration = Duration::from_millis(350);
-/// RING-010: how long the pointer rests in the middle before it listens.
-pub(crate) const REST: Duration = Duration::from_millis(600);
+/// RING-001: how long a press holds still before the ring opens: long
+/// enough that a press to select or drag never does.
+pub(crate) const HOLD: Duration = Duration::from_millis(1000);
 /// RING-001: the hold's arc only shows after this, so a click never shows it.
 const ARC_AFTER: Duration = Duration::from_millis(90);
 /// RING-002: the pie's radii, in pixels: it doesn't scale with the zoom.
@@ -38,8 +39,9 @@ pub(crate) const OUTER: f32 = 78.;
 pub(crate) const INNER: f32 = 28.;
 /// RING-004: a flick counts once the pointer is this far from the middle.
 const DEAD: f32 = 20.;
-/// RING-010: this close to the middle, the pointer is resting there.
-const STILL: f32 = 12.;
+/// RING-005: held this far from the middle, 40px past the pie, the press has
+/// left the ring and it closes.
+const AWAY: f32 = OUTER + 40.;
 
 /// What the ring makes (RING-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,20 +52,23 @@ pub(crate) enum Make {
     Shape,
     Text,
     Frame,
+    /// RING-010: nothing made: the board listens on the spot.
+    Mic,
 }
 
-/// RING-003: the wedges, clockwise from the top.
-pub(crate) const MAKES: [(Make, &str); 6] = [
+/// RING-003, RING-010: the wedges, clockwise from the top.
+pub(crate) const MAKES: [(Make, &str); 7] = [
     (Make::Session, "Session"),
     (Make::Terminal, "Terminal"),
     (Make::Note, "Note"),
     (Make::Shape, "Shape"),
     (Make::Text, "Text"),
     (Make::Frame, "Frame"),
+    (Make::Mic, "Speak here"),
 ];
 
 /// RING-004: the wedge a point `dx, dy` pixels from the middle points at;
-/// none in the middle. Each wedge owns its sixth of the turn, the first
+/// none in the middle. Each wedge owns its share of the turn, the first
 /// centred straight up.
 pub(crate) fn wedge_at(dx: f32, dy: f32) -> Option<usize> {
     if dx.hypot(dy) < DEAD {
@@ -73,6 +78,21 @@ pub(crate) fn wedge_at(dx: f32, dy: f32) -> Option<usize> {
     let step = 360.0 / n as f32;
     let clockwise_from_up = dy.atan2(dx).to_degrees() + 90.0;
     Some((clockwise_from_up / step).round() as i32).map(|i| i.rem_euclid(n) as usize)
+}
+
+/// RING-004, RING-005: the wedge the pointer `dx, dy` from the middle picks
+/// out. Held, a flick counts past the pie; let go, only over it.
+fn hot_at(dx: f32, dy: f32, held: bool) -> Option<usize> {
+    if held || dx.hypot(dy) <= OUTER {
+        wedge_at(dx, dy)
+    } else {
+        None
+    }
+}
+
+/// RING-005: the press that opened the ring went [`AWAY`] from it.
+fn left_at(dx: f32, dy: f32, held: bool) -> bool {
+    held && dx.hypot(dy) > AWAY
 }
 
 /// A press on the empty board that may become the ring (RING-001).
@@ -92,8 +112,6 @@ pub(crate) struct Ring {
     pub hot: Option<usize>,
     /// The press that opened it is still down: letting go picks (RING-004).
     pub held: bool,
-    /// Since when the pointer has rested in the middle, while held (RING-010).
-    pub resting: Option<Instant>,
     /// RING-006: a frame can't be made inside a frame.
     pub no_frame: bool,
     /// Tells one ring's entrance from the last one's.
@@ -105,15 +123,24 @@ pub(crate) struct Ring {
 pub(crate) struct RingState {
     pub hold: Option<Hold>,
     pub open: Option<Ring>,
+    /// RING-010: Speak here was picked on this spot: the board starts
+    /// listening there on the next frame, which has the window its mic needs.
+    pub listen: Option<Point>,
     /// How many rings this mount has opened.
     pub key: usize,
 }
 
 impl BoardCanvas {
     /// RING-001: a plain press on the empty board starts the hold; a ring
-    /// opens if it stays within 4px until [`HOLD`] has passed.
+    /// opens if it stays within 4px until [`HOLD`] has passed. RING-011:
+    /// while the board listens, any press on it is instead the one whose let
+    /// go sends what was heard.
     pub(crate) fn ring_arm(&mut self, at: GPoint<Pixels>, plain: bool, cx: &mut Context<'_, Self>) {
         self.overlays.ring.hold = None;
+        if self.listening(cx) {
+            self.gesture = Gesture::Talk;
+            return;
+        }
         if !plain || self.read_only() || self.in_dock(self.to_flow(at)) {
             return;
         }
@@ -122,6 +149,16 @@ impl BoardCanvas {
             since: Instant::now(),
         });
         cx.notify();
+    }
+
+    /// RING-011: the board's mic is opening or hearing what's said.
+    fn listening(&self, cx: &Context<'_, Self>) -> bool {
+        self.overlays.ring.listen.is_some()
+            || self
+                .overlays
+                .voice
+                .as_ref()
+                .is_some_and(|mic| matches!(mic.read(cx).phase(), Phase::Opening | Phase::Recording))
     }
 
     /// The press moved, or ended, before the ring opened.
@@ -138,7 +175,6 @@ impl BoardCanvas {
             spot,
             hot: None,
             held: true,
-            resting: Some(Instant::now()),
             no_frame: self.in_section(spot),
             key: self.overlays.ring.key,
         });
@@ -147,27 +183,21 @@ impl BoardCanvas {
         cx.notify();
     }
 
-    /// RING-004, RING-010: the pointer over the open ring.
+    /// RING-004, RING-005: the pointer over the open ring. Held, it picks
+    /// out the wedge it flicks toward, and dragged [`AWAY`] the ring closes
+    /// there and then: letting go after makes nothing.
     pub(crate) fn ring_move(&mut self, pointer: GPoint<Pixels>, cx: &mut Context<'_, Self>) {
         let Some(ring) = self.overlays.ring.open.as_mut() else {
             return;
         };
         let (dx, dy) = (f32::from(pointer.x - ring.at.x), f32::from(pointer.y - ring.at.y));
-        let d = dx.hypot(dy);
-        // Held, a flick anywhere counts; let go, only over the pie.
-        let hot = if ring.held || d <= OUTER {
-            wedge_at(dx, dy)
-        } else {
-            None
-        };
-        let resting = match (ring.held && d <= STILL, ring.resting) {
-            (true, Some(since)) => Some(since),
-            (true, None) => Some(Instant::now()),
-            (false, _) => None,
-        };
-        if hot != ring.hot || resting != ring.resting {
+        if left_at(dx, dy, ring.held) {
+            self.ring_close(cx);
+            return;
+        }
+        let hot = hot_at(dx, dy, ring.held);
+        if hot != ring.hot {
             ring.hot = hot;
-            ring.resting = resting;
             cx.notify();
         }
     }
@@ -179,7 +209,6 @@ impl BoardCanvas {
             return;
         };
         ring.held = false;
-        ring.resting = None;
         if let Some(i) = ring.hot {
             self.ring_pick(i, cx);
         }
@@ -193,7 +222,7 @@ impl BoardCanvas {
             return;
         };
         let (dx, dy) = (f32::from(at.x - ring.at.x), f32::from(at.y - ring.at.y));
-        match wedge_at(dx, dy).filter(|_| dx.hypot(dy) <= OUTER) {
+        match hot_at(dx, dy, false) {
             Some(i) => self.ring_pick(i, cx),
             None => {
                 self.ring_close(cx);
@@ -202,7 +231,8 @@ impl BoardCanvas {
     }
 
     /// RING-005: a press outside the open ring closes it, and goes on to
-    /// what's there (capture phase).
+    /// what's there (capture phase). Still held, it closed once dragged
+    /// [`AWAY`] (`ring_move`).
     pub(crate) fn ring_press_outside(&mut self, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) {
         let Some(ring) = self.overlays.ring.open.as_ref() else {
             return;
@@ -227,7 +257,7 @@ impl BoardCanvas {
     }
 
     /// The window lost the press (a blur, a context menu): the ring goes,
-    /// and what was being said is sent as if let go.
+    /// and what was being said is sent as if the press sending it let go.
     pub(crate) fn ring_drop(&mut self, cx: &mut Context<'_, Self>) {
         self.ring_close(cx);
         if self.gesture == Gesture::Talk {
@@ -238,7 +268,7 @@ impl BoardCanvas {
 
     /// RING-003: makes the wedge's thing with its top left, or its middle,
     /// where the ring was opened, as the right-click menu's "New … here" and
-    /// the dock's tools do.
+    /// the dock's tools do. RING-010: Speak here listens there instead.
     fn ring_pick(&mut self, i: usize, cx: &mut Context<'_, Self>) {
         let Some(ring) = self.overlays.ring.open.take() else {
             return;
@@ -279,6 +309,7 @@ impl BoardCanvas {
             }
             Make::Frame if !ring.no_frame => self.create_section_at(p, cx),
             Make::Frame => {}
+            Make::Mic => self.overlays.ring.listen = Some(p),
         }
         cx.notify();
     }
@@ -310,19 +341,9 @@ impl BoardCanvas {
             }
         }
 
-        // RING-010: rested long enough in the middle, it listens instead.
-        if let Some(ring) = &self.overlays.ring.open
-            && ring.held
-            && let Some(since) = ring.resting
-        {
-            if since.elapsed() >= REST {
-                let spot = ring.spot;
-                self.overlays.ring.open = None;
-                self.gesture = Gesture::Talk;
-                self.voice_hold(spot, window, cx);
-                return out;
-            }
-            window.request_animation_frame();
+        // RING-010: Speak here was picked: the board listens on its spot.
+        if let Some(spot) = self.overlays.ring.listen.take() {
+            self.voice_hold(spot, window, cx);
         }
 
         let Some(ring) = &self.overlays.ring.open else {
@@ -332,10 +353,6 @@ impl BoardCanvas {
         let rise = enter(window, cx, ("ring-in", ring.key), DUR_FAST, motion::ease_out);
         let hot = ring.hot;
         let no_frame = ring.no_frame;
-        let rest = match (ring.held, ring.resting) {
-            (true, Some(since)) => (since.elapsed().as_secs_f32() / REST.as_secs_f32()).min(1.),
-            _ => 0.,
-        };
         let (fill, line) = (t.bg_selected, t.separator);
         // RING-006: a wedge that makes nothing here doesn't light up.
         let lit = hot.filter(|&i| !(MAKES[i].0 == Make::Frame && no_frame));
@@ -387,27 +404,6 @@ impl BoardCanvas {
                 .child(make_icon(*make, color))
         });
 
-        // RING-010: the mic in the middle, filling while the pointer rests.
-        let middle = div()
-            .absolute()
-            .left(px(OUTER - 15.))
-            .top(px(OUTER - 15.))
-            .size(px(30.))
-            .rounded_full()
-            .bg(t.bg_elevated)
-            .border_1()
-            .border_color(t.separator)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(
-                Icon::Mic,
-                14.,
-                2.,
-                if rest > 0. { t.status_waiting } else { t.text_tertiary },
-            ))
-            .when(rest > 0., |d| d.child(arc((15., 15.), 19., rest, t.status_waiting)));
-
         out.push(
             div()
                 .id(("board-ring", ring.key))
@@ -430,7 +426,6 @@ impl BoardCanvas {
                 )
                 .child(pie)
                 .children(icons)
-                .child(middle)
                 .into_any_element(),
         );
 
@@ -473,7 +468,7 @@ impl BoardCanvas {
     }
 }
 
-/// A sixth of a turn, in degrees.
+/// A wedge's share of the turn, in degrees.
 fn step() -> f32 {
     360. / MAKES.len() as f32
 }
@@ -542,7 +537,8 @@ fn arc((x, y): (f32, f32), r: f32, share: f32, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
-/// Each wedge's icon: the right-click menu's, and the dock's for words.
+/// Each wedge's icon: the right-click menu's, the dock's for words, and
+/// the mic for Speak here.
 fn make_icon(make: Make, color: Rgba) -> AnyElement {
     match make {
         Make::Session => icon(Icon::Plus, 16., 2., color).into_any_element(),
@@ -551,6 +547,7 @@ fn make_icon(make: Make, color: Rgba) -> AnyElement {
         Make::Shape => ov_icon(OvIcon::Square, 16., 2., color).into_any_element(),
         Make::Text => ov_icon(OvIcon::Type, 16., 2., color).into_any_element(),
         Make::Frame => icon(Icon::Frame, 16., 2., color).into_any_element(),
+        Make::Mic => icon(Icon::Mic, 16., 2., color).into_any_element(),
     }
 }
 
@@ -558,24 +555,29 @@ fn make_icon(make: Make, color: Rgba) -> AnyElement {
 mod tests {
     use super::*;
 
+    /// `r` pixels from the middle, `deg` degrees clockwise from straight up.
+    fn from_up(deg: f32, r: f32) -> (f32, f32) {
+        let a = (deg - 90.).to_radians();
+        (r * a.cos(), r * a.sin())
+    }
+
     #[test]
     fn a_flick_picks_the_wedge_it_points_at() {
-        // Straight up is the first, then clockwise every sixth of a turn.
+        // Straight up is the first, then clockwise every seventh of a turn.
         assert_eq!(wedge_at(0., -40.), Some(0));
         let at = |deg: f32| {
-            let a = (deg - 90.).to_radians();
-            wedge_at(40. * a.cos(), 40. * a.sin())
+            let (dx, dy) = from_up(deg, 40.);
+            wedge_at(dx, dy)
         };
-        assert_eq!(at(60.), Some(1));
-        assert_eq!(at(120.), Some(2));
-        assert_eq!(at(180.), Some(3));
-        assert_eq!(at(240.), Some(4));
-        assert_eq!(at(300.), Some(5));
-        // Each owns 30° either side of its middle.
-        assert_eq!(at(29.), Some(0));
-        assert_eq!(at(31.), Some(1));
-        assert_eq!(at(-29.), Some(0));
-        assert_eq!(at(331.), Some(0));
+        for i in 0..MAKES.len() {
+            assert_eq!(at(i as f32 * 360. / 7.), Some(i));
+        }
+        // Each owns 360/14 ≈ 25.7° either side of its middle.
+        assert_eq!(at(25.), Some(0));
+        assert_eq!(at(26.), Some(1));
+        assert_eq!(at(-25.), Some(0));
+        assert_eq!(at(335.), Some(0));
+        assert_eq!(at(334.), Some(6));
     }
 
     #[test]
@@ -586,8 +588,36 @@ mod tests {
     }
 
     #[test]
-    fn the_wedges_are_the_six_things_to_make() {
+    fn the_wedges_are_the_six_things_to_make_and_speak_here() {
         let names: Vec<&str> = MAKES.iter().map(|(_, n)| *n).collect();
-        assert_eq!(names, ["Session", "Terminal", "Note", "Shape", "Text", "Frame"]);
+        assert_eq!(
+            names,
+            ["Session", "Terminal", "Note", "Shape", "Text", "Frame", "Speak here"]
+        );
+        // The mic is a wedge, last, just left of straight up.
+        assert_eq!(MAKES[6].0, Make::Mic);
+        let (dx, dy) = from_up(-40., 50.);
+        assert_eq!(wedge_at(dx, dy), Some(6));
+    }
+
+    #[test]
+    fn held_a_flick_counts_past_the_pie_but_let_go_only_over_it() {
+        let (dx, dy) = from_up(0., OUTER + 20.);
+        assert_eq!(hot_at(dx, dy, true), Some(0));
+        assert_eq!(hot_at(dx, dy, false), None);
+        let (dx, dy) = from_up(0., OUTER - 1.);
+        assert_eq!(hot_at(dx, dy, false), Some(0));
+    }
+
+    #[test]
+    fn held_well_past_the_pie_the_press_has_left_the_ring() {
+        for deg in [0., 90., 200., 300.] {
+            let (dx, dy) = from_up(deg, AWAY + 1.);
+            assert!(left_at(dx, dy, true), "{deg}°");
+            // Let go, the ring stays for a click wherever the pointer goes.
+            assert!(!left_at(dx, dy, false), "{deg}°");
+            let (dx, dy) = from_up(deg, OUTER + 20.);
+            assert!(!left_at(dx, dy, true), "{deg}°");
+        }
     }
 }
