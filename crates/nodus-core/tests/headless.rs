@@ -2709,3 +2709,177 @@ async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
     assert_eq!(err.message(), "That rail is gone");
     world.stop(nodus).await;
 }
+
+/// DOC-080…DOC-083, DOC-093, DOC-100, DOC-027: a doc's own Claude starts on
+/// the first ask with its playbook, takes the next one typed in, is resumed
+/// once stopped (so it remembers), queues what's asked while it works,
+/// makes the changes read meanwhile its own, and goes with its doc.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_docs_claude_starts_on_the_first_ask_and_is_resumed_after() {
+    use nodus_core::domain::{DOC_BY_CLAUDE, DOC_BY_EDITOR, DocAsk, DocChip};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let repo = world.repo("billing").await;
+    let project = nodus
+        .projects()
+        .add(Some(repo.to_string_lossy().into_owned()))
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let text = "# Billing\n\n## Goals\n\nCharge teams by seat.\n\n/";
+    std::fs::write(repo.join("docs/billing.md"), format!("{text}\n")).unwrap();
+    let docs = nodus.docs();
+    let doc = docs
+        .put(&project.id, "docs/billing.md", 900.0, 900.0, None)
+        .await
+        .unwrap()
+        .doc;
+    nodus.board().load(&project.id).await.unwrap();
+    let mut events = Events::new(&nodus);
+
+    // DOC-081: the first ask starts it, on that ask, with its playbook.
+    let start = text.find("Charge").unwrap();
+    let selection = DocAsk::Selection {
+        start,
+        end: start + "Charge teams by seat.".len(),
+        text: DocChip::Shorter.ask().into(),
+    };
+    docs.ask(&project.id, &doc.id, &selection, text).await.unwrap();
+    let id = nodus.board().load(&project.id).await.unwrap().docs[0]
+        .session_id
+        .clone()
+        .expect("its Claude");
+    events.printed(&id, "stand-in ready").await;
+    let argv = &runs(&world, &id, 1).await[0];
+    assert!(has_pair(argv, "--session-id", &id), "{argv:?}");
+    assert!(has_pair(argv, "--permission-mode", "auto"));
+    let system = &argv[argv.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
+    assert!(system.starts_with("You are the Claude of one doc on the user's Nodus board: docs/billing.md,"));
+    assert_eq!(
+        argv[argv.len() - 1],
+        "[Nodus] The user asks about docs/billing.md, line 5, where they selected:\n\n> Charge teams by seat.\n\nMake it shorter; keep what it says."
+    );
+    // DOC-002, DOC-083: its node says whose it is; it runs in the background.
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let node = &board.cards.iter().find(|c| c.node.session_id == id).unwrap().node;
+    assert_eq!(node.doc_of().as_deref(), Some(doc.id.as_str()));
+    assert_eq!(node.title.as_deref(), Some("docs/billing.md’s Claude"));
+    let stats = nodus.projects().stats().await;
+    assert_eq!(
+        (stats[&project.id].running.background, stats[&project.id].active),
+        (1, 0)
+    );
+    // docs:claude gives the one it has.
+    assert_eq!(docs.claude(&project.id, &doc.id).await.unwrap(), id);
+
+    // DOC-100: what changes in the file while it works (from its start on
+    // the ask) is its Claude's.
+    let (port, token) = hook_target(&world.env_of(&id));
+    assert!(events.seen.contains(&Event::Status {
+        session_id: id.clone(),
+        status: SessionStatus::Working,
+        live: true,
+    }));
+    std::fs::write(repo.join("docs/billing.md"), "# Billing\n\nSeat pricing.\n\n/\n").unwrap();
+    let by = |e: &Event| match e {
+        Event::DocFile { by, .. } => Some(by.clone()),
+        _ => None,
+    };
+    let told = events.until(|e| by(e).is_some()).await;
+    assert_eq!(by(&told).as_deref(), Some(DOC_BY_CLAUDE));
+
+    // DOC-081: asked while it works, the ask waits for its turn to end.
+    let write = DocAsk::Write {
+        line: 5,
+        text: DocChip::Risks.ask().into(),
+    };
+    let now = "# Billing\n\nSeat pricing.\n\n/";
+    let asked = docs.ask(&project.id, &doc.id, &write, now).await.unwrap();
+    assert_eq!((asked.session_id.as_str(), asked.queued), (id.as_str(), true));
+    let queued = nodus.sessions().queue(&id);
+    assert_eq!(queued.len(), 1);
+    assert!(
+        queued[0]
+            .text
+            .contains("at line 5, which holds only “/”, under the heading “Billing”")
+    );
+    nodus.sessions().set_queue(&id, vec![]).await.unwrap();
+
+    // Done, it's typed in at its prompt.
+    hook(port, &token, &id, "Stop", &json!({})).await;
+    events.status(&id, SessionStatus::Done, true).await;
+    assert!(!docs.ask(&project.id, &doc.id, &write, now).await.unwrap().queued);
+    events.printed(&id, "Write a short section on the risks.").await;
+    // A change read well after its turn ended is the editor's.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    std::fs::write(repo.join("docs/billing.md"), "# Billing\n\nSeats.\n\n/\n").unwrap();
+    let told = events.until(|e| by(e).is_some()).await;
+    assert_eq!(by(&told).as_deref(), Some(DOC_BY_EDITOR));
+
+    // DOC-083: it can't archive itself.
+    let err = tool(port, &token, &id, "archive_self", json!({})).await.unwrap_err();
+    assert_eq!(err, "A doc’s Claude stays with its doc; removing the doc stops it");
+
+    // DOC-080: stopped, the next ask resumes its conversation.
+    nodus.sessions().kill(&id).await;
+    write_transcript(
+        &world.home,
+        &project,
+        &id,
+        &[
+            transcript_line("user", "[Nodus] The user asks about docs/billing.md", 1),
+            transcript_line("assistant", "Made it shorter.", 2),
+        ],
+    );
+    let again = DocAsk::Selection {
+        start: 0,
+        end: "# Billing".len(),
+        text: "What did I ask you before?".into(),
+    };
+    docs.ask(&project.id, &doc.id, &again, "# Billing\n\nSeats.\n\n/")
+        .await
+        .unwrap();
+    // The runs' logs aren't in the order they ran.
+    let all = runs(&world, &id, 2).await;
+    let argv = all
+        .iter()
+        .find(|a| has_pair(a, "--resume", &id))
+        .unwrap_or_else(|| panic!("no resume: {all:?}"));
+    assert!(argv.iter().any(|a| a.starts_with("You are the Claude of one doc")));
+    assert!(argv[argv.len() - 1].ends_with("What did I ask you before?"));
+    assert_eq!(
+        docs.claude_words(&project.id, &doc.id).as_deref(),
+        Some("Made it shorter.")
+    );
+
+    // DOC-081: opened before anything's asked, a doc's Claude starts idle.
+    std::fs::write(repo.join("docs/plan.md"), "# Plan\n").unwrap();
+    let plan = docs
+        .put(&project.id, "docs/plan.md", 1400.0, 900.0, None)
+        .await
+        .unwrap()
+        .doc;
+    let idle = docs.claude(&project.id, &plan.id).await.unwrap();
+    let argv = &runs(&world, &idle, 1).await[0];
+    assert!(argv.iter().any(|a| a.contains("board: docs/plan.md,")));
+    assert!(!argv.iter().any(|a| a.starts_with("[Nodus]")), "no prompt: {argv:?}");
+    let nothing = DocAsk::Write {
+        line: 1,
+        text: " ".into(),
+    };
+    let err = docs.ask(&project.id, &plan.id, &nothing, "# Plan").await.unwrap_err();
+    assert_eq!(err.message(), "Say what its Claude should do");
+
+    // DOC-027: removing the doc stops its Claude and takes its node off.
+    let mut events = Events::new(&nodus);
+    docs.remove(&project.id, std::slice::from_ref(&plan.id)).await.unwrap();
+    events
+        .until(|e| matches!(e, Event::PtyExit { session_id, .. } if *session_id == idle))
+        .await;
+    let board = nodus.board().load(&project.id).await.unwrap();
+    assert!(board.cards.iter().all(|c| c.node.session_id != idle));
+    assert!(board.cards.iter().any(|c| c.node.session_id == id));
+
+    world.stop(nodus).await;
+}

@@ -489,7 +489,11 @@ impl BoardToolHandlers for StoreHandlers {
             .unwrap_or_default();
         let items: Vec<_> = items
             .into_iter()
-            .filter(|i| nodes.get(&i.id).is_none_or(|n| n.rail().is_none()))
+            .filter(|i| {
+                nodes
+                    .get(&i.id)
+                    .is_none_or(|n| n.rail().is_none() && n.doc_of().is_none())
+            })
             .collect();
         let mut value = serde_json::to_value(items).map_err(ToolError::of)?;
         if self.board.coordinator_of_session(self_id).is_some() {
@@ -537,6 +541,8 @@ impl BoardToolHandlers for StoreHandlers {
                     Some(n) if n.view_of.as_deref().is_some_and(|v| !v.is_empty()) => {
                         Some("it is a view’s brain, which goes with its view")
                     }
+                    // DOC-083
+                    Some(n) if n.doc_of().is_some() => Some("it is a doc’s Claude, which goes with its doc"),
                     Some(n) if n.kind == Some(SessionKind::Terminal) => Some("terminals can’t be archived"),
                     Some(n) if n.archived => Some("already archived"),
                     Some(_) if status != SessionStatus::Done && !force => Some(if status == SessionStatus::Waiting {
@@ -596,6 +602,10 @@ impl BoardToolHandlers for StoreHandlers {
         }
         if node.view_of.as_deref().is_some_and(|v| !v.is_empty()) {
             return Err("A view’s brain stays with its view; deleting the view stops it".into());
+        }
+        // DOC-083
+        if node.doc_of().is_some() {
+            return Err("A doc’s Claude stays with its doc; removing the doc stops it".into());
         }
         // A run leaves the board when it finishes, with nothing to archive.
         if node.run_of.as_deref().is_some_and(|r| !r.is_empty()) {

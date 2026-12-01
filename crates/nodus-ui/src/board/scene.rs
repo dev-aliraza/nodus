@@ -195,6 +195,8 @@ pub struct BuildInput<'a> {
     pub draft_id: &'a str,
     /// What the session window shows: a doc there is drawn compact (DOC-035).
     pub in_window: &'a [String],
+    /// The docs whose Claude shows beside them, wider open (DOC-031).
+    pub with_claude: &'a HashSet<String>,
 }
 
 /// `buildNodes` (BOARD-007): archive, pad, sections, cards, views, shapes
@@ -211,6 +213,7 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         now,
         draft_id,
         in_window,
+        with_claude,
     } = input;
     let prev_by_id: HashMap<&str, &FlowNode> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
     let archived_count = board.cards.iter().filter(|c| c.node.archived).count();
@@ -579,7 +582,13 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         let held_here = p.is_some_and(|p| p.dragging || busy.contains(&doc.id));
         let open = doc.is_open() && !in_window.contains(&crate::terminal::panes::doc_pane(&doc.id));
         let (w, h) = if open {
-            doc.open_size()
+            let (w, h) = doc.open_size();
+            let claude = if with_claude.contains(&doc.id) {
+                nodus_domain::BoardDoc::CLAUDE_W
+            } else {
+                0.0
+            };
+            (w + claude, h)
         } else {
             (nodus_domain::BoardDoc::W, nodus_domain::BoardDoc::H)
         };
@@ -804,6 +813,7 @@ mod tests {
             now,
             draft_id: "draft",
             in_window: &[],
+            with_claude: &HashSet::new(),
         })
     }
 
@@ -911,6 +921,7 @@ mod tests {
             now: 0.0,
             draft_id: "draft",
             in_window: &[],
+            with_claude: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.position.x, d.size.w, d.size.h), (880.0, 720.0, 500.0));
@@ -927,9 +938,32 @@ mod tests {
             now: 0.0,
             draft_id: "draft",
             in_window: &in_window,
+            with_claude: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.size, d.z), (Size { w: 214.0, h: 160.0 }, 0));
+        // DOC-031: 300 wider than its text while its Claude shows beside it.
+        let with_claude: HashSet<String> = ["d".to_owned()].into();
+        let nodes = build_nodes(BuildInput {
+            board: &b,
+            prev: &[],
+            busy: &HashSet::new(),
+            archive_busy: false,
+            held: &HashMap::new(),
+            stack: &stack,
+            flights: &mut HashMap::new(),
+            now: 0.0,
+            draft_id: "draft",
+            in_window: &[],
+            with_claude: &with_claude,
+        });
+        assert_eq!(
+            get(&nodes, "d").size,
+            Size {
+                w: 700.0 + 300.0,
+                h: 560.0
+            }
+        );
     }
 
     #[test]

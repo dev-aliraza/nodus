@@ -155,6 +155,10 @@ pub struct DocNode<'a> {
     pub editor: Option<gpui::Entity<crate::doc_editor::editor::DocEditor>>,
     /// A read-only board's doc can be read, not edited (DOC-048).
     pub read_only: bool,
+    /// Its Claude: its session, status and whether it's running (DOC-022).
+    pub claude: Option<(String, nodus_domain::SessionStatus, bool)>,
+    /// Its Claude shows beside its text (DOC-084).
+    pub shows_claude: bool,
 }
 
 /// The archive frame: the folded stack, or the open panel.
@@ -333,6 +337,12 @@ impl BoardActions {
     pub fn doc_to_window(&self, doc_id: &str, cx: &mut App) {
         let id = doc_id.to_owned();
         self.with(cx, move |c, cx| c.doc_to_window(&id, cx));
+    }
+
+    /// DOC-084: `Its Claude`: shows the doc's Claude beside it, or hides it.
+    pub fn toggle_doc_claude(&self, doc_id: &str, cx: &mut App) {
+        let id = doc_id.to_owned();
+        self.with(cx, move |c, cx| c.toggle_doc_claude(&id, cx));
     }
 
     /// DOC-056: the card of a doc whose file is gone, off the board.
