@@ -3,10 +3,11 @@
 //! (RAIL-022, RAIL-023), its tickets drawn as a diagram with the arrows
 //! between them and the places of those that moved on (RAIL-040…RAIL-048),
 //! the add row (TICKET-010), the footer with its progress (RAIL-025), what an
-//! empty one says (RAIL-026), its ports (RAIL-024) and its hot style while a
-//! note is dragged over it (RAIL-034). Inside the lane, lengths are board
-//! units ([`fu`]). The ticket's card, which floats over the board in screen
-//! pixels, is here too (TICKET-020).
+//! empty one says (RAIL-026), its ports (RAIL-024), its ring while it's
+//! selected (RAIL-020) and its hot style while a note is dragged over it
+//! (RAIL-034). Inside the lane, lengths are board units ([`fu`]). The
+//! ticket's card, which floats over the board in screen pixels, is here too
+//! (TICKET-020).
 
 use std::time::Instant;
 
@@ -35,6 +36,8 @@ use crate::theme::{self, fonts, motion, tokens::Tokens};
 
 /// RAIL-021: the lane's corners.
 const RADIUS: f32 = 16.0;
+/// RAIL-020: the ring round a selected rail.
+const RING: f32 = 2.0;
 /// RAIL-024: a port's size and edge.
 const PORT: f32 = 10.0;
 const PORT_EDGE: f32 = 1.5;
@@ -112,6 +115,7 @@ impl BoardCanvas {
         w: f64,
         h: f64,
         zoom: f32,
+        selected: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -220,9 +224,9 @@ impl BoardCanvas {
                     Some((tr, _)) => (None, (tr.since_fold(now) / 160.0).clamp(0.0, 1.0) as f32),
                     None => (None, 1.0),
                 };
-                let el = at(div().id(ElementId::Name(format!("rail-place-{}", tk.id).into())));
+                let key = ElementId::Name(format!("rail-place-{}", tk.id).into());
                 let el = match fold {
-                    Some(e) => el.child(ticket::chip(
+                    Some(e) => at(div().id(key)).child(ticket::chip(
                         tk,
                         ChipLook {
                             fold: e,
@@ -233,9 +237,20 @@ impl BoardCanvas {
                         window,
                         cx,
                     )),
+                    // The pill it folded to, in the middle of its slot; where
+                    // it went when the pointer rests on it.
                     None => {
                         let to = rail_name(to).unwrap_or_default();
-                        el.child(ticket::place(ticket::place_text(tk, &to), place_opacity, zoom, &t))
+                        let pill = slot.drawn();
+                        div()
+                            .id(key)
+                            .absolute()
+                            .left(fu(pill.x as f32))
+                            .top(fu(pill.y as f32))
+                            .w(fu(pill.w as f32))
+                            .h(fu(pill.h as f32))
+                            .tooltip(native_tooltip(ticket::place_text(tk, &to).into()))
+                            .child(ticket::place(tk.label(), place_opacity, zoom, &t))
                     }
                 };
                 let id = tk.id.clone();
@@ -597,11 +612,26 @@ impl BoardCanvas {
             })
             .collect();
 
+        // RAIL-020: selected, an accent ring just outside the lane, as round.
+        // (A spread shadow would show through the lane's translucent fill.)
+        let ring = selected.then(|| {
+            div()
+                .absolute()
+                .top(fu(-RING))
+                .left(fu(-RING))
+                .right(fu(-RING))
+                .bottom(fu(-RING))
+                .rounded(fu(RADIUS + RING))
+                .border(fu(RING))
+                .border_color(t.accent)
+        });
+
         div()
             .relative()
             .size_full()
             .font_family(fonts::UI)
             .child(lane)
+            .children(ring)
             .child(arrows_layer)
             .children(chips)
             .child(header)
@@ -1028,15 +1058,15 @@ mod tests {
     #[test]
     fn rail_047_arrows_go_down_or_bend_across() {
         let a = Point { x: 76.0, y: 108.0 };
-        let b = Point { x: 76.0, y: 132.0 };
+        let b = Point { x: 76.0, y: 148.0 };
         assert_eq!(arrow_line(&[a, b]), vec![a, b]);
-        let end = Point { x: 212.0, y: 132.0 };
-        let bent = arrow_line(&[a, Point { x: 76.0, y: 120.0 }, Point { x: 212.0, y: 120.0 }, end]);
+        let end = Point { x: 204.0, y: 148.0 };
+        let bent = arrow_line(&[a, Point { x: 76.0, y: 128.0 }, Point { x: 204.0, y: 128.0 }, end]);
         assert_eq!((bent.first(), bent.last()), (Some(&a), Some(&end)));
-        // Down 12 before going across, the bends rounded.
+        // Down to the middle of the gap before going across, the bends rounded.
         assert!(
             bent.iter()
-                .any(|p| (p.y - 120.0).abs() < 1e-9 && p.x > 80.0 && p.x < 208.0)
+                .any(|p| (p.y - 128.0).abs() < 1e-9 && p.x > 80.0 && p.x < 200.0)
         );
         assert!(bent.len() > 4);
     }
@@ -1074,9 +1104,9 @@ mod tests {
             })
             .collect();
         let tickets = Tickets::new(&made);
-        // Twelve loners: 12 rows at 200 wide, 6 at 286, 4 at 420.
-        assert_eq!(drawn_height_at(&rail, &tickets, 200.0), 116.0 + 68.0 * 12.0);
-        assert_eq!(drawn_height_at(&rail, &tickets, 286.0), 116.0 + 68.0 * 6.0);
-        assert_eq!(drawn_height_at(&rail, &tickets, 420.0), 470.0);
+        // Twelve loners: 12 rows at 200 wide, 6 at 286, 4 at 426.
+        assert_eq!(drawn_height_at(&rail, &tickets, 200.0), 100.0 + 84.0 * 12.0);
+        assert_eq!(drawn_height_at(&rail, &tickets, 286.0), 100.0 + 84.0 * 6.0);
+        assert_eq!(drawn_height_at(&rail, &tickets, 426.0), 470.0);
     }
 }

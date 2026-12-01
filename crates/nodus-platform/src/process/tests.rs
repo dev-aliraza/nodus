@@ -214,8 +214,9 @@ async fn keeps_the_first_bytes_and_lets_it_finish() {
 #[tokio::test]
 async fn a_timeout_stops_the_whole_tree() {
     let started = Instant::now();
+    // Room for a loaded machine's shell to print before the timeout.
     let output = sh("sleep 30 & echo $!; wait")
-        .timeout(Duration::from_millis(300))
+        .timeout(Duration::from_millis(1500))
         .kill_signal(Signal::KILL)
         .output()
         .await

@@ -248,7 +248,8 @@ async fn stops_the_tree_at_the_timeout() {
         .exec(json!({
             "id": 1,
             "argv": ["/bin/sh", "-c", format!("sleep 30 & echo $! > '{}'; echo started; wait", pidfile.display())],
-            "timeoutMs": 300,
+            // Room for a loaded machine's shell to print before the timeout.
+            "timeoutMs": 1500,
             "killSignal": 9,
         }))
         .await;

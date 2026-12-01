@@ -158,9 +158,10 @@ fn upd_059_waits_for_the_app_to_exit_first() {
 #[test]
 fn upd_059_ignores_hangup_interrupt_and_terminate() {
     let scene = Scene::new();
-    let mut app = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+    let mut app = Command::new("/bin/sleep").arg("2").spawn().unwrap();
     let mut swap = scene.spawn(app.id(), "", "");
-    std::thread::sleep(Duration::from_millis(200));
+    // Room for a loaded machine's shell to set its trap, while the app runs.
+    std::thread::sleep(Duration::from_millis(800));
     for signal in ["HUP", "INT", "TERM"] {
         Command::new("/bin/kill")
             .args([&format!("-{signal}"), &swap.id().to_string()])

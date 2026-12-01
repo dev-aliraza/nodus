@@ -17,6 +17,7 @@ mod commands;
 mod coordinator;
 pub(crate) mod coordinator_dialog;
 mod session_dialog;
+pub(crate) mod doc_dialog;
 pub(crate) mod docs;
 pub mod edges;
 mod frames;

@@ -2,9 +2,10 @@
 //! short path and the role chip, the title, a line of preview, what's in
 //! it, and a status line saying when the file was edited or who just
 //! changed it; and the doc open in place (DOC-030…DOC-034), its title bar
-//! over its text and its message line.
+//! (with the save state, DOC-052) over its editor and its message line.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -93,18 +94,20 @@ pub fn markdown_mark(color: gpui::Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// A doc card on the board: open in place (DOC-030) or closed.
+/// A doc card on the board: open in place (DOC-030) or closed, flashing
+/// from `flash` when the board just moved to it (DOC-071).
 pub fn render(
     env: &Rc<BoardEnv>,
     node: &DocNode<'_>,
     actions: &BoardActions,
+    flash: Option<Instant>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     if node.open {
         render_open(env, node, actions, window, cx)
     } else {
-        render_card(node, window, cx)
+        render_card(node, flash, window, cx)
     }
 }
 
@@ -132,12 +135,25 @@ fn render_open(
         (w as f32, h as f32)
     };
 
-    // DOC-030: it takes the keyboard when it's opened or clicked, not when
-    // it comes back open at launch (XCARD-026).
-    let focus = window.use_keyed_state(anim::key(&id, "doc-focus"), cx, |_, cx| cx.focus_handle());
-    let handle = focus.read(cx).clone();
-    if take_doc_focus(&id, cx) {
-        window.focus(&handle, cx);
+    // DOC-040: its editor, which draws the text; a press elsewhere on the
+    // board takes the keyboard from it (DOC-034).
+    let editor = node.editor.clone();
+    let remove: doc_editor::OnRemove = {
+        let (actions, id) = (actions.clone(), id.clone());
+        Rc::new(move |_, cx| actions.remove_doc(&id, cx))
+    };
+    if let Some(editor) = &editor {
+        let editable = !node.read_only;
+        editor.update(cx, |e, _| {
+            e.on_remove = Some(remove);
+            e.editable = editable;
+        });
+    }
+    // DOC-030: it takes the keyboard when it's opened or clicked, with the
+    // caret at the end when it's just opened; not when it comes back open
+    // at launch (XCARD-026).
+    if let Some(at_end) = take_doc_focus(&id, cx) {
+        doc_editor::focus(&id, at_end, window, cx);
     }
     let hover = window.use_keyed_state(anim::key(&id, "doc-hover"), cx, |_, _| false);
     let hovered = *hover.read(cx);
@@ -204,28 +220,13 @@ fn render_open(
         )
         .child(role_chip(face.role.as_str(), &t))
         .child(div().flex_1())
+        .children(doc_editor::save_state(editor.as_ref(), &t, cx))
         .child(buttons);
 
     // DOC-033: the text scrolls in its own column; a press in it never
-    // drags the doc, and gives it the keyboard.
-    let remove: doc_editor::OnRemove = {
-        let (actions, id) = (actions.clone(), id.clone());
-        Rc::new(move |_, cx| actions.remove_doc(&id, cx))
-    };
-    let scroll = window
-        .use_keyed_state(anim::key(&id, "doc-scroll"), cx, |_, _| gpui::ScrollHandle::new())
-        .read(cx)
-        .clone();
-    let page = doc_editor::page(
-        anim::key(&id, "doc-page"),
-        &doc.path,
-        node.read.as_ref().map(|r| &r.file),
-        raw,
-        Some(remove),
-        &t,
-    )
-    .track_scroll(&scroll);
-    let pressed = handle.clone();
+    // drags the doc, and gives the editor the keyboard.
+    let pressed = editor.as_ref().map(|e| e.read(cx).focus.clone());
+    let scrolls = editor.clone();
     let body = div()
         .id(anim::key(&id, "doc-body"))
         .relative()
@@ -233,17 +234,25 @@ fn render_open(
         .min_h_0()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
-            window.focus(&pressed, cx);
+            if let Some(focus) = &pressed {
+                window.focus(focus, cx);
+            }
         })
         .on_click(|_, _, cx| cx.stop_propagation())
         // Board navigation is captured before document input. Keep vertical
         // scrolling local while the document has content to scroll.
         .on_scroll(move |_: &ScrollEvent, _, cx| {
-            if scroll.max_offset().y > gpui::px(0.) {
+            if scrolls.as_ref().is_some_and(|e| e.read(cx).overflows()) {
                 cx.stop_propagation();
             }
         })
-        .child(page);
+        .children(editor.clone());
+
+    // DOC-033, DOC-054: the editor's own news first, then who changed it.
+    let message = editor
+        .as_ref()
+        .and_then(|e| e.read(cx).message())
+        .or_else(|| node.message.clone());
 
     let layers = if node.node.dragging { &t.shadow_lg } else { &t.shadow_md };
     let mut shadows = crate::views::card::shadows(layers, node.node.zoom);
@@ -255,8 +264,8 @@ fn render_open(
     let (esc_env, esc_actions, esc_id) = (env.clone(), actions.clone(), id.clone());
     let surface = div()
         .id(ElementId::Name(format!("doc-{id}").into()))
-        .track_focus(&handle)
-        // DOC-034: Esc folds it back, the keyboard going back to the board.
+        // DOC-034: Esc in the editor folds it back, the keyboard going back
+        // to the board.
         .on_key_down(move |e: &KeyDownEvent, window, cx| {
             if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                 cx.stop_propagation();
@@ -294,7 +303,7 @@ fn render_open(
                         .flex_col()
                         .child(title_bar)
                         .child(body)
-                        .child(doc_editor::message_line(node.message.as_deref(), &t)),
+                        .child(doc_editor::message_line(message.as_deref(), &t)),
                 ),
         );
     // DOC-031: resized from its edges and corners, down to 420×320.
@@ -359,8 +368,9 @@ pub fn unread_face(path: &str) -> DocFace {
     DocFace::read(path, &DocFile::missing())
 }
 
-/// A doc card, closed.
-fn render_card(node: &DocNode<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+/// A doc card, closed, flashing from `flash` when the board just moved to
+/// it (DOC-071, DOC-130, DOC-132).
+fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = theme::tokens(cx);
     let z = node.node.zoom;
     let doc = node.doc;
@@ -383,6 +393,9 @@ fn render_card(node: &DocNode<'_>, window: &mut Window, cx: &mut App) -> AnyElem
     let mut shadows = crate::views::card::shadows(layers, z);
     if node.node.selected || node.node.dragging {
         shadows.push(shadow(0.0, 0.0, 0.0, 2.0 * z, t.accent));
+    }
+    if let Some(flash) = super::session_card::flash_shadow(&t, flash, window) {
+        shadows = flash.gpui(super::Z(z));
     }
     let edge = if hovered { t.border_strong } else { t.border };
 

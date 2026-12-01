@@ -131,6 +131,7 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
         crate::settings::bind_keys(cx);
         crate::board::cards::shape::bind_keys(cx);
         crate::servers::bind_keys(cx);
+        crate::doc_editor::bind_keys(cx);
         menus::register_actions(&nodus, cx);
         // CAP-038: capture gets its panel window, screen, permissions and key hook.
         crate::capture::register(&nodus, cx);
@@ -155,9 +156,10 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
         })
         .detach();
 
-        // PLAT-032: quitting writes a pending save now.
+        // PLAT-032: quitting writes a pending save now, docs' too (DOC-051).
         let flush = nodus.clone();
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |cx| {
+            crate::doc_editor::save_before_quit(cx);
             flush.shutdown();
             async {}
         })

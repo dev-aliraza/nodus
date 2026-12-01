@@ -280,6 +280,8 @@ pub struct BoardCanvas {
     pub goal_dialog: Option<super::goals::GoalAsk>,
     /// Where to launch the new session and whether to open it in a split.
     pub(crate) new_session: Option<(Point, bool)>,
+    /// DOC-062: the New doc dialog, while it's up.
+    pub doc_dialog: Option<super::docs::NewDocAsk>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
     /// Rails' fields, cards and dialogs (spec 23).
@@ -351,6 +353,7 @@ impl BoardCanvas {
                 StateEvent::Toast(message) => this.show_toast(message.clone(), cx),
                 StateEvent::SettingsChanged => {}
                 StateEvent::ShowNode(id) => this.show_node(id, cx),
+                StateEvent::JumpToNode(id) => this.jump_to_node(id, cx),
                 StateEvent::Fork(from) => this.fork_session(from, cx),
             }),
         ];
@@ -406,6 +409,7 @@ impl BoardCanvas {
             view_dialog: None,
             goal_dialog: None,
             new_session: None,
+            doc_dialog: None,
             coordinator_dialog: false,
             rails: super::rails::RailsUi::default(),
             flash: None,
@@ -1187,6 +1191,7 @@ impl BoardCanvas {
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
             || self.new_session.is_some()
+            || self.doc_dialog.is_some()
             || self.coordinator_dialog
             || self.rails.dialog_open()
             || self.search_open
