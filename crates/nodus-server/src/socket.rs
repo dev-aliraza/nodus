@@ -383,6 +383,8 @@ impl Forwarder {
             | Event::CaptureContext(_)
             | Event::ServerStatus { .. }
             | Event::ServerNotice { .. }
+            // Docs aren't on server boards yet (DOC-006).
+            | Event::DocFile { .. }
             // Each connection's own, sent apart (SRV-180).
             | Event::Presence(_) => false,
         }

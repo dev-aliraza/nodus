@@ -112,6 +112,15 @@ pub enum Event {
         server_id: String,
         status: ServerUpdateStatus,
     },
+    /// `ev:doc-file`: a doc's file was read and had changed (DOC-004,
+    /// DOC-053). `by` is `nodus`, `claude`, a session's id, or `editor`.
+    DocFile {
+        project_id: String,
+        doc_id: String,
+        #[serde(flatten)]
+        file: crate::doc::DocFile,
+        by: String,
+    },
 }
 
 /// `Partial<CaptureContext>`: the parts of the context that arrived late.

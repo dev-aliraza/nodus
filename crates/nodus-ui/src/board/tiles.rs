@@ -185,9 +185,13 @@ impl BoardCanvas {
     }
 
     /// SCHED-032: while the board has tiles it's drawn again every 20 s, so
-    /// their rings fill and their next run counts down.
+    /// their rings fill and their next run counts down. DOC-022: so it is
+    /// while it has docs, whose `edited …` follows the clock.
     pub(crate) fn keep_tiles_ticking(&mut self, cx: &mut Context<'_, Self>) {
-        let has_tiles = self.board.as_ref().is_some_and(|b| !b.tiles.is_empty());
+        let has_tiles = self
+            .board
+            .as_ref()
+            .is_some_and(|b| !b.tiles.is_empty() || !b.docs.is_empty());
         if !has_tiles {
             self.tile_tick = None;
             return;

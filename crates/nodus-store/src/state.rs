@@ -2,9 +2,9 @@
 
 use indexmap::IndexMap;
 use nodus_domain::{
-    AppSettings, BoardCoordinator, BoardGoal, BoardGroup, BoardLink, BoardNode, BoardNote, BoardRail, BoardSection,
-    BoardShape, BoardTicket, BoardTile, BoardView, CaptureKind, InkStroke, Project, ProjectAction, ProjectGroup, Rect,
-    ThemePreference, Viewport,
+    AppSettings, BoardCoordinator, BoardDoc, BoardGoal, BoardGroup, BoardLink, BoardNode, BoardNote, BoardRail,
+    BoardSection, BoardShape, BoardTicket, BoardTile, BoardView, CaptureKind, InkStroke, Project, ProjectAction,
+    ProjectGroup, Rect, ThemePreference, Viewport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -150,6 +150,9 @@ pub struct BoardState {
     /// again (TICKET-002).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_ticket: u32,
+    /// Doc cards, keyed by id (spec 24, DOC-001). Added after 1.0.39.
+    #[serde(default, skip_serializing_if = "Records::is_empty")]
+    pub docs: Records<BoardDoc>,
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -234,6 +237,7 @@ impl Default for BoardState {
             rails: Records::default(),
             tickets: Records::default(),
             last_ticket: 0,
+            docs: Records::default(),
             extra: Map::new(),
         }
     }
@@ -544,6 +548,27 @@ mod tests {
         assert_eq!(read.last_ticket, 2);
         let text = |value: &Value| nodus_domain::json::to_string(value).unwrap();
         assert_eq!(text(&serde_json::to_value(&read).unwrap()), text(&board));
+    }
+
+    #[test]
+    fn doc_001_keeps_docs_after_last_ticket_and_leaves_them_out_while_there_are_none() {
+        let empty = serde_json::to_value(BoardState::default()).unwrap();
+        assert!(empty.get("docs").is_none());
+        let mut board = empty.clone();
+        board["lastTicket"] = json!(3);
+        board["docs"] = json!({
+            "d1": { "id": "d1", "path": "docs/intent.md", "x": 1, "y": 2, "createdAt": 1, "comments": [] },
+            "d2": { "id": "d2", "path": 7 }
+        });
+        let read: BoardState = serde_json::from_value(board.clone()).unwrap();
+        assert_eq!(read.docs.values().count(), 1, "one it can't read is kept unread");
+        assert_eq!(read.docs.get("d1").unwrap().path, "docs/intent.md");
+        let written = serde_json::to_value(&read).unwrap();
+        let text = |value: &Value| nodus_domain::json::to_string(value).unwrap();
+        assert_eq!(text(&written), text(&board));
+        let keys: Vec<&String> = written.as_object().unwrap().keys().collect();
+        let at = |k: &str| keys.iter().position(|key| *key == k).unwrap();
+        assert_eq!(at("docs"), at("lastTicket") + 1);
     }
 
     #[test]
