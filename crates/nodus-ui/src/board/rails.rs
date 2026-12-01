@@ -1,0 +1,1621 @@
+//! Rails on the canvas (spec 23), the board's side of them: making one and
+//! writing its name (RAIL-010…RAIL-013), moving and resizing it (RAIL-027,
+//! RAIL-028), its menus and what they do (RAIL-023, RAIL-030…RAIL-033), its
+//! tickets' clicks, menu, card and add field, and Claude's drafts
+//! (TICKET-010…TICKET-012, TICKET-020…TICKET-025), sticky notes and
+//! sessions dropped on it (TICKET-014, TICKET-015), links drawn from its
+//! ports (RAIL-024) and its arrows' transfers (RAIL-102). A rail is
+//! drawn by `cards/rail.rs` and a ticket by `cards/ticket.rs`; the dialogs
+//! are `rail_dialogs.rs`.
+
+use std::time::{Duration, Instant};
+
+use gpui::component::input::{InputEvent, InputState};
+use gpui::{AppContext as _, Context, Entity, Pixels, Point as GPoint, Subscription, Task, WeakEntity, Window};
+use nodus_board::geometry::{Point, Size};
+use nodus_board::rails::order::Tickets;
+use nodus_board::rails::{NewTicket, RailPatch, TicketPatch, diagram, outputs};
+use nodus_core::{CommandResult, Nodus, TicketDraft};
+use nodus_domain::{
+    BoardRail, BoardSnapshot, BoardTicket, PauseWhy, RailMode, RailProcessor, Rect, TicketStatus, Transfer, js,
+};
+
+use super::canvas::{BoardCanvas, Gesture};
+use super::scene::{FlowNode, NodeKind};
+use crate::components::context_menu::MenuItem;
+use crate::components::icon::Icon;
+
+/// RAIL-028: the grab zone at a rail's bottom-right corner, in board units.
+pub const RESIZE_ZONE: f64 = 16.0;
+/// TICKET-020: how long the pointer rests on a ticket before its card shows.
+const HOVER_MS: u64 = 500;
+/// How long the card waits for the pointer to come over it from the chip.
+const LEAVE_MS: u64 = 120;
+/// RAIL-048: the ring round a ticket's chip a place's click pans to.
+pub const RING_MS: f64 = 1000.0;
+
+/// TICKET-010: the add field open on a rail.
+pub(crate) struct AddField {
+    pub rail: String,
+    pub input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// RAIL-013: a rail's name being written.
+pub(crate) struct RenameField {
+    pub rail: String,
+    pub input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// TICKET-010: a rail's add row while Claude drafts its sentence.
+pub(crate) struct Drafting {
+    pub rail: String,
+    _task: Task<()>,
+}
+
+/// TICKET-012: a ticket Claude drafted (or couldn't), up in the ticket card
+/// for the user to check before it's added.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DraftCard {
+    /// Which draft this is, so a new one gets fields of its own.
+    pub key: u64,
+    pub rail: String,
+    /// The rail's name when it was drafted, for the card's title.
+    pub rail_name: String,
+    pub title: String,
+    pub brief: String,
+    pub done_when: Vec<String>,
+    pub links: Vec<String>,
+    /// Why the draft failed, under the fields.
+    pub error: Option<String>,
+}
+
+impl DraftCard {
+    /// TICKET-012: Claude's title, brief, checks and links; or, when the
+    /// draft failed, the sentence as the title (its first line, cut to 80)
+    /// and the brief, with the failure.
+    pub fn of(key: u64, rail: &BoardRail, sentence: &str, draft: Result<TicketDraft, String>) -> Self {
+        let (title, brief, done_when, links, error) = match draft {
+            Ok(d) => (d.title, d.brief, d.done_when, d.links, None),
+            Err(err) => (
+                nodus_board::rails::first_line(sentence),
+                sentence.to_owned(),
+                Vec::new(),
+                Vec::new(),
+                Some(err),
+            ),
+        };
+        Self {
+            key,
+            rail: rail.id.clone(),
+            rail_name: rail.name.clone(),
+            title,
+            brief,
+            done_when,
+            links,
+            error,
+        }
+    }
+
+    /// TICKET-012: the card's title.
+    pub fn heading(&self) -> String {
+        format!("New ticket on “{}”", self.rail_name)
+    }
+}
+
+/// TICKET-015: a Claude card let go over a rail, asking for its next step.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TakeSession {
+    pub rail: String,
+    pub session: String,
+    /// The popover's title.
+    pub heading: String,
+    /// It has queued messages, so the field may be left empty.
+    pub queued: bool,
+    /// Where it was let go, in board units: the card's middle.
+    pub at: Point,
+    /// Where its drag started, to go back to.
+    pub back: Point,
+    pub error: Option<String>,
+    /// `Put on rail` is on its way to the core.
+    pub busy: bool,
+}
+
+/// TICKET-015: the popover's title.
+pub fn take_heading(card: &str, rail: &str) -> String {
+    format!("Put “{card}” on “{rail}”")
+}
+
+/// TICKET-015: the step field's placeholder.
+pub fn step_placeholder(queued: bool) -> &'static str {
+    if queued {
+        "Its next step. Leave it empty to use its queued message."
+    } else {
+        "Its next step"
+    }
+}
+
+/// TICKET-020: the ticket the pointer rests on, and its card.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hover {
+    pub ticket: String,
+    pub over_chip: bool,
+    pub over_card: bool,
+    /// The 500 ms are up: the card shows.
+    pub shown: bool,
+}
+
+/// What the canvas keeps for its rails.
+#[derive(Default)]
+pub(crate) struct RailsUi {
+    pub rename: Option<RenameField>,
+    pub add: Option<AddField>,
+    pub hover: Option<Hover>,
+    hover_timer: Option<Task<()>>,
+    /// RAIL-034: the rail a dragged note would land on.
+    pub hot: Option<String>,
+    /// RAIL-031: `What it does…` up for this rail.
+    pub job: Option<String>,
+    /// TICKET-023: the ticket card up for this ticket.
+    pub edit: Option<String>,
+    /// TICKET-010: the add row whose sentence Claude is drafting.
+    pub drafting: Option<Drafting>,
+    /// TICKET-012: a draft up in the ticket card, and how many there have been.
+    pub draft: Option<DraftCard>,
+    drafts: u64,
+    /// TICKET-015: a session card let go over a rail, asking for its step.
+    pub take: Option<TakeSession>,
+    /// RAIL-084: `Retry with a note…` up for this ticket.
+    pub retry_note: Option<String>,
+    /// RAIL-048: a chip ringed after its place was clicked, and since when.
+    pub ring: Option<(String, Instant)>,
+    ring_timer: Option<Task<()>>,
+    /// TICKET-010: the rail whose add field opens when next drawn.
+    pending_add: Option<String>,
+    /// TICKET-027, TICKET-028: a chip gliding into its place once let go.
+    pub settle: Option<super::ticket_drag::Settle>,
+    /// TICKET-028: the hint under a working ticket that was dragged.
+    pub held_hint: Option<super::ticket_drag::HeldHint>,
+    pub hint_timer: Option<Task<()>>,
+}
+
+impl RailsUi {
+    /// One of the rails' dialogs is up: the board's keys wait.
+    pub fn dialog_open(&self) -> bool {
+        self.job.is_some()
+            || self.edit.is_some()
+            || self.retry_note.is_some()
+            || self.draft.is_some()
+            || self.take.is_some()
+    }
+
+    /// How far through its ring a ticket's chip is (RAIL-048).
+    pub fn ring(&self, ticket: &str, now: Instant) -> Option<f32> {
+        let (id, at) = self.ring.as_ref()?;
+        let ms = now.saturating_duration_since(*at).as_secs_f64() * 1000.0;
+        (id == ticket && ms < RING_MS).then_some((ms / RING_MS) as f32)
+    }
+}
+
+/// A rail's box with its bottom-right corner moved by (`dx`, `dy`) board
+/// units, never under 200×240 (RAIL-028).
+pub fn resized(rect: Rect, dx: f64, dy: f64) -> Rect {
+    Rect {
+        w: (rect.w + dx).max(BoardRail::MIN_W),
+        h: (rect.h + dy).max(BoardRail::MIN_H),
+        ..rect
+    }
+}
+
+/// RAIL-032: what `Delete rail…` asks.
+pub fn delete_question(name: &str, tickets: usize) -> (String, String) {
+    let message = match tickets {
+        0 => "It has no tickets.".to_owned(),
+        1 => "Its 1 ticket goes with it. Sessions still working on them stop and go to the archive.".to_owned(),
+        n => format!("Its {n} tickets go with it. Sessions still working on them stop and go to the archive."),
+    };
+    (format!("Delete “{name}”?"), message)
+}
+
+/// RAIL-023: what the pace button says.
+pub fn pace_label(rail: &BoardRail) -> String {
+    match rail.processor {
+        RailProcessor::Session => "one session".to_owned(),
+        RailProcessor::None => "passes tickets on".to_owned(),
+        RailProcessor::Fresh => format!("{} at a time", rail.pace),
+    }
+}
+
+/// RAIL-023: the paces the menu offers.
+pub const PACES: [u32; 6] = [1, 2, 3, 4, 6, 8];
+
+/// RAIL-023: what may work a rail's tickets, as its menu says it.
+pub const PROCESSORS: [(RailProcessor, &str); 3] = [
+    (RailProcessor::Fresh, "A fresh session for each ticket"),
+    (RailProcessor::Session, "One session takes them in turn"),
+    (RailProcessor::None, "No session: passes them on"),
+];
+
+/// TICKET-023: a ticket card's checks, one a line.
+pub fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| js::trim(l).to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// TICKET-023: a ticket card's links, comma-separated.
+pub fn links_of(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|l| js::trim(l).to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// What a menu row does to the canvas.
+fn item(
+    me: &WeakEntity<BoardCanvas>,
+    label: impl Into<gpui::SharedString>,
+    icon: Icon,
+    run: impl Fn(&mut BoardCanvas, &mut Context<'_, BoardCanvas>) + 'static,
+) -> MenuItem {
+    let me = me.clone();
+    MenuItem::item(label, icon, move |_, cx| {
+        if let Some(canvas) = me.upgrade() {
+            canvas.update(cx, |c, cx| run(c, cx));
+        }
+    })
+}
+
+/// A row with no icon, ticked when it's the current one (RAIL-023).
+fn choice(
+    me: &WeakEntity<BoardCanvas>,
+    label: String,
+    current: bool,
+    run: impl Fn(&mut BoardCanvas, &mut Context<'_, BoardCanvas>) + 'static,
+) -> MenuItem {
+    let me = me.clone();
+    MenuItem::Item {
+        label: label.into(),
+        icon: None,
+        hint: current.then(|| "✓".into()),
+        danger: false,
+        disabled: false,
+        on_select: std::rc::Rc::new(move |_, cx| {
+            if let Some(canvas) = me.upgrade() {
+                canvas.update(cx, |c, cx| run(c, cx));
+            }
+        }),
+    }
+}
+
+fn disabled(mut item: MenuItem, off: bool) -> MenuItem {
+    if let MenuItem::Item { disabled, .. } = &mut item {
+        *disabled = off;
+    }
+    item
+}
+
+impl BoardCanvas {
+    // ---- what's on the board --------------------------------------------------------
+
+    pub(crate) fn rail(&self, id: &str) -> Option<&BoardRail> {
+        self.board.as_ref()?.rails.iter().find(|r| r.id == id)
+    }
+
+    pub(crate) fn ticket(&self, id: &str) -> Option<&BoardTicket> {
+        self.board.as_ref()?.tickets.iter().find(|t| t.id == id)
+    }
+
+    /// The rail whose drawn box holds a board point, top first.
+    pub(crate) fn rail_at(&self, p: Point) -> Option<String> {
+        super::scene::paint_order(&self.nodes)
+            .into_iter()
+            .rev()
+            .map(|i| &self.nodes[i])
+            .filter(|n| matches!(n.kind, NodeKind::Rail { .. }))
+            .find(|n| super::layout::contains_point(n.rect(), p))
+            .map(|n| n.id.clone())
+    }
+
+    /// A rail's diagram as drawn: at the width its node has now.
+    pub(crate) fn rail_layout(board: &BoardSnapshot, rail: &BoardRail, w: f64) -> diagram::Layout {
+        let tickets = Tickets::new(&board.tickets);
+        if (rail.w - w).abs() < f64::EPSILON {
+            diagram::layout(rail, &tickets)
+        } else {
+            diagram::layout(&BoardRail { w, ..rail.clone() }, &tickets)
+        }
+    }
+
+    /// A ticket's chip on the board: its rail's node and its slot there.
+    pub(crate) fn ticket_box(&self, ticket_id: &str) -> Option<Rect> {
+        let board = self.board.as_ref()?;
+        let ticket = board.tickets.iter().find(|t| t.id == ticket_id)?;
+        let rail = board.rails.iter().find(|r| r.id == ticket.rail)?;
+        let node = self.node(&rail.id)?;
+        let layout = Self::rail_layout(board, rail, node.size.w);
+        let slot = layout
+            .slots
+            .iter()
+            .find(|s| s.id == ticket_id && s.moved_to.is_none())?;
+        Some(Rect {
+            x: node.position.x + slot.rect.x,
+            y: node.position.y + slot.rect.y,
+            ..slot.rect
+        })
+    }
+
+    /// RAIL-024: where a rail's links meet its box, from its top-left, with
+    /// their colours.
+    pub(crate) fn rail_link_ends(
+        &self,
+        links: &[nodus_domain::BoardLink],
+        rail: &str,
+    ) -> Vec<(Point, nodus_domain::InkColor)> {
+        let Some(origin) = self.node(rail).map(|n| n.position) else {
+            return Vec::new();
+        };
+        links
+            .iter()
+            .filter_map(|link| {
+                let from = link.from.node.as_deref() == Some(rail);
+                let to = link.to.node.as_deref() == Some(rail);
+                if !from && !to {
+                    return None;
+                }
+                let line = self.link_line(link)?;
+                let p = if from { line.first() } else { line.last() }?;
+                Some((
+                    Point {
+                        x: p.x - origin.x,
+                        y: p.y - origin.y,
+                    },
+                    link.color,
+                ))
+            })
+            .collect()
+    }
+
+    /// RAIL-024: whether a board point is on a rail's port, which draws a
+    /// link of its own when pressed.
+    pub(crate) fn rail_port_at(&self, p: Point) -> bool {
+        if self.read_only() {
+            return false;
+        }
+        let Some(board) = self.board.as_ref() else { return false };
+        let reach = 5.0 + 3.0 / self.viewport.zoom.max(0.01);
+        self.nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Rail { .. }) && !n.hidden)
+            .any(|n| {
+                let ends: Vec<(Point, gpui::Rgba)> = self
+                    .rail_link_ends(&board.links, &n.id)
+                    .into_iter()
+                    .map(|(at, _)| (at, gpui::Rgba::default()))
+                    .collect();
+                super::cards::rail::ports(n.size.w, n.size.h, &ends)
+                    .iter()
+                    .any(|port| (n.position.x + port.at.x - p.x).hypot(n.position.y + port.at.y - p.y) <= reach)
+            })
+    }
+
+    // ---- calling the core ------------------------------------------------------------
+
+    /// Runs a rail command on the core; a failure is the board's toast
+    /// (ACT-083), a success goes to `then`.
+    fn rails_do<T, F>(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        call: impl FnOnce(Nodus, String) -> F,
+        then: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
+    ) where
+        T: Send + 'static,
+        F: Future<Output = CommandResult<T>> + Send + 'static,
+    {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let fut = call(nodus, self.project_id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = crate::board::on_core(&rt, fut).await;
+            let _ = this.update(cx, |c, cx| match result {
+                Ok(value) => then(c, value, cx),
+                Err(err) => c.show_toast(err.ipc_message(), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A rail changed here at once, before the core has it: in what the
+    /// board draws, and in the store's board it follows.
+    fn patch_rail_here(&mut self, id: &str, f: impl Fn(&mut BoardRail), cx: &mut Context<'_, Self>) {
+        for board in [self.board.as_mut(), self.source.as_mut()].into_iter().flatten() {
+            if let Some(rail) = board.rails.iter_mut().find(|r| r.id == id) {
+                f(rail);
+            }
+        }
+        self.rebuild(cx);
+        self.state.update(cx, |s, cx| {
+            if let Some(rail) = s.board.as_mut().and_then(|b| b.rails.iter_mut().find(|r| r.id == id)) {
+                f(rail);
+                cx.notify();
+            }
+        });
+    }
+
+    /// `rails:change`, shown at once.
+    pub(crate) fn change_rail(&mut self, id: &str, patch: RailPatch, cx: &mut Context<'_, Self>) {
+        let here = patch.clone();
+        self.patch_rail_here(
+            id,
+            move |r| {
+                if let Some(name) = &here.name {
+                    let name = js::trim(name);
+                    r.name = if name.is_empty() {
+                        BoardRail::NAME.to_owned()
+                    } else {
+                        name.to_owned()
+                    };
+                }
+                if let Some(x) = here.x {
+                    r.x = x;
+                }
+                if let Some(y) = here.y {
+                    r.y = y;
+                }
+                if let Some(w) = here.w {
+                    r.w = w;
+                }
+                if let Some(h) = here.h {
+                    r.h = h;
+                }
+                if let Some(pace) = here.pace {
+                    r.pace = pace as u32;
+                }
+                if let Some(job) = &here.job {
+                    r.job = Some(js::trim(job).to_owned()).filter(|j| !j.is_empty());
+                }
+                if let Some(processor) = here.processor {
+                    r.processor = processor;
+                }
+                // RAIL-120: `✦ brain` at 50% while its brain starts.
+                // RAIL-129: made simple, its brain goes.
+                match here.mode {
+                    Some(RailMode::Brain) if r.mode != RailMode::Brain => {
+                        r.mode = RailMode::Brain;
+                        r.brain_id = None;
+                    }
+                    Some(RailMode::Simple) => {
+                        r.mode = RailMode::Simple;
+                        r.brain_id = None;
+                    }
+                    _ => {}
+                }
+                // RAIL-093, RAIL-094: `Go on` lifts any pause; `Pause` is the user's.
+                match here.paused {
+                    Some(true) if r.paused.is_none() => {
+                        r.paused = Some(nodus_domain::RailPause {
+                            why: PauseWhy::You,
+                            until: None,
+                        });
+                    }
+                    Some(false) => r.paused = None,
+                    _ => {}
+                }
+            },
+            cx,
+        );
+        let id = id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().change(&p, &id, &patch).await },
+            |_, _, _| {},
+        );
+    }
+
+    // ---- making a rail (RAIL-010…RAIL-013) --------------------------------------------
+
+    /// RAIL-012: a new rail, its top-left at `at` (the board menu's spot) or
+    /// its middle in the middle of the view; the board pans to it and its
+    /// name opens for writing.
+    pub(crate) fn new_rail(&mut self, at: Option<Point>, cx: &mut Context<'_, Self>) {
+        if self.read_only() {
+            return;
+        }
+        let middle = at.is_none().then(|| {
+            let corner = self.viewport_centre(Size { w: 0.0, h: 0.0 });
+            Point {
+                x: corner.x,
+                y: corner.y,
+            }
+        });
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().create(&p, at, middle).await },
+            |c, rail, cx| {
+                c.ensure_visible(Point { x: rail.x, y: rail.y }, Size { w: rail.w, h: rail.h }, cx);
+                c.rails.rename = None;
+                c.set_renaming(Some(rail.id), cx);
+            },
+        );
+    }
+
+    /// RAIL-013: the field over a rail's header, made when its writing starts.
+    pub(crate) fn rail_name_field(
+        &mut self,
+        rail: &BoardRail,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Entity<InputState> {
+        if let Some(field) = &self.rails.rename
+            && field.rail == rail.id
+        {
+            return field.input.clone();
+        }
+        let input = crate::components::text_field::new_input(&rail.name, "Rail name", false, window, cx);
+        let (id, before) = (rail.id.clone(), rail.name.clone());
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        // Return or leaving keeps it; an empty name is `Rail`.
+        let sub = cx.subscribe_in(&input, window, move |c, field, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) && !done.replace(true) {
+                let value = field.read(cx).value().to_string();
+                let name = js::trim(&value).to_owned();
+                c.rails.rename = None;
+                c.set_renaming(None, cx);
+                if name != before {
+                    c.change_rail(
+                        &id,
+                        RailPatch {
+                            name: Some(name),
+                            ..RailPatch::default()
+                        },
+                        cx,
+                    );
+                }
+            }
+        });
+        crate::components::text_field::focus_all(&input, window, cx);
+        self.rails.rename = Some(RenameField {
+            rail: rail.id.clone(),
+            input: input.clone(),
+            _sub: sub,
+        });
+        input
+    }
+
+    /// Esc in the name's field leaves it as it was.
+    pub(crate) fn cancel_rail_rename(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.rails.rename.take().is_some() {
+            self.set_renaming(None, cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    // ---- moving and resizing (RAIL-027, RAIL-028) --------------------------------------
+
+    /// RAIL-027: rails dragged to new spots, saved rounded.
+    pub(crate) fn move_rails(&mut self, moved: &[(String, Point)], cx: &mut Context<'_, Self>) {
+        for (id, p) in moved {
+            self.change_rail(
+                id,
+                RailPatch {
+                    x: Some(js::round(p.x)),
+                    y: Some(js::round(p.y)),
+                    ..RailPatch::default()
+                },
+                cx,
+            );
+        }
+    }
+
+    /// RAIL-028: the corner pressed.
+    pub(crate) fn start_rail_resize(
+        &mut self,
+        id: &str,
+        at: GPoint<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.read_only() {
+            return;
+        }
+        let Some(rect) = self.node(id).map(FlowNode::rect) else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        self.close_menu(cx);
+        self.pointer = Some(at);
+        self.gesture = Gesture::RailResize {
+            id: id.to_owned(),
+            start: at,
+            rect,
+        };
+        cx.notify();
+    }
+
+    fn rail_resized(&self, start: GPoint<Pixels>, rect: Rect, at: GPoint<Pixels>) -> Rect {
+        let zoom = self.viewport.zoom.max(0.01);
+        let dx = f64::from(f32::from(at.x - start.x)) / zoom;
+        let dy = f64::from(f32::from(at.y - start.y)) / zoom;
+        resized(rect, dx, dy)
+    }
+
+    /// It follows the pointer with no glide, its diagram reflowing.
+    pub(crate) fn rail_resize_move(
+        &mut self,
+        id: &str,
+        start: GPoint<Pixels>,
+        rect: Rect,
+        at: GPoint<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let next = self.rail_resized(start, rect, at);
+        if self.held.get(id) != Some(&next) {
+            self.held.insert(id.to_owned(), next);
+            self.rebuild(cx);
+        }
+    }
+
+    /// Let go: saved rounded.
+    pub(crate) fn end_rail_resize(
+        &mut self,
+        id: &str,
+        start: GPoint<Pixels>,
+        rect: Rect,
+        at: GPoint<Pixels>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let r = self.rail_resized(start, rect, at);
+        let (w, h) = (js::round(r.w), js::round(r.h));
+        if (w, h) != (js::round(rect.w), js::round(rect.h)) {
+            self.change_rail(
+                id,
+                RailPatch {
+                    w: Some(w),
+                    h: Some(h),
+                    ..RailPatch::default()
+                },
+                cx,
+            );
+        }
+        self.held.remove(id);
+        self.rebuild(cx);
+    }
+
+    // ---- menus (RAIL-023, RAIL-030) --------------------------------------------------
+
+    /// RAIL-030: a rail's menu.
+    pub(crate) fn rail_menu(&self, rail: &BoardRail, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        if self.read_only() {
+            return Vec::new();
+        }
+        let id = rail.id.clone();
+        let finished = self
+            .board
+            .as_ref()
+            .map_or(0, |b| outputs::footer_counts(rail, &Tickets::new(&b.tickets)).finished);
+        let mut items = Vec::new();
+        {
+            let id = id.clone();
+            items.push(item(me, "Add ticket", Icon::Plus, move |c, cx| {
+                c.open_add_field(&id, cx);
+            }));
+        }
+        {
+            let id = id.clone();
+            items.push(item(me, "Rename", Icon::Pencil, move |c, cx| {
+                c.rails.rename = None;
+                c.set_renaming(Some(id.clone()), cx);
+            }));
+        }
+        {
+            let id = id.clone();
+            items.push(item(me, "What it does…", Icon::PencilLine, move |c, cx| {
+                c.rails.job = Some(id.clone());
+                cx.notify();
+            }));
+        }
+        items.push(MenuItem::Separator);
+        // RAIL-030, RAIL-120, RAIL-127, RAIL-129: its brain.
+        match rail.mode {
+            RailMode::Simple => {
+                let id = id.clone();
+                items.push(item(me, "Give it a brain", Icon::Sparkles, move |c, cx| {
+                    c.set_rail_mode(&id, RailMode::Brain, cx);
+                }));
+            }
+            RailMode::Brain => {
+                {
+                    let id = id.clone();
+                    items.push(disabled(
+                        item(me, "Open its brain", Icon::Bot, move |c, cx| c.open_rail_brain(&id, cx)),
+                        rail.brain_id.is_none(),
+                    ));
+                }
+                let id = id.clone();
+                items.push(MenuItem::Item {
+                    label: "Make it simple".into(),
+                    icon: None,
+                    hint: None,
+                    danger: false,
+                    disabled: false,
+                    on_select: {
+                        let me = me.clone();
+                        std::rc::Rc::new(move |_, cx| {
+                            if let Some(canvas) = me.upgrade() {
+                                canvas.update(cx, |c, cx| c.set_rail_mode(&id, RailMode::Simple, cx));
+                            }
+                        })
+                    },
+                });
+            }
+        }
+        // RAIL-030, RAIL-093, RAIL-094: `Pause`; `Go on` from the user's
+        // pause, `Go on now` from the usage limit's.
+        let (label, icon, paused) = match rail.paused.as_ref().map(|p| p.why) {
+            None => ("Pause", Icon::Ban, true),
+            Some(PauseWhy::You) => ("Go on", Icon::Play, false),
+            Some(PauseWhy::Limit) => ("Go on now", Icon::Play, false),
+        };
+        {
+            let id = id.clone();
+            items.push(item(me, label, icon, move |c, cx| c.pause_rail(&id, paused, cx)));
+        }
+        {
+            let id = id.clone();
+            items.push(disabled(
+                item(me, "Clear finished", Icon::Check, move |c, cx| c.clear_rail(&id, cx)),
+                finished == 0,
+            ));
+        }
+        items.push(MenuItem::Separator);
+        items.push(item(me, "Delete rail…", Icon::Trash2, move |c, cx| c.delete_rail(&id, cx)).danger());
+        items
+    }
+
+    /// RAIL-023: the pace button's menu, at a window point.
+    pub(crate) fn open_pace_menu(&mut self, id: &str, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) {
+        if self.read_only() {
+            return;
+        }
+        let Some(rail) = self.rail(id).cloned() else { return };
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        if rail.processor == RailProcessor::Fresh {
+            for pace in PACES {
+                let id = id.to_owned();
+                items.push(choice(
+                    &me,
+                    format!("{pace} at a time"),
+                    rail.pace == pace,
+                    move |c, cx| {
+                        c.change_rail(
+                            &id,
+                            RailPatch {
+                                pace: Some(f64::from(pace)),
+                                ..RailPatch::default()
+                            },
+                            cx,
+                        );
+                    },
+                ));
+            }
+        }
+        // RAIL-023: what works its tickets.
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        for (processor, label) in PROCESSORS {
+            let id = id.to_owned();
+            items.push(choice(
+                &me,
+                label.to_owned(),
+                rail.processor == processor,
+                move |c, cx| {
+                    c.change_rail(
+                        &id,
+                        RailPatch {
+                            processor: Some(processor),
+                            ..RailPatch::default()
+                        },
+                        cx,
+                    );
+                },
+            ));
+        }
+        self.open_menu(at, items, cx);
+    }
+
+    /// RAIL-120, RAIL-129: `Give it a brain` and `Make it simple`. Giving
+    /// it one waits for its brain to start; one that can't leaves the rail
+    /// simple and says why (the board comes back as the core has it).
+    fn set_rail_mode(&mut self, id: &str, mode: RailMode, cx: &mut Context<'_, Self>) {
+        let patch = RailPatch {
+            mode: Some(mode),
+            ..RailPatch::default()
+        };
+        self.change_rail(id, patch, cx);
+    }
+
+    /// RAIL-127: a rail's brain in the session window, as `Open its brain`
+    /// and a click on `✦ brain` open it. Nothing while it starts.
+    pub(crate) fn open_rail_brain(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(brain) = self.rail(id).and_then(|r| r.brain_id.clone()) else {
+            return;
+        };
+        self.rails.hover = None;
+        self.state.update(cx, |s, cx| s.open_terminal(&brain, cx));
+    }
+
+    /// RAIL-094: `Pause`, `Go on`.
+    fn pause_rail(&mut self, id: &str, paused: bool, cx: &mut Context<'_, Self>) {
+        self.change_rail(
+            id,
+            RailPatch {
+                paused: Some(paused),
+                ..RailPatch::default()
+            },
+            cx,
+        );
+    }
+
+    /// RAIL-033: `Clear finished`.
+    fn clear_rail(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let id = id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().clear(&p, &id).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// RAIL-032: `Delete rail…`, asked first.
+    fn delete_rail(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(rail) = self.rail(id).cloned() else { return };
+        let count = self
+            .board
+            .as_ref()
+            .map_or(0, |b| b.tickets.iter().filter(|t| t.rail == rail.id).count());
+        let (title, message) = delete_question(&rail.name, count);
+        let ask = self.confirm(title, message, "Delete", true, cx);
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            if ask.await.unwrap_or(false) {
+                let _ = this.update(cx, |c, cx| {
+                    c.rails_do(
+                        cx,
+                        move |n, p| async move { n.rails().remove(&p, &id).await },
+                        |_, _, _| {},
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- tickets (TICKET-010…TICKET-025) ----------------------------------------------
+
+    /// TICKET-010: the add field opens on a rail, with the keyboard.
+    pub(crate) fn open_add_field(&mut self, rail: &str, cx: &mut Context<'_, Self>) {
+        if self.read_only() {
+            return;
+        }
+        self.rails.add = None;
+        // Made with the window when next drawn.
+        self.rails.hover = None;
+        self.rails.pending_add = Some(rail.to_owned());
+        cx.notify();
+    }
+
+    /// The add field, made the first frame after it was asked for.
+    pub(crate) fn rail_add_field(
+        &mut self,
+        rail: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Entity<InputState>> {
+        if let Some(field) = &self.rails.add
+            && field.rail == rail
+        {
+            return Some(field.input.clone());
+        }
+        if self.rails.pending_add.as_deref() != Some(rail) {
+            return None;
+        }
+        self.rails.pending_add = None;
+        let input = crate::components::text_field::new_input("", "What needs doing? One sentence.", false, window, cx);
+        let id = rail.to_owned();
+        let sub = cx.subscribe_in(&input, window, move |c, field, e: &InputEvent, window, cx| match e {
+            // TICKET-010: Return drafts it with Claude; ⌘Return adds it as
+            // written (TICKET-013). Empty, Return does nothing.
+            InputEvent::PressEnter { secondary, .. } => {
+                let value = field.read(cx).value().to_string();
+                let sentence = js::trim(&value).to_owned();
+                if sentence.is_empty() || c.rails.drafting.is_some() {
+                    return;
+                }
+                if *secondary {
+                    field.update(cx, |f, cx| f.set_value("", window, cx));
+                    c.add_ticket(&id, &sentence, cx);
+                } else {
+                    // The field is off while Claude drafts, and the board
+                    // has the keyboard.
+                    window.focus(&c.focus, cx);
+                    c.draft_ticket(&id, &sentence, cx);
+                }
+            }
+            // Leaving an empty field closes it.
+            InputEvent::Blur if js::trim(&field.read(cx).value()).is_empty() => {
+                c.rails.add = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        let focus = input.clone();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                focus.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        self.rails.add = Some(AddField {
+            rail: rail.to_owned(),
+            input: input.clone(),
+            _sub: sub,
+        });
+        Some(input)
+    }
+
+    /// Esc closes the add field (not while it drafts).
+    pub(crate) fn close_add_field(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.rails.drafting.is_some() {
+            return;
+        }
+        if self.rails.add.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// TICKET-013: a ticket as written.
+    fn add_ticket(&mut self, rail: &str, sentence: &str, cx: &mut Context<'_, Self>) {
+        let (rail, new) = (rail.to_owned(), NewTicket::from_you(sentence));
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().add_ticket(&p, &rail, &new).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// TICKET-011, TICKET-012: Claude drafts a ticket from the sentence; the
+    /// add row says so until the draft comes, then the ticket card opens
+    /// with it (or with the sentence and why it failed).
+    fn draft_ticket(&mut self, rail: &str, sentence: &str, cx: &mut Context<'_, Self>) {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, rail_id, text) = (self.project_id.clone(), rail.to_owned(), sentence.to_owned());
+        let task = cx.spawn(async move |this, cx| {
+            let (r, t) = (rail_id.clone(), text.clone());
+            let draft = crate::board::on_core(
+                &rt,
+                async move { nodus.rails().draft_ticket(&project_id, &r, &t).await },
+            )
+            .await
+            .map_err(|err| err.message().to_owned());
+            let _ = this.update(cx, |c, cx| {
+                c.rails.drafting = None;
+                // Its field goes; another rail's opened meanwhile stays.
+                if c.rails.add.as_ref().is_some_and(|f| f.rail == rail_id) {
+                    c.rails.add = None;
+                }
+                c.rails.drafts += 1;
+                let rail = c
+                    .rail(&rail_id)
+                    .cloned()
+                    .unwrap_or_else(|| BoardRail::new(&rail_id, "", 0.0, 0.0, 0.0));
+                c.rails.draft = Some(DraftCard::of(c.rails.drafts, &rail, &text, draft));
+                cx.notify();
+            });
+        });
+        self.rails.drafting = Some(Drafting {
+            rail: rail.to_owned(),
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    /// TICKET-012: `Add ticket` on a draft's card: the ticket with the
+    /// card's fields. The card closes on success, and says why not on a
+    /// failure.
+    pub(crate) fn add_drafted_ticket(
+        &mut self,
+        rail: &str,
+        new: NewTicket,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, rail) = (self.project_id.clone(), rail.to_owned());
+        cx.spawn(async move |_, _| {
+            crate::board::on_core(
+                &rt,
+                async move { nodus.rails().add_ticket(&project_id, &rail, &new).await },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.message().to_owned())
+        })
+    }
+
+    /// TICKET-021: a ticket's latest session in the session window, or its
+    /// card to edit when it has none yet.
+    pub(crate) fn open_ticket(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(ticket) = self.ticket(id).cloned() else { return };
+        self.rails.hover = None;
+        let session = ticket.latest_session().map(str::to_owned).filter(|s| {
+            self.source
+                .as_ref()
+                .is_some_and(|b| b.cards.iter().any(|c| &c.node.session_id == s && !c.node.archived))
+        });
+        match session {
+            Some(session) => self.state.update(cx, |s, cx| s.open_terminal(&session, cx)),
+            None if !self.read_only() => {
+                self.rails.edit = Some(ticket.id);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// RAIL-048: a place's click: the board pans to the ticket where it is
+    /// now and rings its chip for a second.
+    pub(crate) fn show_ticket(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let Some(r) = self.ticket_box(id) else { return };
+        self.ensure_visible(Point { x: r.x, y: r.y }, Size { w: r.w, h: r.h }, cx);
+        self.rails.ring = Some((id.to_owned(), Instant::now()));
+        self.rails.ring_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(RING_MS as u64 + 20))
+                .await;
+            let _ = this.update(cx, |c, cx| {
+                c.rails.ring = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// TICKET-022: a ticket's menu, at a window point.
+    pub(crate) fn open_ticket_menu(&mut self, id: &str, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) {
+        self.release_keys(cx);
+        if self.read_only() {
+            return;
+        }
+        let Some(ticket) = self.ticket(id).cloned() else { return };
+        self.rails.hover = None;
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let has_session = ticket.latest_session().is_some_and(|s| {
+            self.source
+                .as_ref()
+                .is_some_and(|b| b.cards.iter().any(|c| c.node.session_id == s && !c.node.archived))
+        });
+        if has_session {
+            let id = id.to_owned();
+            items.push(item(&me, "Open its session", Icon::Maximize2, move |c, cx| {
+                c.open_ticket(&id, cx);
+            }));
+        }
+        {
+            let id = id.to_owned();
+            items.push(item(&me, "Edit ticket…", Icon::Pencil, move |c, cx| {
+                c.rails.edit = Some(id.clone());
+                cx.notify();
+            }));
+        }
+        if ticket.status == TicketStatus::NeedsYou {
+            let one = id.to_owned();
+            items.push(item(&me, "Retry", Icon::RotateCw, move |c, cx| {
+                c.retry_ticket(&one, None, cx);
+            }));
+            let two = id.to_owned();
+            items.push(item(&me, "Retry with a note…", Icon::RotateCw, move |c, cx| {
+                c.rails.retry_note = Some(two.clone());
+                cx.notify();
+            }));
+        }
+        if ticket.status != TicketStatus::Done {
+            let id = id.to_owned();
+            items.push(item(&me, "Mark done", Icon::Check, move |c, cx| {
+                c.mark_ticket_done(&id, cx);
+            }));
+        }
+        items.push(MenuItem::Separator);
+        let gone = id.to_owned();
+        items.push(
+            item(&me, "Delete ticket", Icon::Trash2, move |c, cx| {
+                c.delete_ticket(&gone, cx);
+            })
+            .danger(),
+        );
+        self.open_menu(at, items, cx);
+    }
+
+    /// RAIL-084: `Retry`, or `Retry with a note…`.
+    pub(crate) fn retry_ticket(&mut self, id: &str, note: Option<String>, cx: &mut Context<'_, Self>) {
+        let id = id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().retry(&p, &id, note.as_deref()).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// RAIL-084: `Mark done`.
+    fn mark_ticket_done(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        let id = id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().mark_done(&p, &id).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// TICKET-025: `Delete ticket`, at once.
+    fn delete_ticket(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        self.state.update(cx, |s, cx| {
+            if let Some(board) = s.board.as_mut() {
+                board.tickets.retain(|t| t.id != id);
+                cx.notify();
+            }
+        });
+        let id = id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().remove_ticket(&p, &id).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// TICKET-023: the ticket card's changes. The card closes on success,
+    /// and says why not on a failure.
+    pub(crate) fn save_ticket(
+        &mut self,
+        id: &str,
+        patch: TicketPatch,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, id) = (self.project_id.clone(), id.to_owned());
+        cx.spawn(async move |_, _| {
+            crate::board::on_core(&rt, async move {
+                nodus.rails().change_ticket(&project_id, &id, &patch).await
+            })
+            .await
+            .map(|_| ())
+            .map_err(|err| err.message().to_owned())
+        })
+    }
+
+    // ---- the ticket's card (TICKET-020) ---------------------------------------------
+
+    /// The pointer came onto a ticket's chip, or left it.
+    pub(crate) fn ticket_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<'_, Self>) {
+        if hovered {
+            // Not while something's dragged, nor under a menu.
+            if matches!(
+                self.gesture,
+                Gesture::Drag(_) | Gesture::RailResize { .. } | Gesture::TicketDrag { .. }
+            ) || self.menus.read(cx).is_open()
+            {
+                return;
+            }
+            match &mut self.rails.hover {
+                Some(h) if h.ticket == id => h.over_chip = true,
+                _ => {
+                    self.rails.hover = Some(Hover {
+                        ticket: id.to_owned(),
+                        over_chip: true,
+                        over_card: false,
+                        shown: false,
+                    });
+                    let id = id.to_owned();
+                    self.rails.hover_timer = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(HOVER_MS)).await;
+                        let _ = this.update(cx, |c, cx| {
+                            let menu = c.menus.read(cx).is_open();
+                            if let Some(h) = &mut c.rails.hover
+                                && h.ticket == id
+                                && h.over_chip
+                                && !menu
+                            {
+                                h.shown = true;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+        } else if let Some(h) = &mut self.rails.hover
+            && h.ticket == id
+        {
+            h.over_chip = false;
+            self.hover_may_end(cx);
+        }
+        cx.notify();
+    }
+
+    /// The pointer came onto the card, or left it.
+    pub(crate) fn ticket_card_hover(&mut self, hovered: bool, cx: &mut Context<'_, Self>) {
+        if let Some(h) = &mut self.rails.hover {
+            h.over_card = hovered;
+            if !hovered {
+                self.hover_may_end(cx);
+            }
+        }
+    }
+
+    /// The card goes once the pointer has left both, after a moment to
+    /// cross the gap between them.
+    fn hover_may_end(&mut self, cx: &mut Context<'_, Self>) {
+        self.rails.hover_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(LEAVE_MS)).await;
+            let _ = this.update(cx, |c, cx| {
+                if c.rails.hover.as_ref().is_some_and(|h| !h.over_chip && !h.over_card) {
+                    c.rails.hover = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    // ---- sticky notes dropped on a rail (TICKET-014) -----------------------------------
+
+    /// Notes let go over a rail become its tickets; those with no words go
+    /// back to where they were dragged from.
+    pub(crate) fn notes_to_rail(&mut self, rail: &str, notes: Vec<String>, cx: &mut Context<'_, Self>) {
+        if notes.is_empty() {
+            return;
+        }
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, rail, held) = (self.project_id.clone(), rail.to_owned(), notes.clone());
+        cx.spawn(async move |this, cx| {
+            let done = crate::board::on_core(&rt, async move {
+                nodus.rails().note_to_ticket(&project_id, &rail, &notes).await
+            })
+            .await;
+            // Gone once the board has them as tickets; back where they were
+            // dragged from when it didn't.
+            if done.is_ok() {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+            }
+            let _ = this.update(cx, |c, cx| {
+                for id in &held {
+                    c.busy.remove(id);
+                }
+                if let Err(err) = done {
+                    c.show_toast(err.ipc_message(), cx);
+                }
+                c.rebuild(cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- a session dropped on a rail (TICKET-015) --------------------------------------
+
+    /// A Claude card let go with its middle at `at` over a rail: the
+    /// popover asks for its next step. It stays where it was let go until
+    /// then.
+    pub(crate) fn ask_to_take(
+        &mut self,
+        rail: &str,
+        session: &str,
+        at: Point,
+        back: Point,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(board) = self.board.as_ref() else { return };
+        let Some(card) = board.cards.iter().find(|c| c.node.session_id == session) else {
+            return;
+        };
+        let card_title = super::layout::card_title(card);
+        let rail_name = self.rail(rail).map(|r| r.name.clone()).unwrap_or_default();
+        let queued = !self.nodus(cx).sessions().queue(session).is_empty();
+        self.rails.hover = None;
+        self.rails.take = Some(TakeSession {
+            rail: rail.to_owned(),
+            session: session.to_owned(),
+            heading: take_heading(&card_title, &rail_name),
+            queued,
+            at,
+            back,
+            error: None,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    /// `Cancel`, Esc or a press elsewhere: the card goes back where its
+    /// drag started.
+    pub(crate) fn cancel_take(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(take) = self.rails.take.take() else { return };
+        if let Some(n) = self.node_mut(&take.session) {
+            n.position = take.back;
+        }
+        self.busy.remove(&take.session);
+        window.focus(&self.focus, cx);
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    /// `Put on rail`: the card becomes a ticket worked in it, its step what
+    /// the field says (its first queued message when it's empty). It leaves
+    /// the board once the core has it; a refusal shows under the field.
+    pub(crate) fn put_on_rail(&mut self, step: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(take) = self.rails.take.as_mut().filter(|t| !t.busy) else {
+            return;
+        };
+        take.busy = true;
+        take.error = None;
+        let (rail, session) = (take.rail.clone(), take.session.clone());
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let project_id = self.project_id.clone();
+        let focus = self.focus.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let s = session.clone();
+            let done = crate::board::on_core(&rt, async move {
+                let step = Some(step.as_str()).filter(|s| !js::trim(s).is_empty());
+                nodus.rails().take_session(&project_id, &rail, &s, step).await
+            })
+            .await;
+            let ok = done.is_ok();
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |c, cx| {
+                    match done {
+                        Ok(_) => {
+                            c.rails.take = None;
+                            window.focus(&focus, cx);
+                        }
+                        Err(err) => {
+                            if let Some(t) = c.rails.take.as_mut().filter(|t| t.session == session) {
+                                t.busy = false;
+                                t.error = Some(err.message().to_owned());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            // Off the board's drawing once the board has it working for
+            // the rail; until then where it was let go.
+            if ok {
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
+                let _ = this.update(cx, |c, cx| {
+                    c.busy.remove(&session);
+                    c.rebuild(cx);
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- links from its ports and their transfers (RAIL-024, RAIL-102) -----------------
+
+    /// RAIL-102: an arrow's chip clicked: `moves` ⇄ `copies`.
+    pub(crate) fn switch_transfer(&mut self, link_id: &str, cx: &mut Context<'_, Self>) {
+        let Some(board) = self.board.as_ref() else { return };
+        let Some(link) = board.links.iter().find(|l| l.id == link_id) else {
+            return;
+        };
+        let next = match transfer_of(board, link) {
+            Some(Transfer::Move) => Transfer::Copy,
+            Some(Transfer::Copy) => Transfer::Move,
+            None => return,
+        };
+        for board in [self.board.as_mut(), self.source.as_mut()].into_iter().flatten() {
+            if let Some(l) = board.links.iter_mut().find(|l| l.id == link_id) {
+                l.transfer = Some(next);
+            }
+        }
+        self.state.update(cx, |s, cx| {
+            if let Some(l) = s
+                .board
+                .as_mut()
+                .and_then(|b| b.links.iter_mut().find(|l| l.id == link_id))
+            {
+                l.transfer = Some(next);
+                cx.notify();
+            }
+        });
+        let id = link_id.to_owned();
+        self.rails_do(
+            cx,
+            move |n, p| async move { n.rails().set_transfer(&p, &id, next).await },
+            |_, _, _| {},
+        );
+    }
+
+    /// RAIL-102: whether an arrow's chip can be switched: `copies` can't be
+    /// while its rail has other arrows to rails.
+    pub(crate) fn transfer_switchable(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> bool {
+        rails_after(board, link) <= 1
+    }
+}
+
+/// How many arrows to rails the rail `link` leaves from has.
+fn rails_after(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> usize {
+    let Some(from) = link.from.node.as_deref() else {
+        return 0;
+    };
+    let is_rail = |id: Option<&str>| id.is_some_and(|id| board.rails.iter().any(|r| r.id == id));
+    board
+        .links
+        .iter()
+        .filter(|l| l.from.node.as_deref() == Some(from) && is_rail(l.to.node.as_deref()))
+        .count()
+}
+
+/// RAIL-101: what an arrow does with a ticket: the transfer the core
+/// settled for it (it says the board changed when settling gives one, so
+/// a new arrow's chip shows once that's back). Only an arrow between two
+/// rails on the board shows one.
+pub fn transfer_of(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> Option<Transfer> {
+    let is_rail = |id: Option<&str>| id.is_some_and(|id| board.rails.iter().any(|r| r.id == id));
+    (is_rail(link.from.node.as_deref()) && is_rail(link.to.node.as_deref()))
+        .then_some(link.transfer)
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_028_never_goes_under_its_smallest() {
+        let r = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 286.0,
+            h: 470.0,
+        };
+        assert_eq!(
+            resized(r, 134.0, -10.0),
+            Rect {
+                w: 420.0,
+                h: 460.0,
+                ..r
+            }
+        );
+        assert_eq!(
+            resized(r, -500.0, -500.0),
+            Rect {
+                w: 200.0,
+                h: 240.0,
+                ..r
+            }
+        );
+    }
+
+    #[test]
+    fn rail_032_asks_with_how_many_go() {
+        assert_eq!(
+            delete_question("Code", 0),
+            ("Delete “Code”?".to_owned(), "It has no tickets.".to_owned())
+        );
+        assert_eq!(
+            delete_question("Code", 1).1,
+            "Its 1 ticket goes with it. Sessions still working on them stop and go to the archive."
+        );
+        assert_eq!(
+            delete_question("Code", 5).1,
+            "Its 5 tickets go with it. Sessions still working on them stop and go to the archive."
+        );
+    }
+
+    #[test]
+    fn rail_023_says_its_pace() {
+        let mut rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
+        assert_eq!(pace_label(&rail), "2 at a time");
+        rail.processor = RailProcessor::Session;
+        assert_eq!(pace_label(&rail), "one session");
+        rail.processor = RailProcessor::None;
+        assert_eq!(pace_label(&rail), "passes tickets on");
+    }
+
+    #[test]
+    fn rail_101_an_arrows_chip_shows_the_settled_transfer() {
+        let mut board: BoardSnapshot = serde_json::from_value(serde_json::json!({
+            "project": { "id": "p", "name": "p", "repoPath": "/r", "color": "blue", "createdAt": 0 },
+            "cards": [], "archive": { "x": 0, "y": 0, "w": 0, "h": 0 }, "sections": [], "notes": [],
+            "views": [], "ink": [],
+        }))
+        .unwrap();
+        for id in ["a", "b", "c"] {
+            board.rails.push(BoardRail::new(id, id, 0.0, 0.0, 0.0));
+        }
+        let link = |id: &str, from: &str, to: &str, transfer: Option<&str>| -> nodus_domain::BoardLink {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "from": { "node": from, "x": 0, "y": 0 }, "to": { "node": to, "x": 0, "y": 0 },
+                "color": "graphite", "label": "", "createdAt": 0, "transfer": transfer,
+            }))
+            .unwrap()
+        };
+        board.links = vec![
+            link("ab", "a", "b", Some("move")),
+            link("an", "a", "note", Some("move")),
+            link("new", "b", "c", None),
+        ];
+        assert_eq!(transfer_of(&board, &board.links[0]), Some(Transfer::Move));
+        assert_eq!(
+            transfer_of(&board, &board.links[1]),
+            None,
+            "an arrow to a note has none"
+        );
+        assert_eq!(
+            transfer_of(&board, &board.links[2]),
+            None,
+            "a new arrow's chip waits for the core to settle it"
+        );
+        assert!(BoardCanvas::transfer_switchable(&board, &board.links[0]));
+        // A second arrow after `a`: `copies` can't be switched back.
+        board.links.push(link("ac", "a", "c", Some("copy")));
+        assert!(!BoardCanvas::transfer_switchable(&board, &board.links[0]));
+    }
+
+    #[test]
+    fn ticket_012_a_draft_fills_the_card_or_says_why_not() {
+        let rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
+        let drafted = TicketDraft {
+            title: "Export orders as CSV".into(),
+            brief: "Add a CSV export to the orders page.".into(),
+            done_when: vec!["the export test passes".into()],
+            links: vec!["src/export.rs".into()],
+        };
+        let card = DraftCard::of(1, &rail, "csv export for orders", Ok(drafted));
+        assert_eq!(card.heading(), "New ticket on “Code”");
+        assert_eq!(
+            (card.title.as_str(), card.done_when.len(), card.links.len(), card.error),
+            ("Export orders as CSV", 1, 1, None)
+        );
+        // A failure: the sentence's first line, cut to 80, and all of it.
+        let long = format!("{}\nand the rest", "x".repeat(90));
+        let card = DraftCard::of(
+            2,
+            &rail,
+            &long,
+            Err("Claude couldn’t draft it: Drafting the ticket took too long".into()),
+        );
+        assert_eq!(card.title, "x".repeat(80));
+        assert_eq!(card.brief, long);
+        assert!(card.done_when.is_empty() && card.links.is_empty());
+        assert_eq!(
+            card.error.as_deref(),
+            Some("Claude couldn’t draft it: Drafting the ticket took too long")
+        );
+    }
+
+    #[test]
+    fn ticket_015_asks_for_the_next_step() {
+        assert_eq!(
+            take_heading("Fix the login", "Review"),
+            "Put “Fix the login” on “Review”"
+        );
+        assert_eq!(step_placeholder(false), "Its next step");
+        assert_eq!(
+            step_placeholder(true),
+            "Its next step. Leave it empty to use its queued message."
+        );
+    }
+
+    #[test]
+    fn ticket_023_reads_checks_and_links() {
+        assert_eq!(
+            lines(" the export test passes \n\n  lint is clean"),
+            vec!["the export test passes", "lint is clean"]
+        );
+        assert_eq!(
+            links_of("RAIL-061, src/export.rs ,,"),
+            vec!["RAIL-061", "src/export.rs"]
+        );
+    }
+}

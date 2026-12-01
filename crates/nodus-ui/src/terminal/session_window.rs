@@ -4,6 +4,8 @@
 //! Resume/Restart, Stop, Archive/Remove; the window's Split and close in the
 //! top right pane. [`super::pane_window`] holds the panes in the modal.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -22,6 +24,7 @@ use super::element::{TERM_BG, rgb};
 use super::host::{HostConfig, HostEvent, TerminalHost};
 use super::icons::{TermIcon, term_icon};
 use super::overlays::{error_overlay, loading_pill};
+use crate::board::docs::ReadDoc;
 use crate::chat::ChatView;
 use crate::components::context_menu::{Menu, MenuItem, below_right};
 use crate::components::icon::Icon;
@@ -255,73 +258,6 @@ impl SessionWindow {
         actions::remove_card(&self.state, &self.session_id, cx);
     }
 
-    /// SPLIT-003: the Split menu: a new terminal or session, or a card on
-    /// the board (not a run or a view's brain, which the board doesn't
-    /// show), most recently active first, to show beside this one.
-    fn open_split_menu(&mut self, at: gpui::Bounds<gpui::Pixels>, cx: &mut Context<'_, Self>) {
-        let Some(shell) = crate::shell::window::main_shell(cx) else {
-            return;
-        };
-        let (menus, board) = {
-            let shell = shell.read(cx);
-            (shell.menus.clone(), shell.board().cloned())
-        };
-        let beside = self.session_id.clone();
-        let mut items = Vec::new();
-        if let Some(board) = board {
-            for (label, icon, hint, kind) in [
-                ("New terminal", Icon::SquareTerminal, "⌘T", SessionKind::Terminal),
-                ("New session", Icon::Plus, "⌘N", SessionKind::Claude),
-            ] {
-                let (board, beside) = (board.downgrade(), beside.clone());
-                items.push(
-                    MenuItem::item(label, icon, move |_, cx| {
-                        if let Some(board) = board.upgrade() {
-                            board.update(cx, |b, cx| b.create_session_beside(&beside, kind, cx));
-                        }
-                    })
-                    .hint(keys(hint)),
-                );
-            }
-        }
-        let state = self.state.read(cx);
-        let mut cards: Vec<SessionCard> = state
-            .board
-            .as_ref()
-            .map(|b| {
-                b.cards
-                    .iter()
-                    .filter(|c| {
-                        !c.node.archived
-                            && c.node.run_of.is_none()
-                            && c.node.view_of.is_none()
-                            && !state.session_window.contains(&c.node.session_id)
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        cards.sort_by(|a, b| recency(b).total_cmp(&recency(a)));
-        if !cards.is_empty() && !items.is_empty() {
-            items.push(MenuItem::Separator);
-        }
-        for c in cards.into_iter().take(SPLIT_MENU_CARDS) {
-            let icon = if c.node.kind == Some(SessionKind::Terminal) {
-                Icon::SquareTerminal
-            } else {
-                Icon::Sparkles
-            };
-            let (state, id) = (self.state.clone(), c.node.session_id.clone());
-            items.push(MenuItem::item(card_title(Some(&c)), icon, move |_, cx| {
-                state.update(cx, |s, cx| s.open_beside(&id, cx));
-            }));
-        }
-        let mut menu = Menu::at(below_right(at), items);
-        menu.align_right = true;
-        menu.anchor = Some(at);
-        menus.update(cx, |m, cx| m.open(menu, cx));
-    }
-
     /// Which of the window's rounded corners this pane has.
     fn outer_corners(&self, cx: &App) -> [bool; 4] {
         let panes = &self.state.read(cx).session_window;
@@ -340,14 +276,8 @@ impl SessionWindow {
         let repo_path = self.state.read(cx).board.as_ref().map(|b| b.project.repo_path.clone());
         let branch = card.and_then(|c| c.meta.as_ref()).and_then(|m| m.git_branch.clone());
         let view_of = card.and_then(|c| c.node.view_of.clone()).is_some_and(|v| !v.is_empty());
-        // SPLIT-008, SPLIT-013: where this pane sits among the others.
-        let (count, index, focused, room) = {
-            let panes = &self.state.read(cx).session_window;
-            let index = panes.ids().iter().position(|id| *id == self.session_id).unwrap_or(0);
-            let focused = !self.unfocused(cx);
-            (panes.len().max(1), index, focused, panes.has_room())
-        };
-        let corner = index == super::panes::corner_pane(count);
+        // SPLIT-008: whether the keyboard is in this pane.
+        let focused = !self.unfocused(cx);
         let rounded = self.outer_corners(cx);
         let label_color = match status {
             SessionStatus::Working if !shell => t.status_working,
@@ -503,7 +433,7 @@ impl SessionWindow {
                 // A chat's mic is in its composer (CHAT-030).
                 let typing_into = this.clone();
                 let handle = window.window_handle();
-                let on_text: crate::voice::OnText = std::rc::Rc::new(move |text: String, cx: &mut App| {
+                let on_text: crate::voice::OnText = Rc::new(move |text: String, cx: &mut App| {
                     let view = typing_into.clone();
                     let _ = handle.update(cx, |_, window, cx| {
                         view.update(cx, |w, cx| w.type_in(&text, window, cx));
@@ -575,59 +505,13 @@ impl SessionWindow {
                     )
                 }
             })
-            .when(count > 1, |d| {
-                let (state, id) = (self.state.clone(), self.session_id.clone());
-                d.child(
-                    button("term-close-pane")
-                        .ghost()
-                        .square()
-                        .icon(Icon::Minimize2, 14., 2.)
-                        .tooltip(close_pane_tooltip(Platform::CURRENT))
-                        .on_click(move |_, _, cx| actions::close_pane(&state, &id, cx)),
-                )
-            })
-            .when(corner && room, |d| {
-                let this = this.clone();
-                let bounds = window.use_keyed_state("term-split-bounds", cx, |_, _| gpui::Bounds::default());
-                let measured = bounds.clone();
-                d.child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .child(
-                            button("term-split")
-                                .ghost()
-                                .square()
-                                .icon(Icon::Columns2, 15., 2.)
-                                .tooltip("Open something beside it")
-                                .on_press(move |_, cx| {
-                                    let at = *bounds.read(cx);
-                                    this.update(cx, |w, cx| w.open_split_menu(at, cx));
-                                }),
-                        )
-                        .child(
-                            gpui::canvas(move |b, _, cx| measured.update(cx, |s, _| *s = b), |_, _, _, _| {})
-                                .absolute()
-                                .size_full(),
-                        ),
-                )
-            })
-            .when(corner, |d| {
-                let state = self.state.clone();
-                let tooltip = if count > 1 {
-                    "Close the window. Every session keeps running.".to_owned()
-                } else {
-                    close_tooltip(Platform::CURRENT, shell)
-                };
-                d.child(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(t.separator)).child(
-                    button("term-close")
-                        .ghost()
-                        .square()
-                        .icon(Icon::X, 16., 2.)
-                        .tooltip(tooltip)
-                        .on_click(move |_, _, cx| actions::close_terminal(&state, cx)),
-                )
-            });
+            .children(pane_buttons(
+                &self.state,
+                &self.session_id,
+                close_tooltip(Platform::CURRENT, shell),
+                window,
+                cx,
+            ));
 
         div()
             .flex()
@@ -723,7 +607,7 @@ impl SessionWindow {
                     "term-error",
                     title,
                     phase.error.as_deref(),
-                    std::rc::Rc::new(move |_, cx| this.update(cx, Self::resume)),
+                    Rc::new(move |_, cx| this.update(cx, Self::resume)),
                 ))
             })
             .into_any_element()
@@ -735,6 +619,192 @@ fn recency(card: &SessionCard) -> f64 {
     card.meta
         .as_ref()
         .map_or(card.node.created_at, |m| m.updated_at.max(card.node.created_at))
+}
+
+/// SPLIT-006, SPLIT-013: a pane's own buttons, for a session's pane and a
+/// doc's (DOC-036): close this pane while there are others; and in the top
+/// right pane, Split while there's room, and close the window (`alone`
+/// the tooltip while it shows this pane only).
+pub(crate) fn pane_buttons(
+    state: &Entity<AppState>,
+    pane_id: &str,
+    alone: String,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let t = theme::tokens(cx);
+    let (count, index, room) = {
+        let panes = &state.read(cx).session_window;
+        let index = panes.ids().iter().position(|id| id == pane_id).unwrap_or(0);
+        (panes.len().max(1), index, panes.has_room())
+    };
+    let corner = index == super::panes::corner_pane(count);
+    let mut out = Vec::new();
+    if count > 1 {
+        let (state, id) = (state.clone(), pane_id.to_owned());
+        out.push(
+            button("term-close-pane")
+                .ghost()
+                .square()
+                .icon(Icon::Minimize2, 14., 2.)
+                .tooltip(close_pane_tooltip(Platform::CURRENT))
+                .on_click(move |_, _, cx| actions::close_pane(&state, &id, cx))
+                .into_any_element(),
+        );
+    }
+    if corner && room {
+        let (state, beside) = (state.clone(), pane_id.to_owned());
+        let bounds = window.use_keyed_state("term-split-bounds", cx, |_, _| gpui::Bounds::default());
+        let measured = bounds.clone();
+        out.push(
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    button("term-split")
+                        .ghost()
+                        .square()
+                        .icon(Icon::Columns2, 15., 2.)
+                        .tooltip("Open something beside it")
+                        .on_press(move |_, cx| {
+                            let at = *bounds.read(cx);
+                            split_menu(&state, &beside, at, cx);
+                        }),
+                )
+                .child(
+                    gpui::canvas(move |b, _, cx| measured.update(cx, |s, _| *s = b), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .into_any_element(),
+        );
+    }
+    if corner {
+        let state = state.clone();
+        let tooltip = if count > 1 {
+            "Close the window. Every session keeps running.".to_owned()
+        } else {
+            alone
+        };
+        out.push(div().w(px(1.)).h(px(18.)).mx(px(2.)).bg(t.separator).into_any_element());
+        out.push(
+            button("term-close")
+                .ghost()
+                .square()
+                .icon(Icon::X, 16., 2.)
+                .tooltip(tooltip)
+                .on_click(move |_, _, cx| actions::close_terminal(&state, cx))
+                .into_any_element(),
+        );
+    }
+    out
+}
+
+/// What the Split menu offers from the board besides new sessions: a card
+/// (not a run or a view's brain, which the board doesn't show) or a doc
+/// (DOC-036), not on show already.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitPick {
+    Card { id: String, title: String, shell: bool },
+    Doc { id: String, title: String },
+}
+
+/// SPLIT-003, DOC-036: what's on the board to show beside the panes, at
+/// most [`SPLIT_MENU_CARDS`], most recent first: cards by when they were
+/// last active, docs, titled by their titles, by when their files were
+/// last edited.
+pub fn split_picks(
+    cards: &[SessionCard],
+    docs: &[nodus_domain::BoardDoc],
+    read: &HashMap<String, Rc<ReadDoc>>,
+    shown: impl Fn(&str) -> bool,
+) -> Vec<SplitPick> {
+    let mut picks: Vec<(f64, SplitPick)> = cards
+        .iter()
+        .filter(|c| !c.node.archived && c.node.run_of.is_none() && c.node.view_of.is_none())
+        .filter(|c| !shown(&c.node.session_id))
+        .map(|c| {
+            let pick = SplitPick::Card {
+                id: c.node.session_id.clone(),
+                title: card_title(Some(c)),
+                shell: c.node.kind == Some(SessionKind::Terminal),
+            };
+            (recency(c), pick)
+        })
+        .collect();
+    for doc in docs {
+        if shown(&super::panes::doc_pane(&doc.id)) {
+            continue;
+        }
+        let read = read.get(&doc.id);
+        let title = read.map_or_else(|| nodus_domain::file_stem(&doc.path), |r| r.face.title.clone());
+        let at = read.map_or(doc.created_at, |r| r.file.mtime.max(doc.created_at));
+        picks.push((
+            at,
+            SplitPick::Doc {
+                id: doc.id.clone(),
+                title,
+            },
+        ));
+    }
+    picks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    picks.into_iter().take(SPLIT_MENU_CARDS).map(|(_, p)| p).collect()
+}
+
+/// SPLIT-003: the Split menu: a new terminal or session, or a card or doc
+/// on the board, to show beside the pane `beside`.
+fn split_menu(state: &Entity<AppState>, beside: &str, at: gpui::Bounds<gpui::Pixels>, cx: &mut App) {
+    let Some(shell) = crate::shell::window::main_shell(cx) else {
+        return;
+    };
+    let (menus, board) = {
+        let shell = shell.read(cx);
+        (shell.menus.clone(), shell.board().cloned())
+    };
+    let mut items = Vec::new();
+    if let Some(board) = board {
+        for (label, icon, hint, kind) in [
+            ("New terminal", Icon::SquareTerminal, "⌘T", SessionKind::Terminal),
+            ("New session", Icon::Plus, "⌘N", SessionKind::Claude),
+        ] {
+            let (board, beside) = (board.downgrade(), beside.to_owned());
+            items.push(
+                MenuItem::item(label, icon, move |_, cx| {
+                    if let Some(board) = board.upgrade() {
+                        board.update(cx, |b, cx| b.create_session_beside(&beside, kind, cx));
+                    }
+                })
+                .hint(keys(hint)),
+            );
+        }
+    }
+    let picks = {
+        let s = state.read(cx);
+        s.board.as_ref().map_or_else(Vec::new, |b| {
+            split_picks(&b.cards, &b.docs, &s.docs.read, |id| s.session_window.contains(id))
+        })
+    };
+    if !picks.is_empty() && !items.is_empty() {
+        items.push(MenuItem::Separator);
+    }
+    for pick in picks {
+        let state = state.clone();
+        items.push(match pick {
+            SplitPick::Card { id, title, shell } => {
+                let icon = if shell { Icon::SquareTerminal } else { Icon::Sparkles };
+                MenuItem::item(title, icon, move |_, cx| {
+                    state.update(cx, |s, cx| s.open_beside(&id, cx));
+                })
+            }
+            SplitPick::Doc { id, title } => MenuItem::item(title, Icon::FileText, move |_, cx| {
+                state.update(cx, |s, cx| s.open_doc_window(&id, cx));
+            }),
+        });
+    }
+    let mut menu = Menu::at(below_right(at), items);
+    menu.align_right = true;
+    menu.anchor = Some(at);
+    menus.update(cx, |m, cx| m.open(menu, cx));
 }
 
 impl Render for SessionWindow {
@@ -761,7 +831,7 @@ impl Render for SessionWindow {
         if let Some(ask) = self.confirm.clone() {
             let this = cx.entity();
             let resolve: super::confirm::Resolve =
-                std::rc::Rc::new(move |ok, window, cx| this.update(cx, |w, cx| w.resolve_stop(ok, window, cx)));
+                Rc::new(move |ok, window, cx| this.update(cx, |w, cx| w.resolve_stop(ok, window, cx)));
             out.push(confirm_dialog(
                 "term-stop-confirm",
                 &ask,
@@ -779,6 +849,91 @@ impl Render for SessionWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(id: &str, kind: Option<SessionKind>, updated: f64) -> SessionCard {
+        let node = serde_json::json!({
+            "sessionId": id, "x": 0, "y": 0, "archived": false, "createdAt": 1.0,
+            "title": format!("Card {id}"), "kind": kind,
+        });
+        SessionCard {
+            node: serde_json::from_value(node).unwrap(),
+            meta: Some(nodus_domain::SessionMeta {
+                session_id: id.into(),
+                title: String::new(),
+                first_prompt: None,
+                last_prompt: None,
+                last_assistant_text: None,
+                git_branch: None,
+                message_count: 1,
+                created_at: 1.0,
+                updated_at: updated,
+                transcript_path: String::new(),
+            }),
+            status: SessionStatus::Done,
+            live: false,
+            agents: None,
+            agent_count: None,
+            edited_files: None,
+            usage: None,
+            servers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn split_003_doc_036_the_split_menu_lists_docs_among_the_cards() {
+        let cards = vec![
+            card("s1", None, 100.0),
+            card("t1", Some(SessionKind::Terminal), 300.0),
+            card("shown", None, 900.0),
+        ];
+        let doc = |id: &str, path: &str| -> nodus_domain::BoardDoc {
+            serde_json::from_value(serde_json::json!({ "id": id, "path": path, "x": 0, "y": 0, "createdAt": 50.0 }))
+                .unwrap()
+        };
+        let docs = vec![
+            doc("d1", "docs/plan.md"),
+            doc("d2", "docs/intent.md"),
+            doc("d3", "x.md"),
+        ];
+        let file = nodus_domain::DocFile {
+            text: "# Saved searches\n".into(),
+            mtime: 200.0,
+            exists: true,
+            ..Default::default()
+        };
+        let read = HashMap::from([(
+            "d1".to_owned(),
+            Rc::new(ReadDoc {
+                face: nodus_domain::DocFace::read("docs/plan.md", &file),
+                file,
+            }),
+        )]);
+        let picks = split_picks(&cards, &docs, &read, |id| id == "shown" || id == "doc:d3");
+        assert_eq!(
+            picks,
+            vec![
+                SplitPick::Card {
+                    id: "t1".into(),
+                    title: "Card t1".into(),
+                    shell: true
+                },
+                SplitPick::Doc {
+                    id: "d1".into(),
+                    title: "Saved searches".into()
+                },
+                SplitPick::Card {
+                    id: "s1".into(),
+                    title: "Card s1".into(),
+                    shell: false
+                },
+                SplitPick::Doc {
+                    id: "d2".into(),
+                    title: "intent".into()
+                },
+            ],
+            "by when each was last active or edited; what's on show left out"
+        );
+    }
 
     #[test]
     fn modal_009_modal_010_loading_labels() {

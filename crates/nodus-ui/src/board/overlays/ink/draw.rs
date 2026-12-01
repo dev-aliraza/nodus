@@ -45,7 +45,7 @@ impl BoardCanvas {
     pub(crate) fn render_ink_hitbox(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let tool = self.overlays.ink.tool;
         let hover = self.overlays.ink.hover;
-        let hover_link = self.overlays.ink.hover_link;
+        let hover_link = self.overlays.ink.hover_link || self.overlays.ink.edge_dot.is_some();
         let me = cx.entity();
         canvas(
             move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -56,13 +56,9 @@ impl BoardCanvas {
                     }
                     InkTool::Eraser => window.set_cursor_style(cursor::eraser(), &hitbox),
                     InkTool::Text => window.set_cursor_style(CursorStyle::IBeam, &hitbox),
-                    // BUBBLE-005: each the dock's own icon.
-                    InkTool::Bubble => window.set_cursor_style(crate::board::overlays::bubble::cursor(), &hitbox),
-                    InkTool::Mic => window.set_cursor_style(crate::board::overlays::bubble::mic_cursor(), &hitbox),
                     InkTool::Select if hover => window.set_cursor_style(CursorStyle::Move, &hitbox),
                     InkTool::Select if hover_link => window.set_cursor_style(CursorStyle::PointingHand, &hitbox),
-                    // LOUPE-005: the arrow, over the lens.
-                    InkTool::Select | InkTool::Loupe => {}
+                    InkTool::Select => {}
                 }
                 me.update(cx, |c, _| c.overlays.ink.hitbox = Some(hitbox));
             },
@@ -117,6 +113,10 @@ impl BoardCanvas {
         // Spec 14: links under the strokes, the box a new end would hold,
         // and a shape being drawn.
         let (links, target) = self.link_paints(&t);
+        // SHAPE-060: the dots out from a thing's sides, and where a new
+        // shape would go.
+        let edge_paint = self.edge_paint();
+        let dot_fill = t.bg_elevated;
         let drawing_shape = match &ink.gesture {
             Some(InkGesture::Shape {
                 kind,
@@ -168,6 +168,7 @@ impl BoardCanvas {
                 if let Some(r) = target {
                     links::paint_target(r, z, accent, &at, window);
                 }
+                edges::paint_edges(&edge_paint, z, accent, dot_fill, &at, window);
                 if let Some((kind, r, color)) = drawing_shape {
                     links::paint_shape_outline(kind, r, z, color, &at, window);
                 }
@@ -207,11 +208,16 @@ impl BoardCanvas {
 
         let input = self.render_label_input(&t, window, cx);
         let link_labels = self.render_link_labels(&t, window, cx);
+        // RAIL-102, RAIL-110: arrows' transfer chips, and tickets riding them.
+        let transfers = self.render_link_transfers(&t, window);
+        let pills = self.render_transit_pills(&t);
         div()
             .absolute()
             .size_full()
             .child(layer)
             .children(link_labels)
+            .children(transfers)
+            .children(pills)
             .children(labels)
             .children(input)
             .into_any_element()

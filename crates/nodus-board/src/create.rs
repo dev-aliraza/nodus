@@ -170,9 +170,26 @@ impl Board {
         launcher: &dyn Launcher,
         prepare: &(dyn Fn(&mut BoardState, &mut BoardNode) + Sync),
     ) -> Result<SessionCard, BoardError> {
-        let project = self.project(project_id)?;
         // SESS-114: a lowercase v4 UUID.
         let session_id = uuid::Uuid::new_v4().to_string();
+        self.create_session_as(project_id, &session_id, opts, created_by, launcher, prepare)
+            .await
+    }
+
+    /// The same, as `session_id`, picked by the caller: a rail's ticket's
+    /// worktree is named after its session before the session starts
+    /// (RAIL-071).
+    pub(crate) async fn create_session_as(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        opts: &CreateSessionOptions,
+        created_by: Option<&str>,
+        launcher: &dyn Launcher,
+        prepare: &(dyn Fn(&mut BoardState, &mut BoardNode) + Sync),
+    ) -> Result<SessionCard, BoardError> {
+        let project = self.project(project_id)?;
+        let session_id = session_id.to_owned();
         let now = self.now();
         // SESS-222: its conversation first, so there's nothing to take back
         // when it can't be copied.

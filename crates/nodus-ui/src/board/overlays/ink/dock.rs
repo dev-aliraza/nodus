@@ -31,9 +31,6 @@ impl BoardCanvas {
             let me = me.clone();
             let glyph = move |fg: Rgba| match each {
                 InkTool::Select => ov_icon(OvIcon::MousePointer2, 15., 2., fg),
-                InkTool::Loupe => icon(Icon::Search, 15., 2., fg),
-                InkTool::Bubble => ov_icon(OvIcon::MessageCircleMore, 15., 2., fg),
-                InkTool::Mic => ov_icon(OvIcon::Mic, 15., 2., fg),
                 InkTool::Pen => icon(Icon::Pencil, 15., 2., fg),
                 InkTool::Shape => ov_icon(shape_icon(shape_kind), 15., 2., fg),
                 InkTool::Arrow => ov_icon(OvIcon::MoveUpRight, 15., 2., fg),
@@ -62,8 +59,8 @@ impl BoardCanvas {
             // SHAPE-003: the Shape tool's picker.
             let flyout = (picker == Some(each)).then(|| self.render_shape_picker(&t, shape_kind, window, cx));
             children.push(div().relative().child(button).children(flyout).into_any_element());
-            // The asking tools stand apart from the ink's.
-            if each == InkTool::Mic {
+            // The pointer stands apart from the tools that draw.
+            if each == InkTool::Select {
                 children.push(separator(&t));
             }
             // SHAPE-006: pictures come in from a file, under Text.
@@ -283,17 +280,34 @@ fn swatch_rgba(t: &Tokens, color: InkColor, for_shapes: bool) -> Rgba {
 }
 
 /// The Shape tool's icon for each kind.
-fn shape_icon(kind: ShapeKind) -> OvIcon {
+pub(crate) fn shape_icon(kind: ShapeKind) -> OvIcon {
     match kind {
         ShapeKind::Ellipse => OvIcon::Circle,
         ShapeKind::Diamond => OvIcon::Diamond,
+        ShapeKind::Cylinder => OvIcon::Database,
+        ShapeKind::Parallelogram => OvIcon::Parallelogram,
+        ShapeKind::Hexagon => OvIcon::Hexagon,
         _ => OvIcon::Square,
     }
 }
 
+/// A shape kind's name, as menus and tooltips show it.
+pub(crate) fn shape_name(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Rect => "Rectangle",
+        ShapeKind::Ellipse => "Ellipse",
+        ShapeKind::Diamond => "Diamond",
+        ShapeKind::Cylinder => "Database",
+        ShapeKind::Parallelogram => "Input / output",
+        ShapeKind::Hexagon => "Hexagon",
+        ShapeKind::Text => "Text",
+        ShapeKind::Image => "Picture",
+    }
+}
+
 impl BoardCanvas {
-    /// SHAPE-003: rectangle, ellipse and diamond, to the right of the
-    /// Shape button.
+    /// SHAPE-003: rectangle, ellipse, diamond, database, input/output and
+    /// hexagon, to the right of the Shape button.
     fn render_shape_picker(
         &mut self,
         t: &Tokens,

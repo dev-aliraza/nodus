@@ -99,38 +99,43 @@ pub struct NativeTooltip {
 
 impl Render for NativeTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let t = theme::tokens(cx);
-        let (bg, fg, edge) = if t.dark {
-            (
-                rgba(43, 43, 45, 0.98),
-                rgba(255, 255, 255, 0.88),
-                rgba(255, 255, 255, 0.14),
-            )
-        } else {
-            (rgba(246, 246, 246, 0.98), rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.12))
-        };
         // Tooltips sit below and right of the pointer, as AppKit's do.
-        div().pl(px(10.)).pt(px(18.)).child(
-            div()
-                .flex()
-                .flex_col()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .bg(bg)
-                .border(px(0.5))
-                .border_color(edge)
-                .shadow(vec![shadow(0., 2., 8., 0., rgba(0, 0, 0, 0.18))])
-                .font_family(fonts::UI)
-                .text_size(TEXT_XS)
-                .line_height(px(14.))
-                .text_color(fg)
-                .max_w(px(320.))
-                .children(
-                    self.text
-                        .split('\n')
-                        .map(|line| div().child(SharedString::from(line.to_owned()))),
-                ),
-        )
+        div()
+            .pl(px(10.))
+            .pt(px(18.))
+            .child(bubble(theme::tokens(cx).dark, &self.text))
     }
+}
+
+/// A tooltip's bubble with its lines, as a native one looks: for a hint
+/// the app shows itself in the tooltip style.
+pub fn bubble(dark: bool, text: &str) -> gpui::Div {
+    let (bg, fg, edge) = if dark {
+        (
+            rgba(43, 43, 45, 0.98),
+            rgba(255, 255, 255, 0.88),
+            rgba(255, 255, 255, 0.14),
+        )
+    } else {
+        (rgba(246, 246, 246, 0.98), rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.12))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .px(px(7.))
+        .py(px(3.))
+        .rounded(px(5.))
+        .bg(bg)
+        .border(px(0.5))
+        .border_color(edge)
+        .shadow(vec![shadow(0., 2., 8., 0., rgba(0, 0, 0, 0.18))])
+        .font_family(fonts::UI)
+        .text_size(TEXT_XS)
+        .line_height(px(14.))
+        .text_color(fg)
+        .max_w(px(320.))
+        .children(
+            text.split('\n')
+                .map(|line| div().child(SharedString::from(line.to_owned()))),
+        )
 }

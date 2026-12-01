@@ -427,6 +427,8 @@ CSS keyword easings used in this domain: `ease` = `cubic-bezier(0.25, 0.1, 0.25,
 - **UI-165 Separators and custom rows.** A separator is a 1px `--separator` line inset 8px with 4px above and below; a custom row (e.g. colour swatches) is drawn as given.
 - **UI-166 No native menu over a menu.** Right-clicking on an open context menu shows no other menu.
 - **UI-167 Menu enter.** A context menu fades in from 98% scale over 90ms `--ease-out`.
+- **UI-341 Menu tiles.** A menu can hold tiles, two to a line (2px apart), in groups that separators split (UI-165), with ordinary rows under them. A tile is 206px wide, 6px of padding above and below, 6px on the left and 10px on the right, with a 6px radius: its icon (14px, stroke 2, in a 16px column, 8px before the text), then its label (`--text-md`, medium) with its hint at the line's right end (UI-164), over one line in `--text-xs` `--text-tertiary`, cut with `…`. A lit tile is `--accent` with `--text-on-accent` text, its line and hint in that colour at 80% (UI-163), and clicking one closes the menu and runs it (UI-162). The board's New grid holds them (09 BOARD-147). Added after 1.0.39.
+- **UI-342 Arrow keys in a menu with tiles.** While a menu with tiles is open, the arrow keys move the lit tile or row and go no further: ← and → along a line of tiles, ↑ and ↓ to the line before or after (the nearest column on it; a row is a line of one), passing over disabled rows, and stopping at an edge. With nothing lit, ↑ lights the last and the others the first. Return picks the lit one as clicking does (UI-162), and does nothing else while nothing is. The pointer lights what it's over, so the two share one light. There's no typing to filter. Other menus leave these keys alone. Added after 1.0.39.
 
 ### Colour swatches
 
@@ -442,7 +444,7 @@ CSS keyword easings used in this domain: `ease` = `cubic-bezier(0.25, 0.1, 0.25,
 - **UI-174 Chevron from the keyboard.** Activating the focused chevron with the keyboard (Enter/Space) toggles the menu too.
 - **UI-175 Open state.** While its menu is open the chevron part shows `--bg-pressed` and `--text-primary`.
 - **UI-176 Split button look.** The two parts read as one button: one shared `--shadow-sm`, the main part's right border is the divider, the chevron part is 22px wide in `--text-secondary` (hover `--text-primary`).
-- **UI-339 Menu button.** A button with no default action, only a menu: its icon and label, then a `ChevronDown` (13px, stroke 2.2) in `--text-secondary` (`--text-primary` while open). Pressing anywhere on it toggles its menu as UI-173 does, and while the menu is open the whole button shows `--bg-pressed` (UI-175). The board's `New` (09 BOARD-147) is one. Added after 1.0.25.
+- **UI-339 Menu button.** A button with no default action, only a menu: its icon and label, then a `ChevronDown` (13px, stroke 2.2) in `--text-secondary` (`--text-primary` while open). Pressing anywhere on it toggles its menu as UI-173 does, and while the menu is open the whole button shows `--bg-pressed` (UI-175). Added after 1.0.25 for the board's `New`, and taken out after 1.0.39, when that became a split button (09 BOARD-147); no button is one now.
 
 ### Folder icon
 
@@ -611,7 +613,7 @@ CSS keyword easings used in this domain: `ease` = `cubic-bezier(0.25, 0.1, 0.25,
 
 The app can show a Nodus server's projects beside the local ones (17, SRV-060…SRV-165). With no server added, nothing here shows except the add menu's `Connect to Server…`.
 
-- **UI-308 Add menu.** The grid's New Project button (UI-186) is a split button (UI-172…UI-176): its main part adds a project as before, and its chevron, tooltip `More ways to add`, drops `Connect to Server…`, then `Add from GitHub on <server>…` for each connected server (UI-329; a server board's `New` has it for its own server, 09 BOARD-147), and, once a server is added, `Show Server Projects…` (SRV-060, SRV-120, SRV-161). Changed after 1.0.12: it was a plain button.
+- **UI-308 Add menu.** The grid's New Project button (UI-186) is a split button (UI-172…UI-176): its main part adds a project as before, and its chevron, tooltip `More ways to add`, drops `Connect to Server…`, then `Add from GitHub on <server>…` for each connected server (UI-329; a server board's New grid has it for its own server, 09 BOARD-147), and, once a server is added, `Show Server Projects…` (SRV-060, SRV-120, SRV-161). Changed after 1.0.12: it was a plain button.
 - **UI-309 Token form.** `Use a token instead` (UI-316, UI-320) turns the connect dialog into a 440px form: `Connect to Server`, `Its projects show in your grid beside your own, and open the same way.`, an `Address` field (placeholder `nodus-box, 100.101.102.103 or 127.0.0.1:7420`; port 7420 when none is given; it keeps what the address step had) and a masked `Token` field (placeholder `The server’s token`) with the hint `The token nodus-server serve was given with --dev-token.` (the development token, which only a server on loopback takes, SRV-041), then `Sign in with GitHub instead` (an accent link at the left, back to UI-316) and `Cancel` / `Connect`. `Connect` is enabled while both fields hold non-blank text and nothing is connecting, and reads `Connecting…` meanwhile; Enter in either field does the same. The address field has the keyboard when it's blank, else the token field, and Tab / Shift+Tab go between the two fields (bound under the dialog's own key context, as UI-123's are). It calls the core's `servers.add`; a failure shows the core's message as it is, in `--status-waiting` (`Can’t reach a Nodus server at …`, `This server runs Nodus <v>. Update it in Settings → Servers.`, `The server turned down this device's token`, the Keychain one); success turns the dialog into that server's project picker (UI-310). A server that still needs setting up is added like any other once its token gets in, as the development token does. Escape, `Cancel`, a backdrop press or ⌘W closes the dialog at any step (⌘W closes it before Settings, UI-040); no key typed in it reaches the grid's or the board's shortcuts. Changed in slice 3: this was the whole dialog; it now starts at the address (UI-316).
 - **UI-310 Project picker.** `Show Server Projects…` (every server's) and the connect dialog's success (that server's) open a 480px Modal: `Projects on <server>` (or `Server Projects`), `Tick the projects to show in your grid. Projects other people add stay out of it until you tick them.`, then each server's non-archived projects as the server lists them, each a row with a checkbox, its folder (16px, its colour) and its name; with every server, each is headed by its name with a server icon. A server that isn't connected shows its status (UI-315's wording) above its list; while its projects load: `Loading its projects…`; none: `No projects on this server yet.`; a failure shows the core's message. Clicking a row links the project into the grid or unlinks it (SRV-161), the checkbox at half opacity until that's done, and the projects refresh; a failure shows its message under the list. With no server yet it says `You haven’t connected to a server yet.` with a `Connect to Server…` button. `Done` closes it.
 - **UI-311 Server badge.** A server project's folder (UI-233…UI-236) shows a 20px round `--bg-elevated` badge with a server icon at its icon box's bottom-left, tooltip `On <server name>`; while the server isn't connected the badge is at 45% opacity and the tooltip adds ` · Reconnecting…` (SRV-162). The folder's own tooltip (UI-232) is the badge's, since a server project has no local path. On the rail the badge is smaller and the hint names the server (UI-340, UI-272); server projects are otherwise ordered, grouped, focused, archived and railed as local ones are.
@@ -1317,6 +1319,8 @@ Risks:
 - [x] UI-165 Separators and custom rows
 - [x] UI-166 No native menu over a menu
 - [x] UI-167 Menu enter
+- [x] UI-341 Menu tiles (added after 1.0.39)
+- [x] UI-342 Arrow keys in a menu with tiles (added after 1.0.39)
 - [x] UI-168 Swatch row
 - [x] UI-169 Current swatch
 - [x] UI-170 Swatch hover
@@ -1326,7 +1330,7 @@ Risks:
 - [x] UI-174 Chevron from the keyboard
 - [x] UI-175 Open state
 - [x] UI-176 Split button look
-- [x] UI-339 Menu button (added after 1.0.25)
+- [x] UI-339 Menu button (added after 1.0.25, taken out after 1.0.39)
 - [x] UI-177 Folder drawing
 - [x] UI-178 Colour fallback
 - [x] UI-179 Small folders

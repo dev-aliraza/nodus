@@ -99,6 +99,8 @@ fn checks_sessions_and_names_them() {
             node("run", json!({ "runOf": "a1" })),
             node("brain", json!({ "viewOf": "v1" })),
             node("emptyrun", json!({ "runOf": "" })),
+            node("inside", json!({ "inside": true })),
+            node("ticket", json!({ "rail": "r1", "ticket": "t1" })),
         ], json!({})) },
         "captures": [
             record("note", "p", "Not a session", 1.0, Some(("sessionId", "captured"))),
@@ -128,7 +130,8 @@ fn checks_sessions_and_names_them() {
     );
     // An empty runOf isn't a run.
     assert!(info("emptyrun").is_some());
-    for gone in ["archived", "terminal", "run", "brain", "missing"] {
+    // COORD-004, RAIL-140: off the board, a session isn't a target.
+    for gone in ["archived", "terminal", "run", "brain", "inside", "ticket", "missing"] {
         assert_eq!(info(gone), None, "{gone}");
     }
     assert_eq!(session_info(&s, "nope", "named", &sessions), None);

@@ -38,19 +38,12 @@ use crate::platform::keys;
 use crate::theme::tokens::{Tokens, inset_shadow};
 use crate::theme::{self, fonts, motion, tokens::DUR_FAST};
 
-/// The dock's tools: the pointer, the two that ask Claude on the spot
-/// (BUBBLE), the ink's pen and eraser, and the tools that put shapes and
-/// links on the board (spec 14).
+/// The dock's tools: the pointer, the ink's pen and eraser, and the tools
+/// that put shapes and links on the board (spec 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InkTool {
     #[default]
     Select,
-    /// A lens at the pointer that reads the board up close (LOUPE-001).
-    Loupe,
-    /// A click opens the bubble there (BUBBLE-001).
-    Bubble,
-    /// A click starts speaking there, the next one sends it (BUBBLE-040).
-    Mic,
     Pen,
     /// A rectangle, ellipse or diamond, of the kind picked (SHAPE-002).
     Shape,
@@ -62,11 +55,8 @@ pub enum InkTool {
 }
 
 /// The dock's tools: tool, name, its key.
-const TOOLS: [(InkTool, &str, Option<&str>); 9] = [
+const TOOLS: [(InkTool, &str, Option<&str>); 6] = [
     (InkTool::Select, "Pointer", Some("Esc")),
-    (InkTool::Loupe, "Loupe", Some("L")),
-    (InkTool::Bubble, "Ask AI here", Some("B")),
-    (InkTool::Mic, "Speak to AI here", Some("M")),
     (InkTool::Pen, "Pen", Some("P")),
     (InkTool::Shape, "Shape", Some("R")),
     (InkTool::Arrow, "Arrow", Some("A")),
@@ -75,18 +65,19 @@ const TOOLS: [(InkTool, &str, Option<&str>); 9] = [
 ];
 
 /// The shapes the Shape tool draws, in the picker's order.
-pub const SHAPE_KINDS: [(ShapeKind, &str); 3] = [
+pub const SHAPE_KINDS: [(ShapeKind, &str); 6] = [
     (ShapeKind::Rect, "Rectangle"),
     (ShapeKind::Ellipse, "Ellipse"),
     (ShapeKind::Diamond, "Diamond"),
+    (ShapeKind::Cylinder, "Database"),
+    (ShapeKind::Parallelogram, "Input / output"),
+    (ShapeKind::Hexagon, "Hexagon"),
 ];
 
-/// INKUI-002, INKUI-027, BUBBLE-001, BUBBLE-040, SHAPE-002: the board's
-/// single-key shortcuts for the tools.
+/// INKUI-002, INKUI-027, SHAPE-002: the board's single-key shortcuts for
+/// the tools.
 pub fn tool_for_key(key: &str) -> Option<InkTool> {
     match key {
-        "b" => Some(InkTool::Bubble),
-        "m" => Some(InkTool::Mic),
         "p" => Some(InkTool::Pen),
         "a" => Some(InkTool::Arrow),
         "r" => Some(InkTool::Shape),
@@ -186,6 +177,27 @@ enum InkGesture {
         end: Pt,
         target: Option<String>,
         zoom: f64,
+        /// RAIL-024: drawn from a rail's left port, into the rail: `from`
+        /// is the rail, and the link runs from what it's let go over.
+        into: bool,
+    },
+    /// A link drawn from a thing's edge dot (SHAPE-062): let go where it
+    /// was pressed, a click (SHAPE-061).
+    Edge {
+        from: String,
+        side: nodus_board::routes::Side,
+        start: Pt,
+        end: Pt,
+        target: Option<String>,
+        moved: bool,
+    },
+    /// One of a link's labels being taken along it.
+    LabelMove {
+        id: String,
+        index: usize,
+        at: f64,
+        start: Pt,
+        moved: bool,
     },
     /// The selected link's end being taken somewhere else (LINK-014).
     Reattach {
@@ -246,6 +258,14 @@ pub(crate) struct Ink {
     hover: bool,
     /// The pointer tool is over a link (LINK-012).
     hover_link: bool,
+    /// The thing whose edge dots show, and the dot under the pointer
+    /// (SHAPE-060).
+    pub(crate) edge: Option<String>,
+    pub(crate) edge_dot: Option<nodus_board::routes::Side>,
+    /// The menu of shapes out for a card, note or view (SHAPE-063).
+    pub(crate) menu: Option<edges::ShapeMenu>,
+    /// The selection bar's pop-out (SHAPE-070, LINK-030).
+    pub(crate) bar_pop: Option<toolbar::BarPop>,
     /// The colour button and its palette, for the outside press.
     color_area: Vec<Bounds<Pixels>>,
     /// The picker, for the outside press.
@@ -255,19 +275,17 @@ pub(crate) struct Ink {
     label_key: u64,
 }
 
-/// A link's label being written, at the link's middle.
+/// A link's label being written: one of its labels (`index`), or a new
+/// one after them, `at` (0…1) of the way along it.
 pub(crate) struct LinkLabelDraft {
     id: String,
+    index: usize,
+    at: f64,
     input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Ink {
-    /// The pointer is on the board's surface, not on its chrome (INKUI-006).
-    pub(crate) fn on_board(&self, window: &Window) -> bool {
-        self.hitbox.as_ref().is_some_and(|h| h.is_hovered(window))
-    }
-
     pub fn color(&self, _: &App) -> InkColor {
         self.color.unwrap_or(InkColor::Red)
     }
@@ -325,14 +343,17 @@ fn measurer(window: &Window) -> impl Fn(&str, f64) -> f64 + use<> {
     move |text: &str, size: f64| label_width(&ts, text, size)
 }
 
-// The bubble's cursor is drawn the eraser's way.
+// The eraser's cursor, drawn from an SVG.
 pub(crate) mod cursor;
 mod dock;
 mod draw;
+// Making things from an edge (SHAPE-060…SHAPE-066).
+pub(crate) mod edges;
 mod input;
 mod links;
 mod ops;
+// The bar over the selected shape or link (SHAPE-070, LINK-030).
+mod toolbar;
 // What views draw over their live pages (spec 04, D3).
 mod overlay;
-pub(crate) use links::shape_path;
 pub use overlay::{InkMark, InkScene};

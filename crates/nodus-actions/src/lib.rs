@@ -9,7 +9,9 @@
 //! - [`normalize_action`] checks and trims what the window saves (ACT-001…012);
 //! - [`Actions`] keeps the project's own and the global lists in state.json
 //!   (ACT-002, ACT-013…015);
-//! - [`draft_action`] asks `claude -p` for a draft (ACT-016, ACT-019…027);
+//! - [`draft_action`] asks `claude -p` for a draft (ACT-016, ACT-019…027),
+//!   and [`draft_ticket`] for a rail's ticket the same way (spec 23,
+//!   TICKET-011);
 //! - [`run_args`] is a press's extra `claude` arguments (ACT-028). Starting,
 //!   finishing and taking over a run are nodus-board's (`create_session`,
 //!   `finish_run`, `on_done`, `claim_run`) and nodus-sessions'
@@ -23,6 +25,7 @@ mod normalize;
 pub mod rail;
 mod run;
 pub mod schedule;
+mod ticket_draft;
 
 pub use draft::{
     DRAFT_SYSTEM_PROMPT, DRAFT_TIMEOUT, DraftError, draft_action, draft_action_with_choice, draft_args, draft_prompt,
@@ -31,6 +34,10 @@ pub use draft::{
 pub use lists::{Actions, find_action, is_run};
 pub use normalize::{MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, clip, is_action_icon, normalize_action};
 pub use run::{run_args, run_system_prompt};
+pub use ticket_draft::{
+    TICKET_SCHEMA, TICKET_SYSTEM_PROMPT, TicketDraft, TicketDraftError, draft_ticket, draft_ticket_with,
+    read_ticket_draft, ticket_draft_args, ticket_prompt,
+};
 
 /// Why saving or removing an action failed; the text is 0.9.4's.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -5,7 +5,9 @@
 //! views; `erase_from_board` takes shapes and links away (TOOL-101 to
 //! TOOL-110). Since 1.0.17 a session also puts up pictures and draws ink:
 //! circles, underlines, arrows, boxes, words and free strokes (TOOL-112,
-//! TOOL-113), and list_board lists the ink.
+//! TOOL-113), and list_board lists the ink. After 1.0.37 shapes come in
+//! more kinds and styles, and links run curved, at right angles or
+//! straight, with heads at either end and several labels (TOOL-115).
 //!
 //! The functions work on a board in hand, and check everything they're given
 //! before they change anything, so a call that fails leaves the board as it
@@ -19,21 +21,26 @@ use nodus_board::ink::{INK_MAX_POINTS, INK_MAX_STROKES, INK_MAX_TEXT, add_ink, c
 use nodus_board::ink_draw::{fallback_width, r1, stroke_box};
 use nodus_board::pictures::fitted;
 use nodus_board::shapes::{
-    LINK_MAX_LABEL, MAX_LINKS, MAX_SHAPES, SHAPE_MAX, SHAPE_MIN, clean_link, clean_shape, drawn_size, holds, item_rect,
-    new_id, place_drawing, remove_links, remove_shapes, save_links, save_shapes,
+    LINK_MAX_LABEL, LINK_MAX_LABELS, MAX_LINKS, MAX_SHAPES, SHAPE_MAX, SHAPE_MIN, clean_link, clean_shape, drawn_size,
+    holds, item_rect, new_id, place_drawing, remove_links, remove_shapes, save_links, save_shapes,
 };
 use nodus_domain::{
-    BoardLink, BoardShape, CreatedBy, INK_BY, InkColor, InkKind, InkStroke, LinkEnd, Rect, ShapeKind, js,
+    BoardLink, BoardShape, CreatedBy, INK_BY, InkColor, InkKind, InkStroke, LinkEnd, LinkHead, LinkLabel, LinkRoute,
+    LinkStyle, Rect, ShapeEdge, ShapeFill, ShapeKind, ShapeStyle, TextSize, js,
 };
 use nodus_store::BoardState;
 use serde_json::{Map, Value, json};
 
 /// The kinds a session can draw: all of them, a picture from a file
-/// (TOOL-112).
-pub(crate) const DRAWN_KINDS: [ShapeKind; 5] = [
+/// (TOOL-112), and after 1.0.37 a database, an input/output and a hexagon
+/// (TOOL-115).
+pub(crate) const DRAWN_KINDS: [ShapeKind; 8] = [
     ShapeKind::Rect,
     ShapeKind::Ellipse,
     ShapeKind::Diamond,
+    ShapeKind::Cylinder,
+    ShapeKind::Parallelogram,
+    ShapeKind::Hexagon,
     ShapeKind::Text,
     ShapeKind::Image,
 ];
@@ -51,7 +58,7 @@ const NOTE_PREVIEW: usize = 200;
 /// How much of a note's first line names it in a link.
 const NAME_CHARS: usize = 60;
 
-const KINDS: &str = "rect, ellipse, diamond, text or image";
+const KINDS: &str = "rect, ellipse, diamond, cylinder, parallelogram, hexagon, text or image";
 /// How many ink strokes list_board lists, the newest.
 const INK_LISTED: usize = 300;
 /// How far a mark keeps from what it goes around or under.
@@ -101,6 +108,138 @@ fn color(item: &Value, at: &str) -> Result<Option<InkColor>, String> {
 
 fn object<'a>(item: &'a Value, at: &str) -> Result<&'a Map<String, Value>, String> {
     item.as_object().ok_or_else(|| format!("{at} must be an object"))
+}
+
+fn flag(item: &Value, key: &str, at: &str) -> Result<Option<bool>, String> {
+    match item.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{at}: {key} must be true or false")),
+    }
+}
+
+/// `a, b or c`.
+fn either(names: &[&str]) -> String {
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_owned(),
+        None => String::new(),
+    }
+}
+
+/// One of a set of values, by its name: none when it's left out, an error
+/// naming them all when it's another.
+fn choice<T: Copy>(
+    item: &Value,
+    key: &str,
+    at: &str,
+    all: &[T],
+    name: fn(T) -> &'static str,
+) -> Result<Option<T>, String> {
+    let Some(given) = string(item, key, at)? else {
+        return Ok(None);
+    };
+    all.iter()
+        .copied()
+        .find(|v| name(*v) == given)
+        .map(Some)
+        .ok_or_else(|| {
+            let names: Vec<&str> = all.iter().map(|v| name(*v)).collect();
+            format!("{at}: {key} must be {}", either(&names))
+        })
+}
+
+/// The kinds drawn as an outline with words in it, for errors.
+fn body_kinds() -> String {
+    let names: Vec<&str> = ShapeKind::BODIES.iter().map(|k| k.as_str()).collect();
+    either(&names)
+}
+
+/// A shape's fill, edge and words as given (TOOL-115), each none when it's
+/// left out, checked against what a shape of `kind` has: words on their own
+/// have no fill or edge, and a picture none of them.
+fn shape_style(item: &Value, kind: ShapeKind, at: &str) -> Result<ShapeStyle, String> {
+    let style = ShapeStyle {
+        fill: choice(item, "fill", at, ShapeFill::ALL, ShapeFill::as_str)?,
+        edge: choice(item, "edge", at, ShapeEdge::ALL, ShapeEdge::as_str)?,
+        text_size: choice(item, "text_size", at, TextSize::ALL, TextSize::as_str)?,
+        bold: flag(item, "bold", at)?,
+    };
+    let given = [
+        ("fill", style.fill.is_some()),
+        ("edge", style.edge.is_some()),
+        ("text_size", style.text_size.is_some()),
+        ("bold", style.bold.is_some()),
+    ];
+    let (what, keys) = match kind {
+        ShapeKind::Image => ("a picture", &given[..]),
+        ShapeKind::Text => ("a text shape", &given[..2]),
+        _ => return Ok(style),
+    };
+    match keys.iter().find(|(_, given)| *given) {
+        Some((key, _)) => Err(format!("{at}: {what} takes no {key}")),
+        None => Ok(style),
+    }
+}
+
+/// A link's route, heads and line as given (TOOL-115), set on `style`
+/// where given; whether any was.
+fn link_look(item: &Value, at: &str, style: &mut LinkStyle) -> Result<bool, String> {
+    let route = choice(item, "route", at, LinkRoute::ALL, LinkRoute::as_str)?;
+    let start = choice(item, "start", at, LinkHead::ALL, LinkHead::as_str)?;
+    let end = choice(item, "end", at, LinkHead::ALL, LinkHead::as_str)?;
+    let dashed = flag(item, "dashed", at)?;
+    style.route = route.or(style.route);
+    style.start_head = start.or(style.start_head);
+    style.end_head = end.or(style.end_head);
+    style.dashed = dashed.unwrap_or(style.dashed);
+    Ok(route.is_some() || start.is_some() || end.is_some() || dashed.is_some())
+}
+
+/// A link's labels as given (TOOL-115): `label` first, then `labels`, each
+/// `{text, at?}` with `at` 0–1 of the way along it from its start; those
+/// without `at` are spread evenly along it. None when neither is given.
+fn link_labels(item: &Value, at: &str) -> Result<Option<Vec<LinkLabel>>, String> {
+    let label = string(item, "label", at)?;
+    let more = match item.get("labels") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(labels)) => Some(labels),
+        Some(_) => return Err(format!("{at}: labels must be a list of {{\"text\": …, \"at\": …}}")),
+    };
+    if label.is_none() && more.is_none() {
+        return Ok(None);
+    }
+    let mut labels: Vec<(String, Option<f64>)> = Vec::new();
+    if let Some(text) = label.map(js::trim).filter(|t| !t.is_empty()) {
+        labels.push((text.to_owned(), None));
+    }
+    for (j, label) in more.into_iter().flatten().enumerate() {
+        let at = format!("{at}: labels[{j}]");
+        object(label, &at)?;
+        let text = string(label, "text", &at)?.map(js::trim).unwrap_or_default();
+        if text.is_empty() {
+            return Err(format!("{at} needs some text"));
+        }
+        let along = number(label, "at", &at)?;
+        if along.is_some_and(|a| !(0.0..=1.0).contains(&a)) {
+            return Err(format!("{at}: at must be between 0 and 1"));
+        }
+        labels.push((text.to_owned(), along));
+    }
+    if labels.len() > LINK_MAX_LABELS {
+        return Err(format!("{at}: a link holds at most {LINK_MAX_LABELS} labels"));
+    }
+    let count = labels.len() as f64;
+    Ok(Some(
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, (text, along))| LinkLabel {
+                text,
+                at: along.unwrap_or((i as f64 + 1.0) / (count + 1.0)),
+            })
+            .collect(),
+    ))
 }
 
 /// A shape's side, kept within what the board keeps.
@@ -208,6 +347,9 @@ fn name_of(board: &BoardState, id: &str, cards: &HashMap<&str, &SessionListItem>
         };
         return ("view", title.to_owned());
     }
+    if let Some(rail) = board.rails.get(id) {
+        return ("rail", rail.name.clone());
+    }
     let shape = board.shapes.get(id);
     let words = shape.map(|s| js::trim(&s.text)).filter(|t| !t.is_empty());
     match (shape, words) {
@@ -250,10 +392,9 @@ fn link_line(board: &BoardState, link: &BoardLink, self_id: &str, cards: &HashMa
         }
         None => format!("a loose end at ({}, {})", js::round(other.x), js::round(other.y)),
     };
-    if link.label.is_empty() {
-        format!("{arrow} {what}")
-    } else {
-        format!("{arrow} {what} (label: {})", link.label)
+    match link.labels().first() {
+        Some(first) => format!("{arrow} {what} (label: {})", first.text),
+        None => format!("{arrow} {what}"),
     }
 }
 
@@ -317,6 +458,20 @@ pub(crate) fn list_board(board: &BoardState, self_id: &str, cards: &[SessionList
                 item["text"] = json!(s.text);
             }
             item["color"] = json!(s.color);
+            // TOOL-115: how it looks, where that isn't the usual.
+            let style = s.style.normalized();
+            if let Some(fill) = style.fill {
+                item["fill"] = json!(fill);
+            }
+            if let Some(edge) = style.edge {
+                item["edge"] = json!(edge);
+            }
+            if let Some(size) = style.text_size {
+                item["text_size"] = json!(size);
+            }
+            if let Some(bold) = style.bold {
+                item["bold"] = json!(bold);
+            }
             put_box(&mut item, s.rect());
             if s.by.as_deref() == Some(self_id) {
                 item["yours"] = Value::Bool(true);
@@ -334,10 +489,27 @@ pub(crate) fn list_board(board: &BoardState, self_id: &str, cards: &[SessionList
                 "from": describe_end(board, &l.from, &by_id),
                 "to": describe_end(board, &l.to, &by_id),
             });
-            if !l.label.is_empty() {
-                item["label"] = json!(l.label);
+            // TOOL-115: the first label, and all of them when there are more.
+            let labels = l.labels();
+            if let Some(first) = labels.first() {
+                item["label"] = json!(first.text);
+            }
+            if labels.len() > 1 {
+                item["labels"] = json!(labels);
             }
             item["color"] = json!(l.color);
+            if l.route() != LinkRoute::Curved {
+                item["route"] = json!(l.route());
+            }
+            if l.start_head() != LinkHead::None {
+                item["start"] = json!(l.start_head());
+            }
+            if l.end_head() != LinkHead::Arrow {
+                item["end"] = json!(l.end_head());
+            }
+            if l.style.dashed {
+                item["dashed"] = Value::Bool(true);
+            }
             if l.by.as_deref() == Some(self_id) {
                 item["yours"] = Value::Bool(true);
             }
@@ -358,6 +530,19 @@ pub(crate) fn list_board(board: &BoardState, self_id: &str, cards: &[SessionList
         "shapes": shape_items,
         "links": link_items,
     });
+    // RAIL-135: rails, with how many tickets each has, when there are any.
+    let rail_items: Vec<Value> = nodus_board::rails::rail_rects(board)
+        .into_iter()
+        .map(|(rail, r)| {
+            let mut item = json!({ "id": rail.id, "name": rail.name });
+            put_box(&mut item, r);
+            item["tickets"] = json!(board.tickets.values().filter(|t| t.rail == rail.id).count());
+            item
+        })
+        .collect();
+    if !rail_items.is_empty() {
+        listed["rails"] = Value::Array(rail_items);
+    }
     // FRAME-040, GROUP-040: frames and groups, when there are any.
     let frame_items: Vec<Value> = nodus_board::frames::board_frames(board)
         .into_iter()
@@ -491,6 +676,7 @@ struct Planned {
     size: Size,
     /// A picture's file, copied in.
     image: Option<String>,
+    style: ShapeStyle,
 }
 
 /// A picture file copied into the board's pictures for a shape in a
@@ -538,6 +724,7 @@ fn plan_shape(
     names.push(name.clone());
     let text = shape_text(kind, string(item, "text", &at)?.unwrap_or_default(), &at)?;
     let color = color(item, &at)?.unwrap_or(InkColor::Graphite);
+    let style = shape_style(item, kind, &at)?;
     let (x, y) = (number(item, "x", &at)?, number(item, "y", &at)?);
     let at_point = match (x, y) {
         (Some(x), Some(y)) => Some(Point { x, y }),
@@ -575,6 +762,7 @@ fn plan_shape(
         at: at_point,
         size,
         image: picture.map(|p| p.name.clone()),
+        style,
     })
 }
 
@@ -706,6 +894,7 @@ pub(crate) fn draw(
             image: plan.image.clone(),
             by: Some(by.to_owned()),
             created_at: now,
+            style: plan.style,
             extra: Map::new(),
         };
         if clean_shape(&shape).is_none() {
@@ -737,16 +926,23 @@ pub(crate) fn draw(
         if from.0 == to.0 {
             return Err(format!("{at}: a link needs two different ends"));
         }
+        let color = color(item, &at)?.unwrap_or(InkColor::Graphite);
+        let labels = link_labels(item, &at)?.unwrap_or_default();
+        let mut style = LinkStyle::default();
+        link_look(item, &at, &mut style)?;
         let link = BoardLink {
             id: new_id(),
             from: end_on(&from.0, from.1),
             to: end_on(&to.0, to.1),
-            color: color(item, &at)?.unwrap_or(InkColor::Graphite),
-            label: string(item, "label", &at)?.unwrap_or_default().to_owned(),
+            color,
+            label: String::new(),
             by: Some(by.to_owned()),
+            transfer: None,
             created_at: now,
+            style,
             extra: Map::new(),
-        };
+        }
+        .with_labels(labels);
         if clean_link(&link).is_none() {
             return Err(format!("{at} can’t be drawn"));
         }
@@ -1034,7 +1230,7 @@ enum Moved {
 
 /// What a card, note or view can't be given in update_drawing, which only moves it.
 fn only_moves(item: &Value, what: &str, id: &str, elsewhere: &str, at: &str) -> Result<(), String> {
-    match ["w", "h", "text", "color"]
+    match ["w", "h", "text", "color", "kind", "fill", "edge", "text_size", "bold"]
         .iter()
         .find(|k| item.get(**k).is_some_and(|v| !v.is_null()))
     {
@@ -1043,6 +1239,25 @@ fn only_moves(item: &Value, what: &str, id: &str, elsewhere: &str, at: &str) -> 
         )),
         None => Ok(()),
     }
+}
+
+/// The kind a shape changes to in update_drawing (TOOL-115): one outline
+/// for another. Words on their own and pictures keep theirs.
+fn new_kind(from: ShapeKind, name: &str, at: &str) -> Result<ShapeKind, String> {
+    let to = ShapeKind::parse(name);
+    if to == Some(from) {
+        return Ok(from);
+    }
+    let what = match from {
+        ShapeKind::Text => "a text shape",
+        ShapeKind::Image => "a picture",
+        _ => {
+            return to
+                .filter(|k| k.is_body())
+                .ok_or_else(|| format!("{at}: kind must be {}", body_kinds()));
+        }
+    };
+    Err(format!("{at}: {what}’s kind can’t change; erase it and draw another"))
 }
 
 fn plan_item(board: &BoardState, item: &Value, index: usize, pending: &[BoardShape]) -> Result<Change, String> {
@@ -1062,18 +1277,37 @@ fn plan_item(board: &BoardState, item: &Value, index: usize, pending: &[BoardSha
         let (w, h) = (number(item, "w", &at)?, number(item, "h", &at)?);
         let text = string(item, "text", &at)?;
         let color = color(item, &at)?;
-        if [x, y, w, h].iter().all(Option::is_none) && text.is_none() && color.is_none() {
-            return Err(format!("{at}: nothing to change; give x, y, w, h, text or color"));
+        let kind = match string(item, "kind", &at)? {
+            Some(name) => Some(new_kind(stored.kind, name, &at)?),
+            None => None,
+        };
+        let style = shape_style(item, kind.unwrap_or(stored.kind), &at)?;
+        if [x, y, w, h].iter().all(Option::is_none)
+            && text.is_none()
+            && color.is_none()
+            && kind.is_none()
+            && style == ShapeStyle::default()
+        {
+            return Err(format!(
+                "{at}: nothing to change; give x, y, w, h, text, color, kind, fill, edge, text_size or bold"
+            ));
         }
         let mut shape = stored.clone();
         shape.x = x.map_or(shape.x, js::round);
         shape.y = y.map_or(shape.y, js::round);
         shape.w = w.map_or(shape.w, side);
         shape.h = h.map_or(shape.h, side);
+        shape.kind = kind.unwrap_or(shape.kind);
         if let Some(text) = text {
             shape.text = shape_text(shape.kind, text, &at)?;
         }
         shape.color = color.unwrap_or(shape.color);
+        shape.style = ShapeStyle {
+            fill: style.fill.or(shape.style.fill),
+            edge: style.edge.or(shape.style.edge),
+            text_size: style.text_size.or(shape.style.text_size),
+            bold: style.bold.or(shape.style.bold),
+        };
         if clean_shape(&shape).is_none() {
             return Err(format!("{at}: “{id}” can’t go there"));
         }
@@ -1142,7 +1376,12 @@ fn plan_link(
     };
     let mut link = stored.clone();
     let label = string(item, "label", &at)?;
+    let labels = match item.get("labels") {
+        None | Some(Value::Null) => None,
+        Some(_) => link_labels(item, &at)?,
+    };
     let color = color(item, &at)?;
+    let restyled = link_look(item, &at, &mut link.style)?;
     let end = |key: &str| -> Result<Option<LinkEnd>, String> {
         match string(item, key, &at)? {
             None => Ok(None),
@@ -1151,11 +1390,28 @@ fn plan_link(
         }
     };
     let (from, to) = (end("from")?, end("to")?);
-    if label.is_none() && color.is_none() && from.is_none() && to.is_none() {
-        return Err(format!("{at}: nothing to change; give label, color, from or to"));
+    if label.is_none() && labels.is_none() && color.is_none() && from.is_none() && to.is_none() && !restyled {
+        return Err(format!(
+            "{at}: nothing to change; give label, labels, color, from, to, route, start, end or dashed"
+        ));
     }
-    if let Some(label) = label {
-        link.label = js::slice_utf16(js::trim(label), 0, LINK_MAX_LABEL);
+    match (labels, label) {
+        // TOOL-115: labels replace them all, label first when it's given too.
+        (Some(labels), _) => link = link.with_labels(labels),
+        // The first label alone, the others kept.
+        (None, Some(label)) => {
+            let text = js::slice_utf16(js::trim(label), 0, LINK_MAX_LABEL);
+            let mut labels = link.labels();
+            match labels.first_mut() {
+                Some(_) if text.is_empty() => {
+                    labels.remove(0);
+                }
+                Some(first) => first.text = text,
+                None => labels.push(LinkLabel { text, at: 0.5 }),
+            }
+            link = link.with_labels(labels);
+        }
+        (None, None) => {}
     }
     link.color = color.unwrap_or(link.color);
     link.from = from.unwrap_or(link.from);
@@ -1307,6 +1563,7 @@ mod tests {
             at: at.map(|(x, y)| Point { x, y }),
             size: Size { w, h },
             image: None,
+            style: ShapeStyle::default(),
         }
     }
 

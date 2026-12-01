@@ -15,12 +15,15 @@ use std::sync::{Arc, OnceLock};
 
 use nodus_board::cards::SessionListItem;
 use nodus_board::frames::board_frames;
-use nodus_board::geometry::{note_size, view_size};
+use nodus_board::geometry::{Point, note_size, view_size};
 use nodus_board::ink_draw::{LABEL_FONT, LABEL_LINE, PEN_WIDTH, Seg, fallback_width, stroke_box, stroke_path};
 use nodus_board::pictures::{picture_kind, picture_size};
 use nodus_board::routes::{self, End};
-use nodus_board::shapes::{SHAPE_CORNER, item_rect};
-use nodus_domain::{FolderColor, InkColor, InkKind, InkStroke, Rect, ShapeKind, js};
+use nodus_board::shapes::{item_rect, outline, words_box};
+use nodus_domain::{
+    BoardLink, BoardShape, FolderColor, InkColor, InkKind, InkStroke, LinkHead, Rect, ShapeEdge, ShapeFill, ShapeKind,
+    TextSize, js,
+};
 use nodus_store::BoardState;
 use resvg::{tiny_skia, usvg};
 use serde_json::{Map, Value, json};
@@ -200,7 +203,7 @@ fn everything(board: &BoardState, cards: &[SessionListItem]) -> Vec<Rect> {
     let mut rects: Vec<Rect> = cards.iter().filter_map(|c| item_rect(board, &c.id)).collect();
     rects.extend(board.notes.keys().filter_map(|id| item_rect(board, id)));
     rects.extend(board.views.keys().filter_map(|id| item_rect(board, id)));
-    rects.extend(board.shapes.values().map(nodus_domain::BoardShape::rect));
+    rects.extend(board.shapes.values().map(BoardShape::rect));
     rects.extend(board.ink.as_deref().unwrap_or_default().iter().map(ink_rect));
     rects.extend(board_frames(board).into_iter().map(|(_, r)| r));
     rects
@@ -354,7 +357,11 @@ impl Svg {
 
     /// Words wrapped into the box, as many lines as fit; the height they took.
     fn words(&mut self, x: f64, y: f64, w: f64, h: f64, t: &Text<'_>) -> f64 {
-        let line_h = t.size * 1.3;
+        self.words_spaced(x, y, w, h, t, t.size * 1.3)
+    }
+
+    /// The same, their lines `line_h` apart.
+    fn words_spaced(&mut self, x: f64, y: f64, w: f64, h: f64, t: &Text<'_>, line_h: f64) -> f64 {
         if w <= 0.0 || h < line_h * 0.8 || js::trim(t.text).is_empty() {
             return 0.0;
         }
@@ -408,6 +415,24 @@ impl Svg {
         }
         self.out.push_str("/>");
     }
+}
+
+/// A dashed stroke's dashes: 6 on and 5 off for a line 2 wide, in step
+/// with its width.
+fn dashes(width: f64) -> String {
+    format!(r#" stroke-dasharray="{} {}""#, n(width * 3.0), n(width * 2.5))
+}
+
+/// A line through points as an SVG path, closed or not.
+fn polyline(points: &[Point], closed: bool) -> String {
+    let mut d = String::new();
+    for (i, p) in points.iter().enumerate() {
+        let _ = write!(d, "{}{} {}", if i == 0 { "M" } else { "L" }, n(p.x), n(p.y));
+    }
+    if closed {
+        d.push('Z');
+    }
+    d
 }
 
 fn path_string(segs: &[Seg]) -> String {
@@ -648,18 +673,20 @@ pub(crate) fn look(
         );
     }
 
-    // Links, then ink, over the things: along the board's right-angle
-    // routes (LINK-001).
+    // Links, then ink, over the things: each along its route, curved
+    // unless it's set to run at right angles or straight (LINK-001,
+    // TOOL-115). Rails aren't in the picture, nor their links.
     for link in board.links.values() {
         let end = |e: &nodus_domain::LinkEnd| match e.node.as_deref() {
+            Some(id) if board.rails.contains_key(id) => None,
             Some(id) => item_rect(board, id).map(End::Node),
-            None => Some(End::Point(nodus_board::geometry::Point { x: e.x, y: e.y })),
+            None => Some(End::Point(Point { x: e.x, y: e.y })),
         };
         let (Some(from), Some(to)) = (end(&link.from), end(&link.to)) else {
             continue;
         };
-        let line = routes::route(from, to);
-        let (Some(first), Some(last)) = (line.first().copied(), line.last().copied()) else {
+        let line = routes::route_as(link.route(), from, to);
+        let Some(first) = line.first().copied() else {
             continue;
         };
         let (x0, y0, x1, y1) = line
@@ -675,65 +702,9 @@ pub(crate) fn look(
         }) {
             continue;
         }
-        let color = link_color(link.color);
-        let width = svg.line(1.75);
-        let head = routes::head(&line, 10.0_f64.max(8.0 / scale));
-        // The line stops under the head when its last run is long enough to.
-        let before = line[line.len().saturating_sub(2)];
-        let under_head = (last.x - before.x).hypot(last.y - before.y) > 10.0;
-        let mut d = String::new();
-        for (i, p) in line.iter().enumerate() {
-            let p = if i == line.len() - 1 && under_head {
-                nodus_board::geometry::Point {
-                    x: (head[1].x + head[2].x) / 2.0,
-                    y: (head[1].y + head[2].y) / 2.0,
-                }
-            } else {
-                *p
-            };
-            let _ = write!(d, "{}{} {}", if i == 0 { "M" } else { "L" }, n(p.x), n(p.y));
-        }
-        let _ = write!(
-            svg.out,
-            r#"<path d="{d}" fill="none" stroke="{color}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"/><path d="M{} {}L{} {}L{} {}Z" fill="{color}"/>"#,
-            n(width),
-            n(head[0].x),
-            n(head[0].y),
-            n(head[1].x),
-            n(head[1].y),
-            n(head[2].x),
-            n(head[2].y)
-        );
-        let mid = routes::at(&line, 0.5);
-        let mut under = (mid.x, mid.y);
-        if !link.label.is_empty() {
-            // LINK-004: a chip on the line.
-            let size = svg.size(13.0);
-            let w = (js::utf16_len(&link.label).min(40) as f64 * size * 0.58 + 20.0).min(360.0);
-            let h = size * 1.7;
-            let chip = Rect {
-                x: mid.x - w / 2.0,
-                y: mid.y - h / 2.0,
-                w,
-                h,
-            };
-            svg.rect(chip, h / 2.0, CARD, None, false);
-            under.1 = chip.y + chip.h;
-            svg.words(
-                chip.x + 8.0,
-                chip.y + (h - size * 1.3) / 2.0,
-                w - 16.0,
-                size * 1.3,
-                &Text {
-                    text: &link.label,
-                    size,
-                    weight: 500,
-                    fill: FAINT,
-                    align: Align::Middle,
-                },
-            );
-        }
-        tags.add_at('l', &link.id, "link", &link.label, under, Place::Below, false);
+        let under = draw_link(&mut svg, link, &line);
+        let name = link.labels().first().map(|l| l.text.clone()).unwrap_or_default();
+        tags.add_at('l', &link.id, "link", &name, under, Place::Below, false);
     }
 
     let ink = board.ink.as_deref().unwrap_or_default();
@@ -945,60 +916,33 @@ fn draw_note(svg: &mut Svg, r: Rect, text: &str, color: FolderColor) {
     );
 }
 
-fn draw_shape(
-    svg: &mut Svg,
-    shape: &nodus_domain::BoardShape,
-    pictures: Pictures<'_>,
-    files: &mut HashMap<String, Arc<Vec<u8>>>,
-) {
+fn draw_shape(svg: &mut Svg, shape: &BoardShape, pictures: Pictures<'_>, files: &mut HashMap<String, Arc<Vec<u8>>>) {
     let r = shape.rect();
     let (fill, color, words) = shape_tone(shape.color);
-    let width = svg.line(2.0);
     match shape.kind {
-        ShapeKind::Rect => svg.rect(r, SHAPE_CORNER, fill, Some((color, width)), false),
-        ShapeKind::Ellipse => {
-            let _ = write!(
-                svg.out,
-                r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="{fill}" stroke="{color}" stroke-width="{}"/>"#,
-                n(r.x + r.w / 2.0),
-                n(r.y + r.h / 2.0),
-                n(r.w / 2.0 - width / 2.0),
-                n(r.h / 2.0 - width / 2.0),
-                n(width)
-            );
-        }
-        ShapeKind::Diamond => {
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let _ = write!(
-                svg.out,
-                r#"<path d="M{} {}L{} {}L{} {}L{} {}Z" fill="{fill}" stroke="{color}" stroke-width="{}" stroke-linejoin="round"/>"#,
-                n(cx),
-                n(r.y),
-                n(r.x + r.w),
-                n(cy),
-                n(cx),
-                n(r.y + r.h),
-                n(r.x),
-                n(cy),
-                n(width)
-            );
-        }
         ShapeKind::Text => {
-            let size = svg.size(18.0);
-            svg.words(
+            // Words on their own, bigger than an outline's (TOOL-115).
+            let (size, line_h) = match shape.style.text_size() {
+                TextSize::Small => (14.0, 19.0),
+                TextSize::Medium => (18.0, 24.0),
+                TextSize::Large => (24.0, 31.0),
+            };
+            let shown = svg.size(size);
+            let line_h = line_h * shown / size;
+            svg.words_spaced(
                 r.x,
                 r.y,
                 r.w,
-                r.h.max(size * 1.3),
+                r.h.max(line_h),
                 &Text {
                     text: &shape.text,
-                    size,
-                    weight: 600,
+                    size: shown,
+                    weight: if shape.style.bold() { 600 } else { 400 },
                     fill: words,
                     align: Align::Middle,
                 },
+                line_h,
             );
-            return;
         }
         ShapeKind::Image => {
             let name = shape.image.as_deref().unwrap_or_default();
@@ -1023,6 +967,7 @@ fn draw_shape(
                     n(r.h)
                 );
             } else {
+                let width = svg.line(2.0);
                 svg.rect(r, 8.0, "#e5e5ea", Some((EDGE, width)), false);
                 let size = svg.size(14.0);
                 svg.words(
@@ -1039,28 +984,190 @@ fn draw_shape(
                     },
                 );
             }
-            return;
         }
+        _ => draw_body(svg, shape, fill, color),
     }
-    let size = svg.size(15.0);
-    let inset = if shape.kind == ShapeKind::Diamond {
-        r.w / 4.0
-    } else {
-        10.0
+}
+
+/// An outlined shape as the board draws it (SHAPE-013, TOOL-115): the
+/// outline `shapes::outline` gives, a database's lid front over it, filled
+/// and edged as its style says, and its words in its words box.
+fn draw_body(svg: &mut Svg, shape: &BoardShape, fill: &str, color: &str) {
+    let r = shape.rect();
+    let style = &shape.style;
+    let width = svg.line(2.0);
+    let fill = match style.fill() {
+        ShapeFill::Soft => fill,
+        ShapeFill::None => "none",
     };
-    svg.words(
-        r.x + inset,
-        r.y + 6.0,
-        r.w - inset * 2.0,
-        r.h - 12.0,
+    let stroke = match style.edge() {
+        ShapeEdge::None => String::new(),
+        edge => {
+            let dash = if edge == ShapeEdge::Dashed {
+                dashes(width)
+            } else {
+                String::new()
+            };
+            format!(
+                r#" stroke="{color}" stroke-width="{}" stroke-linejoin="round"{dash}"#,
+                n(width)
+            )
+        }
+    };
+    let (line, lid) = outline(shape.kind, r);
+    let _ = write!(
+        svg.out,
+        r#"<path d="{}" fill="{fill}"{stroke}/>"#,
+        polyline(&line, true)
+    );
+    if let Some(lid) = lid.filter(|_| !stroke.is_empty()) {
+        let _ = write!(svg.out, r#"<path d="{}" fill="none"{stroke}/>"#, polyline(&lid, false));
+    }
+    let (size, line_h) = match style.text_size() {
+        TextSize::Small => (13.0, 18.0),
+        TextSize::Medium => (15.0, 21.0),
+        TextSize::Large => (20.0, 27.0),
+    };
+    let shown = svg.size(size);
+    let b = words_box(shape.kind, r);
+    svg.words_spaced(
+        b.x,
+        b.y,
+        b.w,
+        b.h,
         &Text {
             text: &shape.text,
-            size,
-            weight: 600,
+            size: shown,
+            weight: if style.bold() { 600 } else { 400 },
             fill: TEXT,
             align: Align::Middle,
         },
+        line_h * shown / size,
     );
+}
+
+/// The line without its last `by` units, where a filled arrowhead covers
+/// it; all of it when it's short.
+fn cut_end(line: &[Point], by: f64) -> Vec<Point> {
+    let total: f64 = line.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+    if total <= by * 1.5 {
+        return line.to_vec();
+    }
+    routes::line_part(line, (total - by) / total).0
+}
+
+/// A link along its line (LINK-002…004, TOOL-115): solid or dashed, a head
+/// at each end as its style says, and each label in a chip at its own
+/// place along it. Returns where its tag goes: under its first label, else
+/// at its middle.
+fn draw_link(svg: &mut Svg, link: &BoardLink, line: &[Point]) -> (f64, f64) {
+    let color = link_color(link.color);
+    let width = svg.line(1.75);
+    // Heads keep a size that shows when the picture is small.
+    let k = (0.8 / svg.scale).max(1.0);
+    let (start, end) = (link.start_head(), link.end_head());
+    // The line stops under a filled arrowhead, so its round end doesn't
+    // show past the tip.
+    let mut body = line.to_vec();
+    if end == LinkHead::Arrow {
+        body = cut_end(&body, 8.0 * k);
+    }
+    if start == LinkHead::Arrow {
+        body = routes::reversed(&cut_end(&routes::reversed(&body), 8.0 * k));
+    }
+    let dash = if link.style.dashed {
+        dashes(width)
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        svg.out,
+        r#"<path d="{}" fill="none" stroke="{color}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash}/>"#,
+        polyline(&body, false),
+        n(width)
+    );
+    draw_head(svg, line, end, color, width, k);
+    draw_head(svg, &routes::reversed(line), start, color, width, k);
+    let mut under = None;
+    for label in link.labels() {
+        // LINK-004: a chip on the line.
+        let at = routes::at(line, label.at);
+        let size = svg.size(13.0);
+        let w = (js::utf16_len(&label.text).min(40) as f64 * size * 0.58 + 20.0).min(360.0);
+        let h = size * 1.7;
+        let chip = Rect {
+            x: at.x - w / 2.0,
+            y: at.y - h / 2.0,
+            w,
+            h,
+        };
+        svg.rect(chip, h / 2.0, CARD, None, false);
+        svg.words(
+            chip.x + 8.0,
+            chip.y + (h - size * 1.3) / 2.0,
+            w - 16.0,
+            size * 1.3,
+            &Text {
+                text: &label.text,
+                size,
+                weight: 500,
+                fill: FAINT,
+                align: Align::Middle,
+            },
+        );
+        under.get_or_insert((at.x, chip.y + chip.h));
+    }
+    under.unwrap_or_else(|| {
+        let mid = routes::at(line, 0.5);
+        (mid.x, mid.y)
+    })
+}
+
+/// What's drawn at a line's end (TOOL-115), `k` times its size at zoom 1:
+/// a filled arrowhead 10 long and as wide, an open one of two strokes 9
+/// back and 5.5 out, a dot of radius 4 centred 4 back, or a bar 12 across.
+fn draw_head(svg: &mut Svg, line: &[Point], head: LinkHead, color: &str, width: f64, k: f64) {
+    // The way in to the tip, and across it, each a unit long.
+    let [tip, l, r] = routes::head(line, 1.0);
+    let (inward, across) = (
+        (tip.x - (l.x + r.x) / 2.0, tip.y - (l.y + r.y) / 2.0),
+        (l.x - r.x, l.y - r.y),
+    );
+    // `back` behind the tip and `out` to one side.
+    let at = |back: f64, out: f64| {
+        (
+            n(tip.x - (inward.0 * back - across.0 * out) * k),
+            n(tip.y - (inward.1 * back - across.1 * out) * k),
+        )
+    };
+    let stroke = format!(
+        r#" fill="none" stroke="{color}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round""#,
+        n(width)
+    );
+    let (tx, ty) = (n(tip.x), n(tip.y));
+    let _ = match head {
+        LinkHead::None => Ok(()),
+        LinkHead::Arrow => {
+            let ((ax, ay), (bx, by)) = (at(10.0, 5.0), at(10.0, -5.0));
+            write!(svg.out, r#"<path d="M{tx} {ty}L{ax} {ay}L{bx} {by}Z" fill="{color}"/>"#)
+        }
+        LinkHead::Open => {
+            let ((ax, ay), (bx, by)) = (at(9.0, 5.5), at(9.0, -5.5));
+            write!(svg.out, r#"<path d="M{ax} {ay}L{tx} {ty}L{bx} {by}"{stroke}/>"#)
+        }
+        LinkHead::Dot => {
+            let (cx, cy) = at(4.0, 0.0);
+            write!(
+                svg.out,
+                r#"<circle cx="{cx}" cy="{cy}" r="{}" fill="{color}"/>"#,
+                n(4.0 * k)
+            )
+        }
+        LinkHead::Bar => {
+            let ((ax, ay), (bx, by)) = (at(0.0, 6.0), at(0.0, -6.0));
+            write!(svg.out, r#"<path d="M{ax} {ay}L{bx} {by}"{stroke}/>"#)
+        }
+    };
 }
 
 fn draw_ink(svg: &mut Svg, stroke: &InkStroke) {
@@ -1138,6 +1245,155 @@ mod tests {
             esc("<a href=\"x\">&'</a>\u{1}"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt; "
         );
+    }
+
+    fn svg() -> Svg {
+        Svg {
+            out: String::new(),
+            scale: 1.0,
+        }
+    }
+
+    fn shape(kind: ShapeKind, style: nodus_domain::ShapeStyle) -> BoardShape {
+        BoardShape {
+            id: "s".into(),
+            kind,
+            x: 0.0,
+            y: 0.0,
+            w: 150.0,
+            h: 100.0,
+            color: InkColor::Blue,
+            text: "Orders".into(),
+            image: None,
+            by: None,
+            created_at: 1.0,
+            style,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn draws_outlines_as_the_board_does_filled_and_edged_as_their_style_says() {
+        // TOOL-115: a database is its outline, then its lid's front.
+        let mut s = svg();
+        draw_body(
+            &mut s,
+            &shape(ShapeKind::Cylinder, Default::default()),
+            "#e1edfe",
+            "#5f99ef",
+        );
+        assert_eq!(s.out.matches("<path").count(), 2);
+        assert!(
+            s.out.contains(r##"fill="#e1edfe" stroke="#5f99ef" stroke-width="2""##),
+            "{}",
+            s.out
+        );
+        assert!(!s.out.contains("stroke-dasharray"));
+        assert!(s.out.contains(r#"font-size="15" font-weight="600""#));
+        // A box's corners are the board's, rounded, in its outline.
+        let mut s = svg();
+        draw_body(
+            &mut s,
+            &shape(ShapeKind::Rect, Default::default()),
+            "#e1edfe",
+            "#5f99ef",
+        );
+        assert!(
+            s.out.starts_with(r#"<path d="M6 0L144 0"#) && !s.out.contains("<rect"),
+            "{}",
+            s.out
+        );
+        // Unfilled and dashed, its words large and not bold.
+        let style = nodus_domain::ShapeStyle {
+            fill: Some(ShapeFill::None),
+            edge: Some(ShapeEdge::Dashed),
+            text_size: Some(TextSize::Large),
+            bold: Some(false),
+        };
+        let mut s = svg();
+        draw_body(&mut s, &shape(ShapeKind::Hexagon, style), "#e1edfe", "#5f99ef");
+        assert!(s.out.contains(r##"fill="none" stroke="#5f99ef""##), "{}", s.out);
+        assert!(s.out.contains(r#"stroke-dasharray="6 5""#));
+        assert!(s.out.contains(r#"font-size="20" font-weight="400""#));
+        // No edge: no stroke at all, and no lid front.
+        let style = nodus_domain::ShapeStyle {
+            edge: Some(ShapeEdge::None),
+            ..Default::default()
+        };
+        let mut s = svg();
+        draw_body(&mut s, &shape(ShapeKind::Cylinder, style), "#e1edfe", "#5f99ef");
+        assert_eq!(s.out.matches("<path").count(), 1);
+        assert!(!s.out.contains("stroke="));
+        // Words on their own keep their own sizes.
+        let style = nodus_domain::ShapeStyle {
+            text_size: Some(TextSize::Small),
+            ..Default::default()
+        };
+        let mut s = svg();
+        draw_shape(&mut s, &shape(ShapeKind::Text, style), &|_| None, &mut HashMap::new());
+        assert!(s.out.contains(r#"font-size="14" font-weight="600""#), "{}", s.out);
+    }
+
+    #[test]
+    fn draws_each_kind_of_head_at_the_tip() {
+        let line = [Point { x: 0.0, y: 0.0 }, Point { x: 100.0, y: 0.0 }];
+        let head = |kind| {
+            let mut s = svg();
+            draw_head(&mut s, &line, kind, "#000", 1.75, 1.0);
+            s.out
+        };
+        let stroke =
+            r##"fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round""##;
+        assert_eq!(head(LinkHead::None), "");
+        assert_eq!(head(LinkHead::Arrow), r##"<path d="M100 0L90 5L90 -5Z" fill="#000"/>"##);
+        assert_eq!(
+            head(LinkHead::Open),
+            format!(r#"<path d="M91 5.5L100 0L91 -5.5" {stroke}/>"#)
+        );
+        assert_eq!(head(LinkHead::Dot), r##"<circle cx="96" cy="0" r="4" fill="#000"/>"##);
+        assert_eq!(head(LinkHead::Bar), format!(r#"<path d="M100 6L100 -6" {stroke}/>"#));
+    }
+
+    #[test]
+    fn draws_a_link_dashed_with_its_heads_and_every_label_in_its_place() {
+        let link = BoardLink {
+            id: "l".into(),
+            from: nodus_domain::LinkEnd::on("a"),
+            to: nodus_domain::LinkEnd::on("b"),
+            color: InkColor::Graphite,
+            label: String::new(),
+            by: None,
+            transfer: None,
+            created_at: 1.0,
+            style: nodus_domain::LinkStyle {
+                start_head: Some(LinkHead::Dot),
+                dashed: true,
+                ..Default::default()
+            },
+            extra: Map::new(),
+        }
+        .with_labels(vec![
+            nodus_domain::LinkLabel {
+                text: "one".into(),
+                at: 0.25,
+            },
+            nodus_domain::LinkLabel {
+                text: "two".into(),
+                at: 0.75,
+            },
+        ]);
+        let line = [Point { x: 0.0, y: 0.0 }, Point { x: 100.0, y: 0.0 }];
+        let mut s = svg();
+        let tag = draw_link(&mut s, &link, &line);
+        // The line stops under the arrowhead, not under the dot.
+        assert!(s.out.starts_with(r#"<path d="M0 0L92 0""#), "{}", s.out);
+        assert!(s.out.contains(r#"stroke-dasharray="5.25 4.38""#));
+        assert!(s.out.contains(r#"<path d="M100 0L90 5L90 -5Z""#));
+        assert!(s.out.contains(r#"<circle cx="4" cy="0" r="4""#));
+        // A chip each, the tag under the first.
+        assert_eq!(s.out.matches("<rect").count(), 2);
+        assert!(s.out.contains(">one<") && s.out.contains(">two<"));
+        assert_eq!(tag, (25.0, 13.0 * 1.7 / 2.0));
     }
 
     #[test]

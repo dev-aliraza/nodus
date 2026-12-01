@@ -11,6 +11,7 @@ pub mod actions;
 pub mod agents;
 pub mod card;
 pub mod confirm;
+pub mod doc_pane;
 pub mod driver;
 pub mod element;
 pub mod glyphs;

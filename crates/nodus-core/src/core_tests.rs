@@ -661,3 +661,68 @@ async fn sched_020_a_scheduled_action_gets_a_tile_and_runs_once_when_due() {
         .unwrap();
     assert!(tile(&world.nodus).is_none());
 }
+
+/// DOC-001, DOC-004, DOC-005, DOC-006, DOC-027, DOC-050, DOC-053: a doc
+/// card through `window.api.docs`, from putting it up to taking it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doc_001_doc_027_puts_a_file_once_follows_it_and_leaves_it_when_removed() {
+    use nodus_board::docs::DocCard;
+    let world = world();
+    let project = project(&world).await;
+    let folder = PathBuf::from(&project.repo_path);
+    std::fs::create_dir_all(folder.join("docs")).unwrap();
+    std::fs::write(folder.join("docs/intent.md"), "# Saved searches\n").unwrap();
+    let docs = world.nodus.docs();
+    let put = docs
+        .put(&project.id, "docs/intent.md", 900.0, 900.0, None)
+        .await
+        .unwrap();
+    assert_eq!(put.card, DocCard::New);
+    let absolute = folder.join("docs/./intent.md").to_string_lossy().into_owned();
+    let again = docs.put(&project.id, &absolute, 0.0, 0.0, None).await.unwrap();
+    assert_eq!(
+        (again.card, again.doc.id.as_str()),
+        (DocCard::Existing, put.doc.id.as_str())
+    );
+    let err = docs.put(&project.id, "../x.md", 0.0, 0.0, None).await.unwrap_err();
+    assert_eq!(err.message(), "../x.md is outside this project");
+    let err = docs.put(&project.id, "docs/a.txt", 0.0, 0.0, None).await.unwrap_err();
+    assert_eq!(err.message(), "docs/a.txt isn’t a markdown file (.md)");
+    let file = docs.read(&project.id, &put.doc.id).await.unwrap();
+    assert_eq!(file.text, "# Saved searches\n");
+    let board = world.nodus.board().load(&project.id).await.unwrap();
+    let ids: Vec<&str> = board.docs.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, [put.doc.id.as_str()]);
+
+    // The loaded board's docs are followed: a change arrives as ev:doc-file.
+    let mut events = world.nodus.subscribe();
+    std::fs::write(folder.join("docs/intent.md"), "# Saved searches, kept\n").unwrap();
+    loop {
+        if let Event::DocFile { doc_id, file, by, .. } = next(&mut events).await {
+            assert_eq!(doc_id, put.doc.id);
+            assert_eq!(
+                (file.text.as_str(), by.as_str()),
+                ("# Saved searches, kept\n", "editor")
+            );
+            break;
+        }
+    }
+
+    docs.remove(&project.id, std::slice::from_ref(&put.doc.id))
+        .await
+        .unwrap();
+    assert!(world.nodus.board().load(&project.id).await.unwrap().docs.is_empty());
+    assert!(folder.join("docs/intent.md").exists(), "the file stays");
+    let err = docs.read(&project.id, &put.doc.id).await.unwrap_err();
+    assert_eq!(err.message(), "That doc is gone");
+
+    // DOC-006: not on a server's board.
+    world.nodus.inner.store.update(|state| {
+        state.project_mut(&project.id).unwrap().server = Some("s1".into());
+    });
+    let err = docs
+        .put(&project.id, "docs/intent.md", 0.0, 0.0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message(), "Docs aren’t on server boards yet");
+}

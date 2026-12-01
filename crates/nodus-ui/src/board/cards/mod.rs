@@ -26,6 +26,7 @@ pub mod anim;
 pub mod archive_zone;
 pub mod border;
 pub mod coordinator;
+pub mod doc;
 pub mod drawer;
 pub mod expanded_card;
 pub mod goal;
@@ -36,11 +37,13 @@ pub mod note_pad;
 pub mod paper;
 pub mod para;
 pub mod present;
+pub mod rail;
 pub mod resize;
 pub mod session_card;
 pub mod shape;
 pub mod status_dot;
 pub mod sticker;
+pub mod ticket;
 pub mod tile;
 
 use std::rc::Rc;
@@ -399,6 +402,8 @@ pub enum Resized {
     Note(Box<BoardNote>),
     /// A shape, by id (SHAPE-011).
     Shape(String),
+    /// An open doc, by id (DOC-031).
+    Doc(String),
 }
 
 /// The board actions cards, notes and the archive use (`BoardActions` in
@@ -420,6 +425,10 @@ pub trait CardActions {
     fn start_note(&self, note_id: &str, cx: &mut App);
     /// Puts words in a shape (SHAPE-012).
     fn edit_shape(&self, shape_id: &str, text: &str, cx: &mut App);
+    /// SHAPE-050: a shape's words need it `h` tall.
+    fn fit_shape(&self, _shape_id: &str, _h: f64, _cx: &mut App) {}
+    /// SHAPE-064: a new shape from a side of this one.
+    fn edge_add(&self, _shape_id: &str, _side: nodus_board::routes::Side, _cx: &mut App) {}
     /// Gives the keyboard back to the board.
     fn focus_board(&self, window: &mut Window, cx: &mut App);
     /// A wheel event of the board's gesture that crossed a card (XCARD-027).

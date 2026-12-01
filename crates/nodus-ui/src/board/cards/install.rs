@@ -13,7 +13,7 @@ use super::{
     BoardEnv, CardActions, Resized, StackView, TerminalHost, Z, archive_zone, note, note_pad, session_card, shape, tile,
 };
 use crate::board::nodes::{
-    self, ArchiveNode, BoardActions, BoardCx, CardNode, GoalNode, NodeRenderers, NoteNode, PadNode, ShapeNode,
+    self, ArchiveNode, BoardActions, BoardCx, CardNode, DocNode, GoalNode, NodeRenderers, NoteNode, PadNode, ShapeNode,
     StackPlace, TileNode,
 };
 use crate::parity;
@@ -91,6 +91,12 @@ impl CardActions for CanvasActions {
     fn edit_shape(&self, shape_id: &str, text: &str, cx: &mut App) {
         self.0.edit_shape(shape_id, text, cx);
     }
+    fn fit_shape(&self, shape_id: &str, h: f64, cx: &mut App) {
+        self.0.fit_shape(shape_id, h, cx);
+    }
+    fn edge_add(&self, shape_id: &str, side: nodus_board::routes::Side, cx: &mut App) {
+        self.0.edge_add(shape_id, side, cx);
+    }
     fn focus_board(&self, window: &mut Window, cx: &mut App) {
         self.0.focus_board(window, cx);
     }
@@ -142,7 +148,7 @@ impl CardActions for CanvasActions {
     fn resize(&self, node: &Resized, rect: (f32, f32, f32, f32), done: bool, cx: &mut App) {
         let (x, y, w, h) = rect;
         let id = match node {
-            Resized::Card(id) | Resized::Shape(id) => id.clone(),
+            Resized::Card(id) | Resized::Shape(id) | Resized::Doc(id) => id.clone(),
             Resized::Note(note) => note.id.clone(),
         };
         if !done {
@@ -179,6 +185,8 @@ impl CardActions for CanvasActions {
                 cx,
             ),
             Resized::Shape(id) => self.0.resize_shape(id, Rect { x, y, w, h }, cx),
+            // It lets go of its live box itself, once the board has its new one.
+            Resized::Doc(id) => return self.0.resize_doc(id, Rect { x, y, w, h }, cx),
         }
         self.0.hold_rect(&id, None, cx);
     }
@@ -438,6 +446,11 @@ impl NodeRenderers for CardRenderers {
     fn goal(&self, node: GoalNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
         let env = env(board, node.node.zoom, window, cx);
         super::goal::render(&env, &node, window, cx)
+    }
+
+    fn doc(&self, node: DocNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
+        let env = env(board, node.node.zoom, window, cx);
+        super::doc::render(&env, &node, &board.actions, window, cx)
     }
 
     fn wake(&self, session_id: &str, cx: &mut App) {

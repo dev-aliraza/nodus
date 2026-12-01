@@ -1,6 +1,7 @@
 //! What a session's status line reports, as the card shows it: the model and
 //! its effort, how full the context window is, the cost and how long the
-//! session has run.
+//! session has run; and the account's usage limits, which rails pause at
+//! (spec 23 RAIL-091), as a server's pool reads them (SRV-102, SRV-103).
 //!
 //! Every Claude process the app starts sends its status line to the session
 //! host instead of drawing it (the `--settings` from [`crate::hooks`]), and the
@@ -62,6 +63,80 @@ pub fn to_usage(payload: &Value, at: f64) -> SessionUsage {
         cost_usd: finite(path(payload, &["cost", "total_cost_usd"])),
         duration_ms: finite(path(payload, &["cost", "total_duration_ms"])),
         at,
+    }
+}
+
+/// How long a limit lasts when its window's reset isn't known (SRV-103).
+pub const LIMIT_UNKNOWN_MS: f64 = 60.0 * 60.0 * 1000.0;
+/// The furthest ahead a window resets: Claude's longest is a week (SRV-106).
+pub const RESET_AHEAD_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// One of the account's usage windows, from a status line's `rate_limits`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateWindow {
+    /// 0 to 100.
+    pub used_percentage: f64,
+    /// When the window starts over, in milliseconds since the epoch.
+    pub resets_at: Option<f64>,
+}
+
+impl RateWindow {
+    /// A window as a status line gives it (`used_percentage`, `resets_at` in
+    /// seconds), its reset never more than a week ahead. None without a
+    /// usable percentage.
+    fn read(value: Option<&Value>, now: f64) -> Option<Self> {
+        let used = value?.get("used_percentage").and_then(Value::as_f64)?;
+        if !used.is_finite() {
+            return None;
+        }
+        let resets_at = value?
+            .get("resets_at")
+            .and_then(Value::as_f64)
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| (at * 1000.0).min(now + RESET_AHEAD_MS));
+        Some(Self {
+            used_percentage: used.clamp(0.0, 100.0),
+            resets_at,
+        })
+    }
+}
+
+/// The account's usage limits, as the last status lines reported them
+/// (`rate_limits.five_hour` and `seven_day`), the way a server's pool keeps
+/// each account's (SRV-102).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RateLimits {
+    pub five_hour: Option<RateWindow>,
+    pub seven_day: Option<RateWindow>,
+}
+
+impl RateLimits {
+    /// The windows a status line reports; None when it reports neither.
+    pub fn from_status_line(payload: &Value, now: f64) -> Option<Self> {
+        let limits = payload.get("rate_limits").filter(|l| l.is_object())?;
+        let read = Self {
+            five_hour: RateWindow::read(limits.get("five_hour"), now),
+            seven_day: RateWindow::read(limits.get("seven_day"), now),
+        };
+        (read.five_hour.is_some() || read.seven_day.is_some()).then_some(read)
+    }
+
+    /// A newer report's windows over these; one it doesn't give stays.
+    pub fn merge(&mut self, newer: Self) {
+        self.five_hour = newer.five_hour.or(self.five_hour);
+        self.seven_day = newer.seven_day.or(self.seven_day);
+    }
+
+    /// SRV-103, RAIL-091: until when the limit holds: the week's reset when
+    /// the week is used up, else the five hours', else an hour from now,
+    /// and never more than a week off.
+    pub fn limited_until(&self, now: f64) -> f64 {
+        let reset = |window: Option<RateWindow>| window.and_then(|w| w.resets_at).filter(|&at| at > now);
+        let week_full = self.seven_day.is_some_and(|w| w.used_percentage >= 100.0);
+        let week = week_full.then(|| reset(self.seven_day)).flatten();
+        week.or_else(|| reset(self.five_hour))
+            .unwrap_or(now + LIMIT_UNKNOWN_MS)
+            .min(now + RESET_AHEAD_MS)
     }
 }
 
@@ -150,6 +225,81 @@ mod tests {
         // Math.round rounds halves up.
         assert_eq!(key(0.125), "|||||13");
         assert_eq!(key(-0.125), "|||||-12");
+    }
+
+    // The pool's cases (nodus-server pool.rs), so the two read alike.
+    #[test]
+    fn rail_091_reads_the_limits_a_status_line_reports() {
+        let now: f64 = 1_000_000_000.0;
+        let resets = (now / 1000.0).floor() + 3600.0;
+        let limits = RateLimits::from_status_line(
+            &json!({ "rate_limits": {
+                "five_hour": { "used_percentage": 42.5, "resets_at": resets },
+                "seven_day": { "used_percentage": 12 }
+            }}),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            limits.five_hour,
+            Some(RateWindow {
+                used_percentage: 42.5,
+                resets_at: Some(resets * 1000.0)
+            })
+        );
+        assert_eq!(limits.seven_day.map(|w| w.used_percentage), Some(12.0));
+        // Not a report of limits: nothing.
+        assert_eq!(RateLimits::from_status_line(&report(&json!({})), now), None);
+        assert_eq!(RateLimits::from_status_line(&json!({ "rate_limits": {} }), now), None);
+        // A later report keeps what it doesn't say.
+        let mut kept = limits;
+        kept.merge(RateLimits {
+            five_hour: Some(RateWindow {
+                used_percentage: 60.0,
+                resets_at: None,
+            }),
+            seven_day: None,
+        });
+        assert_eq!(kept.five_hour.map(|w| w.used_percentage), Some(60.0));
+        assert_eq!(kept.seven_day, limits.seven_day);
+    }
+
+    #[test]
+    fn rail_091_a_limit_lasts_until_the_window_resets_or_an_hour() {
+        let now = 1_000_000.0;
+        let mut a = RateLimits::default();
+        assert_eq!(a.limited_until(now), now + LIMIT_UNKNOWN_MS);
+        a.five_hour = Some(RateWindow {
+            used_percentage: 100.0,
+            resets_at: Some(now + 5.0),
+        });
+        a.seven_day = Some(RateWindow {
+            used_percentage: 80.0,
+            resets_at: Some(now + 50.0),
+        });
+        assert_eq!(a.limited_until(now), now + 5.0);
+        a.seven_day = Some(RateWindow {
+            used_percentage: 100.0,
+            resets_at: Some(now + 50.0),
+        });
+        assert_eq!(a.limited_until(now), now + 50.0);
+        // A reset that has passed isn't one.
+        a.seven_day = None;
+        a.five_hour = Some(RateWindow {
+            used_percentage: 100.0,
+            resets_at: Some(now - 1.0),
+        });
+        assert_eq!(a.limited_until(now), now + LIMIT_UNKNOWN_MS);
+    }
+
+    #[test]
+    fn rail_091_no_window_resets_more_than_a_week_ahead() {
+        let now = 1_000_000.0;
+        let far =
+            json!({ "rate_limits": { "seven_day": { "used_percentage": 100, "resets_at": 9_999_999_999.0_f64 } } });
+        let limits = RateLimits::from_status_line(&far, now).unwrap();
+        assert_eq!(limits.seven_day.unwrap().resets_at, Some(now + RESET_AHEAD_MS));
+        assert!(limits.limited_until(now) <= now + RESET_AHEAD_MS);
     }
 
     #[test]

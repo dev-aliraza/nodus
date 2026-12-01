@@ -33,19 +33,21 @@ const CORNER_PX: f32 = 16.0;
 type Zone = (ResizeEdges, (f32, f32, f32, f32), CursorStyle);
 
 /// GROUP-002: what can be glued into a group or framed: an active card, a
-/// note on the board, a view or a shape, drawn.
+/// note on the board, a view, a shape or a doc (DOC-023), drawn.
 pub(crate) fn groupable(n: &FlowNode) -> bool {
     !n.hidden
         && match n.kind {
             NodeKind::Card { stack, .. } => stack.is_none(),
             NodeKind::Note { index } => index.is_some(),
-            NodeKind::View { .. } | NodeKind::Shape { .. } => true,
-            // SCHED-033: a tile stays where it is put.
+            NodeKind::View { .. } | NodeKind::Shape { .. } | NodeKind::Doc { .. } => true,
+            // SCHED-033: a tile stays where it is put. RAIL-020: a rail
+            // isn't put in frames or groups.
             NodeKind::Archive { .. }
             | NodeKind::Pad
             | NodeKind::Section { .. }
             | NodeKind::Tile { .. }
-            | NodeKind::Goal { .. } => false,
+            | NodeKind::Goal { .. }
+            | NodeKind::Rail { .. } => false,
         }
 }
 
@@ -296,6 +298,7 @@ impl BoardCanvas {
         let mut shapes = Vec::new();
         let mut tiles = Vec::new();
         let mut goals = Vec::new();
+        let mut docs = Vec::new();
         for (id, to) in moved {
             let Some(n) = self.node(id) else { continue };
             let (x, y) = (js::round(to.x), js::round(to.y));
@@ -330,7 +333,8 @@ impl BoardCanvas {
                 NodeKind::Shape { .. } => shapes.push((id.clone(), Point { x, y })),
                 NodeKind::Tile { .. } => tiles.push((id.clone(), Point { x, y })),
                 NodeKind::Goal { .. } => goals.push((id.clone(), Point { x, y })),
-                NodeKind::Archive { .. } | NodeKind::Pad | NodeKind::Note { index: None } => {}
+                NodeKind::Doc { .. } => docs.push((id.clone(), Point { x, y })),
+                NodeKind::Rail { .. } | NodeKind::Archive { .. } | NodeKind::Pad | NodeKind::Note { index: None } => {}
             }
         }
         self.state.update(cx, |s, cx| {
@@ -346,6 +350,7 @@ impl BoardCanvas {
             for frame in frames {
                 s.save_section(frame, cx);
             }
+            s.move_docs(&docs, cx);
         });
         self.move_tiles(&tiles, cx);
         self.move_goals(&goals, cx);

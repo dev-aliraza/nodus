@@ -1,9 +1,9 @@
 //! What the server tells Claude Code: its instructions, and each tool's name,
 //! description and input schema, word for word as 0.9.4 has them, with keys
 //! in the same order (TOOL-019, Data & formats in spec 04), and the drawing
-//! tools added since (TOOL-101 to TOOL-113).
+//! tools added since (TOOL-101 to TOOL-115).
 
-use nodus_domain::{FolderColor, InkColor};
+use nodus_domain::{FolderColor, InkColor, LinkHead, LinkRoute, ShapeEdge, ShapeFill, ShapeKind, TextSize};
 use serde_json::{Value, json};
 
 use crate::drawing::DRAWN_KINDS;
@@ -16,11 +16,11 @@ pub const BOARD_SERVER: &str = "nodus";
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The server's instructions, sent with `initialize` (TOOL-017): 0.9.4's,
-/// and since then the shapes and links (TOOL-110), and looking at the board
-/// and drawing on it unasked (TOOL-114). Claude Code keeps only the first
+/// and since then the shapes and links (TOOL-110), looking at the board
+/// and drawing on it unasked (TOOL-114), and rails (RAIL-135). Claude Code keeps only the first
 /// 2,048 characters of them, so the chat's sentences come first
 /// (TOOLCHAT-004) and the whole stays under that.
-pub const INSTRUCTIONS: &str = "Nodus is the board of Claude Code sessions the user runs this session from. The user reads this session as a chat, which can show more than text. To show a chart, stats, a table or a text layout, call show_visual (or put the same JSON in a ```visual block in your reply). To ask the user questions, call ask (or use a ```questions block) instead of AskUserQuestion or prose, then end your turn: the answers arrive as their next message. For a mockup, a comparison or a small tool that needs HTML, call show_page, which puts a page beside your card; the nodus:views skill says how to write one. Prefer show_visual and ask, and don't repeat in words what they show. Besides the session cards, the board holds sticky notes and views. When the user asks you to put something on the board or make notes of it, use create_note; read their notes with list_notes, and write one unasked only when it would help them come back to something later. For a view, dashboard, table, chart or other custom UI on the board, use create_view, which hands the building to the view’s own Claude session; list_views, get_view and update_view find and change views. Pass another project to the note tools for its board; list_projects lists the projects. Add a project with create_project, and archive yourself with archive_self, when the user asks. The board also holds shapes (boxes, ellipses, diamonds, words) and links (arrows between cards, notes, views and shapes); list_board shows what is where, and what your card is linked to. look_at_board shows the board as a picture, with the pictures and ink sketches words can’t describe: look at it when the user points at something there. Draw with draw_on_board when asked, and on your own when a small sketch, picture or mark would say it better than words: keep it small and near your card. update_drawing and erase_from_board change and remove drawings; change the user’s only when they ask.";
+pub const INSTRUCTIONS: &str = "Nodus is the board of Claude Code sessions the user runs this session from. The user reads this session as a chat, which can show more than text. To show a chart, stats, a table or a text layout, call show_visual (or put the same JSON in a ```visual block in your reply). To ask the user questions, call ask (or use a ```questions block) instead of AskUserQuestion or prose, then end your turn: the answers arrive as their next message. For a mockup, a comparison or a small tool that needs HTML, call show_page, which puts a page beside your card; the nodus:views skill says how to write one. Prefer show_visual and ask, and don't repeat in words what they show. Besides the session cards, the board holds sticky notes and views. When the user asks you to put something on the board or make notes of it, use create_note; read their notes with list_notes, and write one unasked only when it would help them come back to something later. For a view, dashboard, table, chart or other custom UI on the board, use create_view, which hands the building to the view’s own Claude session; list_views, get_view and update_view find and change views. Pass another project to the note tools for its board; list_projects lists the projects. Add a project with create_project, and archive yourself with archive_self, when the user asks. The board also holds shapes (boxes, ellipses, diamonds, words) and links (arrows between cards, notes, views and shapes); list_board shows what is where, and what your card is linked to. look_at_board shows the board as a picture, with the pictures and ink sketches words can’t describe: look at it when the user points at something there. Draw with draw_on_board when asked, and on your own when a small sketch, picture or mark would say it better than words: keep it small and near your card. update_drawing and erase_from_board change and remove drawings; change the user’s only when they ask. Rails are work queues on the board: list_rails shows them and add_tickets puts work on one.";
 
 /// The `--mcp-config` for every claude process (TOOL-002). Claude Code expands
 /// the `${…}` from the environment `hookEnv` gives it, so the token never
@@ -47,6 +47,15 @@ pub const COMMON_TOOL_NAMES: [&str; 11] = [
     "erase_from_board",
 ];
 
+/// Every session's rail tools, after the drawing tools (RAIL-130).
+pub const RAIL_TOOL_NAMES: [&str; 2] = ["list_rails", "add_tickets"];
+
+/// A ticket's session's own tool, at the end of its list (RAIL-130).
+pub const TICKET_TOOL_NAMES: [&str; 1] = ["finish_ticket"];
+
+/// A rail's brain's own tools, at the end of its list (RAIL-130, RAIL-134).
+pub const BRAIN_TOOL_NAMES: [&str; 5] = ["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"];
+
 /// Every session's view tools.
 pub const VIEW_TOOL_NAMES: [&str; 4] = ["create_view", "update_view", "get_view", "list_views"];
 
@@ -65,7 +74,7 @@ pub const COORDINATOR_TOOL_NAMES: [&str; 2] = ["start_session", "message_session
 /// Allow rules that let a session use every board tool it has without asking
 /// (TOOL-003): `--allowedTools`, one argument each, in the order the tools
 /// are listed.
-pub const BOARD_TOOL_RULES: [&str; 24] = [
+pub const BOARD_TOOL_RULES: [&str; 32] = [
     "mcp__nodus__create_note",
     "mcp__nodus__update_note",
     "mcp__nodus__list_notes",
@@ -77,6 +86,8 @@ pub const BOARD_TOOL_RULES: [&str; 24] = [
     "mcp__nodus__draw_on_board",
     "mcp__nodus__update_drawing",
     "mcp__nodus__erase_from_board",
+    "mcp__nodus__list_rails",
+    "mcp__nodus__add_tickets",
     "mcp__nodus__create_view",
     "mcp__nodus__update_view",
     "mcp__nodus__get_view",
@@ -90,6 +101,12 @@ pub const BOARD_TOOL_RULES: [&str; 24] = [
     "mcp__nodus__goal_finish",
     "mcp__nodus__start_session",
     "mcp__nodus__message_session",
+    "mcp__nodus__finish_ticket",
+    "mcp__nodus__set_needs",
+    "mcp__nodus__split_ticket",
+    "mcp__nodus__let_through",
+    "mcp__nodus__set_pace",
+    "mcp__nodus__retry_ticket",
 ];
 
 fn color_property(description: &str) -> Value {
@@ -174,13 +191,28 @@ fn number_property(description: &str) -> Value {
     json!({ "type": "number", "description": description })
 }
 
+fn boolean_property(description: &str) -> Value {
+    json!({ "type": "boolean", "description": description })
+}
+
+/// One of a set of values, by name (TOOL-115).
+fn enum_property<T: Copy>(all: &[T], name: fn(T) -> &'static str, description: &str) -> Value {
+    let names: Vec<&str> = all.iter().map(|v| name(*v)).collect();
+    json!({ "type": "string", "enum": names, "description": description })
+}
+
 /// Where something is: the id of a card, note, view, shape, ink or frame
 /// from list_board, or "self", for draw_on_board's ink and look_at_board.
 const TARGET: &str = "the id of a card (its session id), note, view, shape, ink stroke or frame from list_board, a key from shapes, or \"self\" for this session’s card";
 
-/// Every session's drawing tools, added after 0.9.4 (TOOL-101 to TOOL-113).
+/// Every session's drawing tools, added after 0.9.4 (TOOL-101 to TOOL-115).
 fn drawing_tools() -> Vec<Value> {
     let kinds: Vec<&str> = DRAWN_KINDS.iter().map(|k| k.as_str()).collect();
+    let label_items = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" }, "at": { "type": "number" } },
+        "required": ["text"]
+    });
     let point = json!({
         "type": "array",
         "items": { "type": "number" },
@@ -216,7 +248,7 @@ fn drawing_tools() -> Vec<Value> {
         }),
         json!({
             "name": "draw_on_board",
-            "description": "Draws on the user’s Nodus board, as on a whiteboard: boxes, ellipses, diamonds, words and pictures; links, arrows between them and the cards, notes and views already there; and ink, marks over the board: a circle around something, a line under it, an arrow, a box, words, or a free pen stroke. Use it when the user asks for something drawn, laid out, linked or marked on the board, such as a diagram, a flow, or how pieces of work relate, and on your own when a small sketch, a picture you made (a screenshot, a rendered diagram or chart) or a mark on what you mean would help more than words; keep those small, near your card, and say what you drew. Give shapes’ x and y from the drawing’s own top left: the whole drawing goes in the nearest free spot beside this session’s card, unless at puts it somewhere. Shapes without x and y go in a row, left to right. Ink is placed in board coordinates, or on what it marks. Returns the new shapes’ ids by key (or by their place in shapes, from 0), the new links’ ids, the new ink’s ids, and the area the drawing took.",
+            "description": "Draws on the user’s Nodus board, as on a whiteboard: boxes, ellipses, diamonds, databases, inputs and outputs, hexagons, words and pictures; links, arrows between them and the cards, notes and views already there; and ink, marks over the board: a circle around something, a line under it, an arrow, a box, words, or a free pen stroke. Use it when the user asks for something drawn, laid out, linked or marked on the board, such as a diagram, a flow, or how pieces of work relate, and on your own when a small sketch, a picture you made (a screenshot, a rendered diagram or chart) or a mark on what you mean would help more than words; keep those small, near your card, and say what you drew. Give shapes’ x and y from the drawing’s own top left: the whole drawing goes in the nearest free spot beside this session’s card, unless at puts it somewhere. Shapes without x and y go in a row, left to right. Outlines can go unfilled, dashed or without an edge, with smaller or bigger words; links curve unless route says otherwise, and can be dashed, with a head at either end and several labels. Ink is placed in board coordinates, or on what it marks. Returns the new shapes’ ids by key (or by their place in shapes, from 0), the new links’ ids, the new ink’s ids, and the area the drawing took.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -227,14 +259,18 @@ fn drawing_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "key": { "type": "string", "description": "A name for the shape in this call, for links to point at it by. Its id comes back under it." },
-                                "kind": { "type": "string", "enum": kinds, "description": "rect, ellipse and diamond are outlines with words inside; text is words on their own; image is a picture from a file." },
+                                "kind": { "type": "string", "enum": kinds, "description": "rect, ellipse, diamond, cylinder (a database), parallelogram (an input or output) and hexagon are outlines with words inside; text is words on their own; image is a picture from a file." },
                                 "path": { "type": "string", "description": "An image’s file: the absolute path of a PNG, JPEG, GIF or WebP picture, at most 25 MB. It is copied onto the board." },
                                 "text": { "type": "string", "description": "The words in it." },
                                 "color": ink_color_property("Its colour. Defaults to graphite."),
+                                "fill": enum_property(ShapeFill::ALL, ShapeFill::as_str, "An outline’s fill: soft, a light tint of its colour, or none. Defaults to soft."),
+                                "edge": enum_property(ShapeEdge::ALL, ShapeEdge::as_str, "An outline’s edge: solid, dashed or none. Defaults to solid."),
+                                "text_size": enum_property(TextSize::ALL, TextSize::as_str, "How big its words are: s, m or l. Defaults to m."),
+                                "bold": boolean_property("Whether its words are bold. Defaults to true."),
                                 "x": number_property("Its left edge, from the drawing’s left. Give x and y, or neither to put it in the row."),
                                 "y": number_property("Its top edge, from the drawing’s top."),
-                                "w": number_property("Its width. Defaults to 180 for a rect or an ellipse, 160 for a diamond and 220 for text; an image keeps its proportions, at most 480 across by default."),
-                                "h": number_property("Its height. Defaults to 90 for a rect or an ellipse, 110 for a diamond and 44 for text.")
+                                "w": number_property("Its width. Defaults to 180 for a rect, an ellipse, a parallelogram or a hexagon, 160 for a diamond, 150 for a cylinder and 220 for text; an image keeps its proportions, at most 480 across by default."),
+                                "h": number_property("Its height. Defaults to 90 for a rect, an ellipse, a parallelogram or a hexagon, 110 for a diamond, 100 for a cylinder and 44 for text.")
                             },
                             "required": ["kind"]
                         }
@@ -248,7 +284,12 @@ fn drawing_tools() -> Vec<Value> {
                                 "from": { "type": "string", "description": format!("What the arrow starts at: a key from shapes, {end}.") },
                                 "to": { "type": "string", "description": "What the arrow points at, given the same way." },
                                 "label": { "type": "string", "description": "A few words on the arrow." },
-                                "color": ink_color_property("Its colour. Defaults to graphite.")
+                                "labels": { "type": "array", "items": label_items.clone(), "description": "More words along the arrow, after label: each its text and at, how far along it from from (0) to to (1); those without at are spread evenly. At most 12 in all." },
+                                "color": ink_color_property("Its colour. Defaults to graphite."),
+                                "route": enum_property(LinkRoute::ALL, LinkRoute::as_str, "How it runs: curved, elbow (straight runs at right angles) or straight. Defaults to curved."),
+                                "start": enum_property(LinkHead::ALL, LinkHead::as_str, "What’s drawn where it starts: none, arrow (a filled head), open (an open head), dot or bar. Defaults to none."),
+                                "end": enum_property(LinkHead::ALL, LinkHead::as_str, "What’s drawn where it ends, the same way. Defaults to arrow."),
+                                "dashed": boolean_property("A dashed line. Defaults to false.")
                             },
                             "required": ["from", "to"]
                         }
@@ -286,7 +327,7 @@ fn drawing_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_drawing",
-            "description": "Changes what is on the board: a shape’s place, size, words or colour, a link’s label, colour or ends, and where cards, notes and views are, which it only moves. Positions are board coordinates, as list_board gives them. Use it when the user asks for the board to be changed, rearranged or regrouped, or for something drawn on it to be fixed, and to fix what you drew; change the user’s own only when they ask. Ink isn’t changed: erase it and draw it again. Returns the ids it changed.",
+            "description": "Changes what is on the board: a shape’s place, size, words, colour, kind or style, a link’s labels, colour, ends, route, heads or line, and where cards, notes and views are, which it only moves. Positions are board coordinates, as list_board gives them. Use it when the user asks for the board to be changed, rearranged or regrouped, or for something drawn on it to be fixed, and to fix what you drew; change the user’s own only when they ask. Ink isn’t changed: erase it and draw it again. Returns the ids it changed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,7 +343,12 @@ fn drawing_tools() -> Vec<Value> {
                                 "w": number_property("A shape’s new width."),
                                 "h": number_property("A shape’s new height."),
                                 "text": { "type": "string", "description": "A shape’s new words." },
-                                "color": ink_color_property("A shape’s new colour.")
+                                "color": ink_color_property("A shape’s new colour."),
+                                "kind": enum_property(ShapeKind::BODIES, ShapeKind::as_str, "An outline’s new kind. Words on their own and pictures keep theirs."),
+                                "fill": enum_property(ShapeFill::ALL, ShapeFill::as_str, "An outline’s new fill."),
+                                "edge": enum_property(ShapeEdge::ALL, ShapeEdge::as_str, "An outline’s new edge."),
+                                "text_size": enum_property(TextSize::ALL, TextSize::as_str, "A shape’s new size of words."),
+                                "bold": boolean_property("Whether a shape’s words are bold.")
                             },
                             "required": ["id"]
                         }
@@ -314,10 +360,15 @@ fn drawing_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "A link’s id, from list_board or draw_on_board." },
-                                "label": { "type": "string", "description": "Its new words. An empty string takes them off." },
+                                "label": { "type": "string", "description": "Its first label’s new words, keeping any others. An empty string takes it off." },
+                                "labels": { "type": "array", "items": label_items, "description": "All its labels, replacing the ones it has, given as in draw_on_board, after label when that’s given too. An empty list takes them all off." },
                                 "color": ink_color_property("Its new colour."),
                                 "from": { "type": "string", "description": format!("What it starts at now: {end}.") },
-                                "to": { "type": "string", "description": "What it points at now, given the same way." }
+                                "to": { "type": "string", "description": "What it points at now, given the same way." },
+                                "route": enum_property(LinkRoute::ALL, LinkRoute::as_str, "How it runs now."),
+                                "start": enum_property(LinkHead::ALL, LinkHead::as_str, "What’s drawn where it starts now."),
+                                "end": enum_property(LinkHead::ALL, LinkHead::as_str, "What’s drawn where it ends now."),
+                                "dashed": boolean_property("Whether the line is dashed now.")
                             },
                             "required": ["id"]
                         }
@@ -666,20 +717,165 @@ fn coordinator_tools() -> Vec<Value> {
     ]
 }
 
+/// Every session's rail tools (RAIL-131, RAIL-132).
+fn rail_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_rails",
+            "description": "Lists the rails on this session’s Nodus board, with their tickets. A rail is a work queue: a fresh Claude Code session does each ticket on it, in its own worktree, and opens a pull request. A ticket waits for the tickets in its needs, and the rails' arrows send finished tickets on to the next rail.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "add_tickets",
+            "description": "Puts tickets on a rail on this session’s Nodus board. Each ticket is done in turn by a fresh Claude Code session in its own worktree, which opens a pull request, so each should be one pull request’s worth, with a brief that stands on its own. Use it when the user asks you to put work on a rail, such as the delivery slices of a plan. Say how to check each in done_when, and what it waits for in needs: tickets on the board (as T-41) or ones earlier in this call (by their key). Returns each ticket’s id and number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rail": { "type": "string", "description": "The rail’s id or name, from list_rails. Leave out when the board has one rail." },
+                    "tickets": {
+                        "type": "array",
+                        "description": "The tickets, in the order they should run. At most 50.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "A name for it in this call, for later tickets’ needs." },
+                                "title": { "type": "string", "description": "3 to 8 words that say what gets done." },
+                                "brief": { "type": "string", "description": "What to do and why, the files or areas involved, and what not to touch. The session that does it reads only this." },
+                                "done_when": { "type": "array", "items": { "type": "string" }, "description": "Checks the session can run or see for itself, such as a test that passes." },
+                                "needs": { "type": "array", "items": { "type": "string" }, "description": "What it waits for: tickets on the board, as T-41, or keys of earlier ones in this call." },
+                                "links": { "type": "array", "items": { "type": "string" }, "description": "Spec IDs and file paths it’s about." }
+                            },
+                            "required": ["title", "brief"]
+                        }
+                    }
+                },
+                "required": ["tickets"]
+            }
+        }),
+    ]
+}
+
+/// A ticket's session's own tool (RAIL-133).
+fn ticket_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "finish_ticket",
+        "description": "Reports on the ticket you're working on, at the end of your work: done (true when every \"done when\" check passes), a two- or three-sentence summary of what you did and checked, the pull request's URL, and how each check went. Call it once, last, then end your turn.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "done": { "type": "boolean", "description": "true when every \"done when\" check passes." },
+                "summary": { "type": "string", "description": "Two or three sentences on what you did and checked, or what’s in the way." },
+                "pull_requests": { "type": "array", "items": { "type": "string" }, "description": "The pull requests’ URLs." },
+                "checks": {
+                    "type": "array",
+                    "description": "How each \"done when\" check went.",
+                    "items": {
+                        "type": "object",
+                        "properties": { "check": { "type": "string" }, "passed": { "type": "boolean" } },
+                        "required": ["check", "passed"]
+                    }
+                }
+            },
+            "required": ["done", "summary"]
+        }
+    })]
+}
+
+/// A rail's brain's own tools (RAIL-134).
+fn brain_tools() -> Vec<Value> {
+    let ticket = json!({ "type": "string", "description": "A ticket on your rail, as T-41 or by its id." });
+    let tickets = json!({ "type": "array", "items": { "type": "string" }, "description": "Tickets on your rail, as T-41 or by their ids." });
+    vec![
+        json!({
+            "name": "set_needs",
+            "description": "Sets what a ticket on your rail waits for, so it doesn't change the same code as another at the same time, and lets it through once those are done. It replaces the needs you set for it before; the ones the user set stay. Say why in reason, in one line.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "needs": tickets,
+                    "reason": { "type": "string", "description": "Why it waits, in one line." }
+                },
+                "required": ["ticket", "needs", "reason"]
+            }
+        }),
+        json!({
+            "name": "split_ticket",
+            "description": "Splits a ticket on your rail that hasn't started into 2 to 8 parts that each make one pull request. The parts take its place, wait for what it waited for and for their own needs, and are let through; tickets that waited for it wait for every part. Returns each part's id and number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "into": {
+                        "type": "array",
+                        "description": "The parts, in the order they should run.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "A name for it in this call, for later parts' needs." },
+                                "title": { "type": "string", "description": "3 to 8 words that say what gets done." },
+                                "brief": { "type": "string", "description": "What to do and why, the files or areas involved, and what not to touch. The session that does it reads only this." },
+                                "done_when": { "type": "array", "items": { "type": "string" }, "description": "Checks the session can run or see for itself." },
+                                "needs": { "type": "array", "items": { "type": "string" }, "description": "Earlier parts it waits for, by key, or tickets on your rail, as T-41." }
+                            },
+                            "required": ["title", "brief"]
+                        }
+                    }
+                },
+                "required": ["ticket", "into"]
+            }
+        }),
+        json!({
+            "name": "let_through",
+            "description": "Lets tickets on your rail through as they are: each starts once what it waits for is done and the pace leaves room.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tickets": tickets },
+                "required": ["tickets"]
+            }
+        }),
+        json!({
+            "name": "set_pace",
+            "description": "Sets how many of your rail's tickets run at once, from 1 to 8: fewer when they touch the same areas, more when they're far apart.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pace": { "type": "integer", "minimum": 1, "maximum": 8 } },
+                "required": ["pace"]
+            }
+        }),
+        json!({
+            "name": "retry_ticket",
+            "description": "Gives a ticket on your rail that failed its first try a second one, in the same session, with your note on what to do differently. A ticket that has had two tries is the user's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ticket": ticket,
+                    "note": { "type": "string", "description": "What to do differently this time." }
+                },
+                "required": ["ticket", "note"]
+            }
+        }),
+    ]
+}
+
 /// The `tools/list` answers: an ordinary session's tools, an action run's,
-/// a goal's session's and the board coordinator's.
+/// a goal's session's, the board coordinator's, a ticket's session's and a
+/// rail's brain's.
 #[derive(Debug, Clone)]
 pub(crate) struct ToolLists {
     pub(crate) session: Value,
     pub(crate) run: Value,
     pub(crate) goal: Value,
     pub(crate) coordinator: Value,
+    pub(crate) ticket: Value,
+    pub(crate) brain: Value,
 }
 
 impl ToolLists {
     pub(crate) fn new() -> Self {
         let mut session = common_tools();
         session.extend(drawing_tools());
+        session.extend(rail_tools());
         session.extend(view_tools());
         session.extend(chat_tools());
         let mut run = session.clone();
@@ -688,11 +884,17 @@ impl ToolLists {
         goal.extend(goal_tools());
         let mut coordinator = run.clone();
         coordinator.extend(coordinator_tools());
+        let mut ticket = session.clone();
+        ticket.extend(ticket_tools());
+        let mut brain = session.clone();
+        brain.extend(brain_tools());
         Self {
             session: Value::Array(session),
             run: Value::Array(run),
             goal: Value::Array(goal),
             coordinator: Value::Array(coordinator),
+            ticket: Value::Array(ticket),
+            brain: Value::Array(brain),
         }
     }
 }

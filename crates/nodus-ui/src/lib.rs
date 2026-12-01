@@ -17,6 +17,7 @@ pub mod chat;
 mod codex_menu;
 mod provider_picker;
 pub mod components;
+pub mod doc_editor;
 pub mod feedback;
 pub mod format;
 pub mod git;

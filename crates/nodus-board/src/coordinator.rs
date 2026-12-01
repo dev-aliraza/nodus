@@ -96,7 +96,8 @@ pub fn coordinator_of(board: &BoardState) -> Option<&BoardCoordinator> {
     board.coordinators.values().next()
 }
 
-/// COORD-003: a card that reports to the coordinator `coordinator`.
+/// COORD-003: a card that reports to the coordinator `coordinator`. A
+/// session working for a rail doesn't (RAIL-141).
 pub fn is_member(node: &BoardNode, coordinator: &str) -> bool {
     node.session_id != coordinator
         && !node.archived
@@ -104,6 +105,7 @@ pub fn is_member(node: &BoardNode, coordinator: &str) -> bool {
         && !set(node.run_of.as_deref())
         && !set(node.view_of.as_deref())
         && !node.no_coordinator()
+        && node.rail().is_none()
 }
 
 /// The board's members, in board order.
@@ -124,7 +126,7 @@ pub fn time_label(ms: f64) -> String {
 }
 
 /// The local date, as days from the Common Era.
-fn local_day(ms: f64) -> i64 {
+pub(crate) fn local_day(ms: f64) -> i64 {
     Local
         .timestamp_millis_opt(ms as i64)
         .single()
@@ -406,18 +408,22 @@ impl Board {
 
     /// COORD-020: what a member's ended turn says: Claude's last words.
     pub fn turn_words(&self, session_id: &str) -> String {
-        let words = self
-            .store
+        match self.last_words(session_id) {
+            Some(words) => format!("ended its turn: {words}"),
+            None => "ended its turn".to_owned(),
+        }
+    }
+
+    /// Claude's last words in a session's transcript, trimmed and cut to
+    /// 600 units (COORD-020, RAIL-137).
+    pub fn last_words(&self, session_id: &str) -> Option<String> {
+        self.store
             .read(|state| state.project_id_for_session(session_id).map(str::to_owned))
             .and_then(|project_id| self.transcript_file(&project_id, session_id).ok())
             .and_then(|file| self.transcripts.read_session(session_id, &file).map(|f| f.meta))
             .and_then(|meta| meta.last_assistant_text)
             .map(|w| slice_utf16(trim(&w), 0, WORDS_MAX))
-            .filter(|w| !w.is_empty());
-        match words {
-            Some(words) => format!("ended its turn: {words}"),
-            None => "ended its turn".to_owned(),
-        }
+            .filter(|w| !w.is_empty())
     }
 
     /// COORD-021: the reports due now, each `(project, coordinator, text)`,
@@ -518,6 +524,10 @@ mod tests {
         let mut inside = node("m");
         inside.set_inside(true);
         assert!(is_member(&inside, "c"));
+        // RAIL-141
+        let mut rail = node("m");
+        rail.set_rail(Some("r"));
+        assert!(!is_member(&rail, "c"));
     }
 
     #[test]

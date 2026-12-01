@@ -1,0 +1,408 @@
+//! A ticket's tries, the board's side (RAIL-060…RAIL-069, RAIL-080…RAIL-084,
+//! RAIL-137): claimed before its session starts, started in a session of its
+//! own, its session waiting for the user, and its turn ending done or
+//! failed; and rails pausing at the usage limit and going on (RAIL-090…
+//! RAIL-093). The core decides when, as it steps the rails.
+
+use nodus_domain::js::{slice_utf16, trim};
+use nodus_domain::{
+    BoardRail, BoardTicket, CreateSessionOptions, PauseWhy, RailEventKind, RailPause, SessionCard, TicketReport,
+    TicketStatus, TicketWorktree, Worktree,
+};
+
+use nodus_store::BoardState;
+
+use super::order::{Tickets, WAITING_FOR_YOU};
+use super::text::{self, Checkout, TryFailure};
+use super::{Retry, diagram};
+use crate::board::Board;
+use crate::geometry::{GAP, Point, card_size, dock_rect, find_spot_beside};
+use crate::notes::obstacles;
+use crate::{BoardError, Launcher};
+
+/// RAIL-061, RAIL-068: what a ticket starts with: itself, its rail, its
+/// first prompt (with `checkout`'s sentences), and the spot beside its rail
+/// as it's drawn, clear of the rest, for a new session.
+fn ticket_start(
+    board: &BoardState,
+    ticket_id: &str,
+    checkout: Checkout<'_>,
+) -> Option<(BoardTicket, BoardRail, String, Point)> {
+    let ticket = board.tickets.get(ticket_id)?.clone();
+    let rail = board.rails.get(&ticket.rail)?.clone();
+    let earlier = text::earlier_rail(&ticket)
+        .and_then(|id| board.rails.get(id))
+        .map(|r| r.name.clone())
+        .or_else(|| ticket.copied_from.as_ref().and(ticket.source.title.clone()));
+    let needs: Vec<&BoardTicket> = ticket.needs.iter().filter_map(|n| board.tickets.get(n)).collect();
+    let prompt = text::first_prompt(&ticket, &rail, earlier.as_deref(), &needs, checkout);
+    let at = beside_rail(board, &rail);
+    Some((ticket, rail, prompt, at))
+}
+
+/// Where a rail's hidden session is put: beside the rail as it's drawn,
+/// clear of the rest (RAIL-060, RAIL-068, RAIL-121).
+pub(super) fn beside_rail(board: &BoardState, rail: &BoardRail) -> Point {
+    let tickets = Tickets::new(board.tickets.values());
+    let mut around = obstacles(board, None);
+    around.extend(super::rail_rects(board).into_iter().map(|(_, r)| r));
+    find_spot_beside(
+        diagram::drawn_rect(rail, &tickets),
+        card_size(None),
+        &around,
+        Some(dock_rect(board.archive)),
+        GAP,
+    )
+}
+
+impl Board {
+    /// RAIL-053, RAIL-060: a waiting ticket made `working`, with one more
+    /// try, before its session starts, so it never starts twice. Its last
+    /// report goes: a try is judged by its own (RAIL-064). None when it
+    /// isn't waiting any more.
+    pub fn claim_ticket(&self, project_id: &str, ticket_id: &str) -> Option<BoardTicket> {
+        let claimed = self.store.update(|state| {
+            let ticket = state.board_mut(project_id).tickets.get_mut(ticket_id)?;
+            if ticket.status != TicketStatus::Waiting {
+                return None;
+            }
+            ticket.status = TicketStatus::Working;
+            ticket.tries = (ticket.tries + 1).min(2);
+            ticket.report = None;
+            ticket.reason = None;
+            Some(ticket.clone())
+        });
+        if claimed.is_some() {
+            self.rails_changed(project_id);
+        }
+        claimed
+    }
+
+    /// RAIL-071: the worktree made for a ticket, which it keeps as it moves
+    /// on (RAIL-075).
+    pub fn set_ticket_worktree(&self, project_id: &str, ticket_id: &str, worktree: &TicketWorktree) {
+        self.store.update(|state| {
+            if let Some(ticket) = state.board_mut(project_id).tickets.get_mut(ticket_id) {
+                ticket.worktree = Some(worktree.clone());
+            }
+        });
+    }
+
+    /// RAIL-060, RAIL-061: a claimed ticket's own session, `session_id`, in
+    /// auto mode, named `T-41 <title>`, beside its rail though it isn't
+    /// drawn, in the ticket's worktree (whose branch started from `start`)
+    /// or the project's folder, on the ticket's first prompt. Its node says
+    /// it works for the rail on the ticket before its process starts. One
+    /// that can't start leaves the ticket needing the user.
+    pub async fn start_ticket(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        session_id: &str,
+        start: Option<&str>,
+        launcher: &dyn Launcher,
+    ) -> Result<SessionCard, BoardError> {
+        let found = self.read_board(project_id, |_, board| {
+            let ticket = board.tickets.get(ticket_id)?;
+            let checkout = match (&ticket.worktree, start) {
+                (Some(_), Some(start)) => Checkout::Worktree { start },
+                (Some(w), None) => Checkout::Worktree { start: &w.base },
+                (None, _) => Checkout::Folder,
+            };
+            ticket_start(board, ticket_id, checkout)
+        });
+        let Some((ticket, rail, prompt, at)) = found else {
+            return Err(BoardError::Invalid(super::TICKET_GONE.into()));
+        };
+        let opts = CreateSessionOptions {
+            x: at.x.round(),
+            y: at.y.round(),
+            name: Some(text::session_name(&ticket)),
+            initial_prompt: Some(prompt),
+            auto_mode: Some(true),
+            ..Default::default()
+        };
+        let worktree = ticket.worktree.as_ref().map(|w| Worktree {
+            path: w.path.clone(),
+            branch: w.branch.clone(),
+        });
+        let made = self
+            .create_session_as(project_id, session_id, &opts, None, launcher, &|board, node| {
+                node.set_rail(Some(&rail.id));
+                node.set_ticket(Some(ticket_id));
+                // RAIL-074, RAIL-075: in the ticket's worktree.
+                node.set_worktree(worktree.as_ref());
+                if let Some(t) = board.tickets.get_mut(ticket_id) {
+                    t.sessions.push(node.session_id.clone());
+                }
+            })
+            .await;
+        self.started(project_id, ticket_id, session_id, made)
+    }
+
+    /// RAIL-068: a claimed ticket on a `session` rail, in the rail's one
+    /// session, which takes its tickets in turn. While that session is on
+    /// the board, its node works on this ticket from now, and what to
+    /// deliver into it comes back for the core (16 QUEUE-013). Otherwise a
+    /// new one starts, kept in the rail's `sessionId`: in auto mode, named
+    /// after the rail, beside it though it isn't drawn, in the project's
+    /// folder (or the worktree SESS-217 gives it), on the ticket's prompt.
+    /// One that can't start leaves the ticket needing the user.
+    pub async fn start_in_one_session(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        launcher: &dyn Launcher,
+    ) -> Result<Option<Retry>, BoardError> {
+        let now_in = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let (_, rail, prompt, _) = ticket_start(board, ticket_id, Checkout::OneSession)?;
+            let session_id = rail.session_id.clone().filter(|s| {
+                board
+                    .nodes
+                    .get(s)
+                    .is_some_and(|n| !n.archived && n.rail().as_deref() == Some(rail.id.as_str()))
+            })?;
+            if let Some(node) = board.nodes.get_mut(&session_id) {
+                node.set_ticket(Some(ticket_id));
+            }
+            if let Some(t) = board.tickets.get_mut(ticket_id)
+                && t.latest_session() != Some(session_id.as_str())
+            {
+                t.sessions.push(session_id.clone());
+            }
+            Some(Retry { session_id, prompt })
+        });
+        if let Some(delivery) = now_in {
+            self.rails_changed(project_id);
+            return Ok(Some(delivery));
+        }
+        let found = self.read_board(project_id, |_, board| {
+            ticket_start(board, ticket_id, Checkout::OneSession)
+        });
+        let Some((_, rail, prompt, at)) = found else {
+            return Err(BoardError::Invalid(super::TICKET_GONE.into()));
+        };
+        let opts = CreateSessionOptions {
+            x: at.x.round(),
+            y: at.y.round(),
+            name: Some(slice_utf16(&rail.name, 0, BoardRail::NAME_MAX)),
+            initial_prompt: Some(prompt),
+            auto_mode: Some(true),
+            ..Default::default()
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let made = self
+            .create_session_as(project_id, &session_id, &opts, None, launcher, &|board, node| {
+                node.set_rail(Some(&rail.id));
+                node.set_ticket(Some(ticket_id));
+                if let Some(r) = board.rails.get_mut(&rail.id) {
+                    r.session_id = Some(node.session_id.clone());
+                }
+                if let Some(t) = board.tickets.get_mut(ticket_id) {
+                    t.sessions.push(node.session_id.clone());
+                }
+            })
+            .await;
+        self.started(project_id, ticket_id, &session_id, made).map(|_| None)
+    }
+
+    /// A ticket's new session made, or not: one that couldn't start is
+    /// taken off the ticket, which needs the user (RAIL-060).
+    fn started(
+        &self,
+        project_id: &str,
+        ticket_id: &str,
+        session_id: &str,
+        made: Result<SessionCard, BoardError>,
+    ) -> Result<SessionCard, BoardError> {
+        match made {
+            Ok(card) => {
+                self.rails_changed(project_id);
+                Ok(card)
+            }
+            Err(err) => {
+                // Its card was taken off again, and so it is from the ticket.
+                self.store.update(|state| {
+                    if let Some(t) = state.board_mut(project_id).tickets.get_mut(ticket_id) {
+                        t.sessions.retain(|s| s != session_id);
+                    }
+                });
+                self.ticket_needs_you(project_id, ticket_id, &format!("Couldn’t start its session: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// RAIL-082: a ticket needing the user, with why (up to 300 units). Its
+    /// rail's brain hears of it (RAIL-124).
+    pub fn ticket_needs_you(&self, project_id: &str, ticket_id: &str, reason: &str) {
+        self.needs_you_as(project_id, ticket_id, reason, RailEventKind::NeedsYou);
+    }
+
+    /// RAIL-126: a failed try on a rail with a brain: the ticket needs the
+    /// user with why, and the brain hears it failed a try, which it may
+    /// retry; or, after its second, that it needs the user.
+    pub fn ticket_try_failed(&self, project_id: &str, ticket_id: &str, reason: &str, retryable: bool) {
+        let kind = if retryable {
+            RailEventKind::Failed
+        } else {
+            RailEventKind::NeedsYou
+        };
+        self.needs_you_as(project_id, ticket_id, reason, kind);
+    }
+
+    fn needs_you_as(&self, project_id: &str, ticket_id: &str, reason: &str, kind: RailEventKind) {
+        let reason = slice_utf16(trim(reason), 0, BoardTicket::REASON_MAX);
+        let now = self.now();
+        let changed = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let Some(t) = board.tickets.get_mut(ticket_id) else {
+                return false;
+            };
+            t.status = TicketStatus::NeedsYou;
+            t.reason = Some(reason.clone());
+            let rail = t.rail.clone();
+            super::brain::heard(board, &rail, ticket_id, kind, &reason, now);
+            true
+        });
+        if changed {
+            self.rails_changed(project_id);
+        }
+    }
+
+    /// RAIL-062: a working ticket whose session waits for the user mid-turn
+    /// needs them; working again, it's `working` again.
+    pub fn ticket_session_waiting(&self, project_id: &str, ticket_id: &str, waiting: bool) {
+        let changed = self.store.update(|state| {
+            let Some(t) = state.board_mut(project_id).tickets.get_mut(ticket_id) else {
+                return false;
+            };
+            let waits = t.status == TicketStatus::NeedsYou && t.reason.as_deref() == Some(WAITING_FOR_YOU);
+            match (waiting, t.status) {
+                (true, TicketStatus::Working) => {
+                    t.status = TicketStatus::NeedsYou;
+                    t.reason = Some(WAITING_FOR_YOU.to_owned());
+                    true
+                }
+                (false, TicketStatus::NeedsYou) if waits => {
+                    t.status = TicketStatus::Working;
+                    t.reason = None;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if changed {
+            self.rails_changed(project_id);
+        }
+    }
+
+    /// RAIL-081: a ticket's first failed try gets one more, in the same
+    /// session: `working` on its second try, with no report yet. What to
+    /// deliver into its session; None when it has had both tries, or its
+    /// session isn't on the board.
+    pub fn retry_after_failure(&self, project_id: &str, ticket_id: &str, failure: &TryFailure) -> Option<Retry> {
+        let retry = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let ticket = board.tickets.get(ticket_id)?;
+            if ticket.tries >= 2 {
+                return None;
+            }
+            let session_id = ticket
+                .latest_session()
+                .filter(|s| board.nodes.get(*s).is_some_and(|n| !n.archived))?
+                .to_owned();
+            let prompt = text::retry_prompt(ticket, &failure.for_claude(), None);
+            let t = board.tickets.get_mut(ticket_id)?;
+            t.status = TicketStatus::Working;
+            t.tries = 2;
+            t.report = None;
+            t.reason = None;
+            Some(Retry { session_id, prompt })
+        });
+        if retry.is_some() {
+            self.rails_changed(project_id);
+        }
+        retry
+    }
+
+    /// RAIL-063, RAIL-133: what a ticket's session reported on it, kept
+    /// until its turn ends.
+    pub fn set_ticket_report(&self, project_id: &str, ticket_id: &str, report: TicketReport) -> bool {
+        let set = self.store.update(|state| {
+            let Some(t) = state.board_mut(project_id).tickets.get_mut(ticket_id) else {
+                return false;
+            };
+            t.report = Some(report);
+            true
+        });
+        if set {
+            self.rails_changed(project_id);
+        }
+        set
+    }
+
+    /// RAIL-064, RAIL-065, RAIL-066: a ticket done as its session's turn
+    /// ends; a fresh session's process is stopped, a rail's one session
+    /// goes on.
+    pub fn ticket_finished(&self, project_id: &str, ticket_id: &str) -> Result<BoardTicket, BoardError> {
+        self.finish(project_id, ticket_id, false)
+    }
+
+    /// RAIL-090, RAIL-092: a board's rails paused at the usage limit until
+    /// `until` (ms). A rail the user paused stays theirs, and one paused at
+    /// the limit already only goes on later, never sooner.
+    pub fn pause_at_limit(&self, project_id: &str, until: f64) {
+        let changed = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let mut changed = false;
+            for rail in board.rails.values_mut() {
+                let later = match &rail.paused {
+                    None => until,
+                    Some(RailPause {
+                        why: PauseWhy::Limit,
+                        until: was,
+                    }) => was.map_or(until, |was| was.max(until)),
+                    Some(_) => continue,
+                };
+                let pause = Some(RailPause {
+                    why: PauseWhy::Limit,
+                    until: Some(later),
+                });
+                if rail.paused != pause {
+                    rail.paused = pause;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            self.rails_changed(project_id);
+        }
+    }
+
+    /// RAIL-093: a board's rails paused at the usage limit go on: those whose
+    /// `until` has come by `now`, or every one with none (`Go on now`).
+    /// Their ids.
+    pub fn lift_limit(&self, project_id: &str, now: Option<f64>) -> Vec<String> {
+        let lifted: Vec<String> = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let mut lifted = Vec::new();
+            for rail in board.rails.values_mut() {
+                let Some(pause) = rail.paused.as_ref().filter(|p| p.why == PauseWhy::Limit) else {
+                    continue;
+                };
+                if now.is_none_or(|now| pause.until.is_none_or(|until| until <= now)) {
+                    rail.paused = None;
+                    lifted.push(rail.id.clone());
+                }
+            }
+            lifted
+        });
+        if !lifted.is_empty() {
+            self.rails_changed(project_id);
+        }
+        lifted
+    }
+}

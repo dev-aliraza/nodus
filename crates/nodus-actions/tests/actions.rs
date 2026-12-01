@@ -361,4 +361,70 @@ echo '{"name":"Check","icon":"test-tube","prompt":"Run tests.","when":"every day
         .unwrap_err();
         assert_eq!(err.to_string(), "Drafting the button took too long");
     }
+
+    #[tokio::test]
+    async fn ticket_011_drafts_a_ticket_as_an_action_is_drafted() {
+        let dir = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let answer = r#"echo '{"type":"result","is_error":false,"result":"","structured_output":{"title":"Add a CSV export","brief":"Add it to the orders page.","doneWhen":["the export test passes"],"links":["src/export.rs"]}}'"#;
+        let claude = claude(dir.path(), answer);
+        let draft = nodus_actions::draft_ticket_with(
+            &LocalRunner,
+            Some(claude.into()),
+            env(dir.path()),
+            repo.path(),
+            "Code",
+            Some("Write it with tests."),
+            "  add a csv export  ",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            draft,
+            nodus_actions::TicketDraft {
+                title: "Add a CSV export".into(),
+                brief: "Add it to the orders page.".into(),
+                done_when: vec!["the export test passes".into()],
+                links: vec!["src/export.rs".into()],
+            }
+        );
+        let args = std::fs::read_to_string(dir.path().join("log.args")).unwrap();
+        let args: Vec<&str> = args.trim_end_matches('\0').split('\0').collect();
+        assert_eq!(
+            args,
+            nodus_actions::ticket_draft_args("Code", "add a csv export", Some("Write it with tests."))
+        );
+        let cwd = std::fs::read_to_string(dir.path().join("log.cwd")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(cwd.trim()).unwrap(),
+            std::fs::canonicalize(repo.path()).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("log.stdin")).unwrap(),
+            "closed\n"
+        );
+        // An empty sentence never reaches Claude.
+        let err = nodus_actions::draft_ticket_with(&LocalRunner, None, env(dir.path()), repo.path(), "Code", None, " ")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Say what needs doing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticket_011_stops_a_tickets_draft_after_two_minutes() {
+        let dir = TempDir::new().unwrap();
+        let claude = claude(dir.path(), "sleep 30");
+        let err = nodus_actions::draft_ticket_with(
+            &LocalRunner,
+            Some(claude.into()),
+            env(dir.path()),
+            dir.path(),
+            "Code",
+            None,
+            "x",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Drafting the ticket took too long");
+    }
 }

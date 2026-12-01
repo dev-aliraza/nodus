@@ -89,6 +89,11 @@ pub(crate) enum Gesture {
         start: GPoint<Pixels>,
         click_count: usize,
     },
+    /// The press that opened the ring, still down (RING-004).
+    Ring,
+    /// Held still in the ring's middle: the board listens until it's let go
+    /// (RING-010).
+    Talk,
     /// The marquee, from a flow point to the pointer.
     Marquee {
         from: Point,
@@ -109,6 +114,29 @@ pub(crate) enum Gesture {
         edges: super::cards::present::ResizeEdges,
         start: GPoint<Pixels>,
         rect: Rect,
+    },
+    /// A rail's bottom-right corner pressed: it's resized from `rect` as
+    /// the pointer moves from `start`, its top-left kept (RAIL-028).
+    RailResize {
+        id: String,
+        start: GPoint<Pixels>,
+        rect: Rect,
+    },
+    /// A ticket's chip pressed: past 4px it's lifted (TICKET-026), else it's
+    /// a click (TICKET-021). `grab` is where it was pressed, from the chip's
+    /// top-left, in board units; `lift` is off on a read-only board.
+    TicketPress {
+        ticket: String,
+        start: GPoint<Pixels>,
+        grab: Point,
+        lift: bool,
+    },
+    /// A ticket's chip lifted, following the pointer (TICKET-026).
+    TicketDrag {
+        ticket: String,
+        start: GPoint<Pixels>,
+        grab: Point,
+        pointer: GPoint<Pixels>,
     },
 }
 
@@ -202,8 +230,6 @@ pub struct BoardCanvas {
     pub(crate) gesture: Gesture,
     pub(crate) space: bool,
     pub(crate) pointer: Option<GPoint<Pixels>>,
-    /// The loupe's lens and its key (LOUPE).
-    pub(crate) loupe: super::loupe::Loupe,
     /// The post-marquee selection rectangle (`nodesSelectionActive`).
     pub(crate) selection_rect: bool,
     pub(crate) title_pressed: Rc<Cell<bool>>,
@@ -217,6 +243,11 @@ pub struct BoardCanvas {
     pub(crate) last_archive_pos: Option<Point>,
     pub(crate) section_drag: Option<SectionDrag>,
     pub(crate) held: HashMap<String, Rect>,
+    /// Shapes held at the height their words need while they're written in
+    /// (SHAPE-050), apart from ones held by a resize.
+    pub(crate) fitting: HashSet<String>,
+    /// BOARD-190: the guides what's dragged snapped to, in board units.
+    pub(crate) guides: Vec<(Point, Point)>,
     pub(crate) raised: HashSet<String>,
     pub(crate) glides: HashMap<String, Glide>,
     /// What just happened that motion marks: arrivals, Claude drawing, runs
@@ -251,6 +282,8 @@ pub struct BoardCanvas {
     pub(crate) new_session: Option<(Point, bool)>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
+    /// Rails' fields, cards and dialogs (spec 23).
+    pub(crate) rails: super::rails::RailsUi,
 
     /// The card a search jump flashes, since when (BOARD-036).
     pub(crate) flash: Option<(String, Instant)>,
@@ -342,7 +375,6 @@ impl BoardCanvas {
             gesture: Gesture::Idle,
             space: false,
             pointer: None,
-            loupe: super::loupe::Loupe::new(cx),
             selection_rect: false,
             title_pressed: Rc::new(Cell::new(false)),
             chat_pressed: Rc::new(Cell::new(false)),
@@ -353,6 +385,8 @@ impl BoardCanvas {
             last_archive_pos: None,
             section_drag: None,
             held: HashMap::new(),
+            fitting: HashSet::new(),
+            guides: Vec::new(),
             raised: HashSet::new(),
             glides: HashMap::new(),
             moments: super::moments::Moments::default(),
@@ -373,6 +407,7 @@ impl BoardCanvas {
             goal_dialog: None,
             new_session: None,
             coordinator_dialog: false,
+            rails: super::rails::RailsUi::default(),
             flash: None,
             flash_timer: None,
             toast: None,
@@ -459,12 +494,13 @@ impl BoardCanvas {
             self.board = snapshot.map(|mut b| {
                 // ACT-032: runs aren't on the board, but for a scheduled
                 // action's, which comes out beside its tile (SCHED-026); nor
-                // are the sessions inside the coordinator (COORD-004).
+                // are the sessions inside the coordinator (COORD-004) or
+                // working for a rail (RAIL-140).
                 let tiles: Vec<String> = b.tiles.iter().map(|t| t.id.clone()).collect();
                 b.cards.retain(|c| {
                     c.node.view_of.is_none()
                         && c.node.run_of.as_ref().is_none_or(|r| tiles.contains(r))
-                        && !c.node.inside()
+                        && !c.node.off_board()
                 });
                 b
             });
@@ -491,8 +527,14 @@ impl BoardCanvas {
             // SPLIT-022: the board pans to the card the keyboard was in, so to it last.
             closed.sort_by_key(|id| self.last_focused.as_ref() == Some(id));
             for id in closed {
-                self.expand_after_modal(&id, cx);
+                if crate::terminal::panes::pane_doc(&id).is_some() {
+                    self.open_after_pane(&id, cx);
+                } else {
+                    self.expand_after_modal(&id, cx);
+                }
             }
+            // DOC-035: a doc in a pane is drawn compact on the board.
+            self.rebuild(cx);
         }
         self.last_focused = focused;
         cx.notify();
@@ -609,6 +651,7 @@ impl BoardCanvas {
             flights: &mut self.flights,
             now,
             draft_id: &self.draft_id,
+            in_window: &self.last_in_modal,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {
@@ -622,6 +665,20 @@ impl BoardCanvas {
         let nodes = &self.nodes;
         let rect_of = |id: &str| nodes.iter().find(|n| n.id == id).map(FlowNode::rect);
         self.moments.observe(&board, Instant::now(), now_ms, still, &rect_of);
+        // RAIL-110: tickets that left a rail along an arrow ride it.
+        let is_rail = |id: Option<&str>| id.is_some_and(|id| board.rails.iter().any(|r| r.id == id));
+        let lengths: HashMap<String, f64> = board
+            .links
+            .iter()
+            .filter(|l| is_rail(l.from.node.as_deref()) && is_rail(l.to.node.as_deref()))
+            .filter_map(|l| {
+                let line = self.link_line(l)?;
+                let len: f64 = line.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+                Some((l.id.clone(), len))
+            })
+            .collect();
+        self.moments
+            .observe_transits(&board, Instant::now(), still, &|id| lengths.get(id).copied());
         self.sync_selection(cx);
         self.flight_timer = scene::next_landing(&self.flights).map(|until| {
             let wait = (until - now).max(0.0) + 20.0;
@@ -713,6 +770,19 @@ impl BoardCanvas {
     }
 
     /// `screenToFlowPosition`.
+    /// A node's box in the window as it's placed now (the test driver's
+    /// `node`): x, y, w, h in points, and its z as drawn.
+    pub fn node_on_screen(&self, id: &str) -> Option<(f64, f64, f64, f64, i32)> {
+        let n = self.node(id)?;
+        let (x, y) = viewport::to_screen(self.viewport, n.position.x, n.position.y);
+        let (ox, oy) = (
+            f64::from(f32::from(self.bounds.origin.x)),
+            f64::from(f32::from(self.bounds.origin.y)),
+        );
+        let zoom = self.viewport.zoom;
+        Some((ox + x, oy + y, n.size.w * zoom, n.size.h * zoom, n.z_drawn()))
+    }
+
     pub(crate) fn to_flow(&self, p: GPoint<Pixels>) -> Point {
         let (x, y) = self.local(p);
         let (fx, fy) = viewport::to_flow(self.viewport, x, y);
@@ -767,19 +837,6 @@ impl BoardCanvas {
             flight: VpFlight::wheel(from, to),
             start: now,
             duration: Duration::from_millis(90),
-        });
-        self.move_started(cx);
-        cx.notify();
-    }
-
-    /// LOUPE-007: zooms to `zoom` about the canvas point (`px`, `py`), which
-    /// stays where it is the whole way.
-    pub(crate) fn fly_about(&mut self, px: f64, py: f64, zoom: f64, duration_ms: u64, cx: &mut Context<'_, Self>) {
-        self.stop_following(cx);
-        self.anim = Some(ViewportAnim {
-            flight: VpFlight::about(self.viewport, zoom, px, py),
-            start: Instant::now(),
-            duration: crate::theme::motion::duration(cx, Duration::from_millis(duration_ms)),
         });
         self.move_started(cx);
         cx.notify();
@@ -900,8 +957,8 @@ impl BoardCanvas {
         self.fly_to(to, duration_ms, cx);
     }
 
-    /// `fitActive` (BOARD-032): the active cards, free notes, views and the
-    /// sections holding cards; or with none, the archive and room right of it.
+    /// `fitActive` (BOARD-032): the active cards, free notes, views, docs and
+    /// the sections holding cards; or with none, the archive and room right of it.
     pub fn fit_active(&mut self, duration_ms: f64, cx: &mut Context<'_, Self>) {
         let Some(board) = &self.board else { return };
         let mut ids: Vec<String> = board
@@ -916,7 +973,8 @@ impl BoardCanvas {
             .filter(|n| n.session_id.is_none())
             .map(|n| n.id.clone())
             .collect();
-        let views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        let mut views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        views.extend(board.docs.iter().map(|d| d.id.clone()));
         if !ids.is_empty() || !notes.is_empty() || !views.is_empty() {
             let frames = layout::section_views(&board.sections, &board.cards)
                 .into_iter()
@@ -1130,6 +1188,7 @@ impl BoardCanvas {
             || self.goal_dialog.is_some()
             || self.new_session.is_some()
             || self.coordinator_dialog
+            || self.rails.dialog_open()
             || self.search_open
             // ACT-053: the actions rail's dialog, menu or delete confirmation.
             || crate::actions::overlay_open(cx)

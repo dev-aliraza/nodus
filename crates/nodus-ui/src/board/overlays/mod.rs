@@ -1,15 +1,18 @@
 //! The board's overlays (spec 11): the ink layer and its dock, the prompt
-//! bar with the selection bar and toast stacked above it, asking Claude on
-//! the spot (the dock's bubble and mic), ⌘K search and the merge dialog. The canvas holds their state in [`Overlays`] and draws them
-//! from its render; the board's side of what they do is in `board/bar.rs`.
+//! bar with the selection bar and toast stacked above it, the ring a long
+//! press opens and speaking to Claude on the spot from it, ⌘K search and
+//! the merge dialog. The canvas holds their state in [`Overlays`] and draws
+//! them from its render; the board's side of what they do is in
+//! `board/bar.rs`.
 
 pub mod bar;
-pub mod bubble;
 pub mod icons;
 pub mod ink;
 pub mod merge;
+pub mod ring;
 pub mod search;
 pub mod selection;
+pub mod spot;
 
 use std::time::Duration;
 
@@ -31,15 +34,12 @@ pub const INK_Z_BELOW: i32 = super::scene::RAISED_Z;
 pub struct Overlays {
     pub(crate) ink: ink::Ink,
     pub(crate) bar: bar::Bar,
-    pub(crate) bubble: Option<bubble::Bubble>,
-    /// The bubble last closed or sent, fading from its spot (MOTION-011).
-    pub(crate) bubble_leaving: Option<crate::components::presence::Leaving<bubble::BubbleLook>>,
-    /// How many bubbles this mount has opened.
-    pub(crate) bubble_key: usize,
-    /// What was sent from the board, while Claude decides where it goes.
-    pub(crate) asking: Vec<bubble::Asking>,
+    /// The ring a long press opened, or the press that may open it (RING).
+    pub(crate) ring: ring::RingState,
+    /// What was said on the board, while Claude decides where it goes.
+    pub(crate) asking: Vec<spot::Asking>,
     pub(crate) asking_key: usize,
-    /// The mic tool's mic, once used, and the spot it's listening for.
+    /// The board's mic, once used, and the spot it's listening for.
     pub(crate) voice: Option<gpui::Entity<crate::voice::Mic>>,
     pub(crate) voice_at: Option<nodus_board::geometry::Point>,
     pub(crate) search: search::Search,

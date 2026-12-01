@@ -146,6 +146,13 @@ impl BoardCanvas {
                 }),
                 in_archive || self.read_only(),
             ),
+            disabled(
+                // RAIL-011: a new rail, its top-left at p.
+                item(&me, "New rail here", Icon::TrainTrack, move |c, cx| {
+                    c.new_rail(Some(p), cx);
+                }),
+                in_archive || self.read_only(),
+            ),
             MenuItem::Separator,
             item(
                 &me,
@@ -199,6 +206,15 @@ impl BoardCanvas {
             NodeKind::Shape { index } => self.shape_menu(&board.shapes[*index], &me),
             NodeKind::Tile { index } => self.tile_menu(&board.tiles[*index], &me),
             NodeKind::Goal { index } => self.goal_menu(&board.goals[*index], &me),
+            NodeKind::Doc { index } => self.doc_menu(&board.docs[*index], &board.project.repo_path, &me),
+            // RAIL-030: a rail's menu; a read-only board's has none.
+            NodeKind::Rail { index } => {
+                let items = self.rail_menu(&board.rails[*index], &me);
+                if items.is_empty() {
+                    return;
+                }
+                items
+            }
             NodeKind::Archive { .. } => return,
         };
         self.open_menu(at, items, cx);
@@ -268,9 +284,7 @@ impl BoardCanvas {
 
     /// LINK-022: a right-click on a link: its menu. False when none is there.
     pub(crate) fn link_menu(&mut self, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) -> bool {
-        let p = self.to_flow(at);
-        let tol = super::shapes::LINK_HIT_PX / self.viewport.zoom;
-        let Some(id) = self.link_at(p, tol) else {
+        let Some(id) = self.link_at(self.to_flow(at)) else {
             return false;
         };
         self.overlays.ink.link = Some(id.clone());
@@ -568,6 +582,66 @@ impl BoardCanvas {
                 c.remove_section(&remove, cx);
             }),
         ]
+    }
+
+    /// DOC-025: a doc's menu: `Open`, `Open in the session window`, then
+    /// where its file is, then taking it off; its Claude comes with Part 3.
+    /// Remove acts on the selected docs when this one is among them. A
+    /// read-only board's has `Open` and `Copy path` only.
+    fn doc_menu(&self, doc: &nodus_domain::BoardDoc, folder: &str, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        let open_id = doc.id.clone();
+        let open = item(me, "Open", Icon::FileText, move |c, cx| c.open_doc(&open_id, cx)).hint(keys("↩"));
+        let window_id = doc.id.clone();
+        let in_window = item(me, "Open in the session window", Icon::Maximize2, move |c, cx| {
+            c.doc_to_window(&window_id, cx);
+        });
+        let copy = doc.path.clone();
+        let copy_path = MenuItem::Item {
+            label: "Copy path".into(),
+            icon: None,
+            hint: None,
+            danger: false,
+            disabled: false,
+            on_select: Rc::new(move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))),
+        };
+        if self.read_only() {
+            return vec![open, copy_path];
+        }
+        let file = std::path::Path::new(folder).join(&doc.path);
+        // Off while the file isn't there (DOC-056).
+        let there = file.is_file();
+        let reveal = MenuItem::Item {
+            label: if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in Explorer"
+            }
+            .into(),
+            icon: Some(Icon::FolderOpen),
+            hint: None,
+            danger: false,
+            disabled: !there,
+            on_select: Rc::new(move |_, _| nodus_platform::shell::show_item_in_folder(&file)),
+        };
+        let sel = self.selected_docs();
+        let ids = if sel.contains(&doc.id) && sel.len() > 1 {
+            sel
+        } else {
+            vec![doc.id.clone()]
+        };
+        [open, in_window, MenuItem::Separator, reveal, copy_path]
+            .into_iter()
+            .chain(self.thing_items(&doc.id, me))
+            .chain([
+                MenuItem::Separator,
+                item(me, "Remove from board", Icon::Trash2, move |c, cx| {
+                    let ids = ids.clone();
+                    c.state.update(cx, |s, cx| s.remove_docs(ids, cx));
+                })
+                .hint(keys("⌫"))
+                .danger(),
+            ])
+            .collect()
     }
 
     /// The note menu: acts on the selected notes when this one is among them.

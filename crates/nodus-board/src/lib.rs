@@ -19,16 +19,19 @@ pub mod cards;
 pub mod compose;
 pub mod coordinator;
 mod create;
+pub mod docs;
 pub mod drawing;
 pub mod frames;
 pub mod geometry;
 pub mod goals;
+pub mod guides;
 mod handlers;
 pub mod ink;
 pub mod ink_draw;
 pub mod merge;
 pub mod notes;
 pub mod pictures;
+pub mod rails;
 pub mod routes;
 mod runs;
 pub mod shapes;
@@ -141,4 +144,7 @@ pub enum BoardError {
     /// What the user asked for can't be done; the text says why (spec 21).
     #[error("{0}")]
     Invalid(String),
+    /// A doc couldn't be put up or changed (spec 24).
+    #[error(transparent)]
+    Doc(#[from] docs::DocError),
 }

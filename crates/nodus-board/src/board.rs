@@ -277,6 +277,9 @@ impl Board {
                 tiles: board.tiles.values().cloned().collect(),
                 goals: board.goals.values().cloned().collect(),
                 coordinator: board.coordinators.values().next().cloned(),
+                rails: sorted(board.rails.values(), |r| r.created_at),
+                tickets: sorted(board.tickets.values(), |t| t.created_at),
+                docs: sorted(board.docs.values(), |d| d.created_at),
                 viewport: board.viewport,
                 offline: false,
             };

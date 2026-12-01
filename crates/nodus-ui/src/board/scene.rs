@@ -8,7 +8,9 @@
 use std::collections::{HashMap, HashSet};
 
 use nodus_board::geometry::{CARD_H, NOTE_H, NOTE_W, Point, Size, note_pad_rect, note_size, view_size};
-use nodus_domain::{BoardSnapshot, Rect, SessionStatus};
+use nodus_board::rails::diagram;
+use nodus_board::rails::order::Tickets;
+use nodus_domain::{BoardRail, BoardSnapshot, Rect, SessionStatus};
 
 use super::layout::{
     ARCHIVE_ID, NOTEPAD_ID, STACK_DEPTH, card_size, is_expanded, pad_sheet_spot, section_status, section_views,
@@ -63,6 +65,15 @@ pub enum NodeKind {
     },
     /// Index into the board's goals (GOAL-030).
     Goal {
+        index: usize,
+    },
+    /// Index into the board's docs (DOC-020).
+    Doc {
+        index: usize,
+    },
+    /// Index into the board's rails (RAIL-020): an area under the cards,
+    /// drawn as tall as its diagram needs (RAIL-029).
+    Rail {
         index: usize,
     },
 }
@@ -124,6 +135,13 @@ impl FlowNode {
             _ => None,
         }
     }
+
+    pub fn rail_index(&self) -> Option<usize> {
+        match self.kind {
+            NodeKind::Rail { index } => Some(index),
+            _ => None,
+        }
+    }
 }
 
 /// The archive stack as laid out for one build.
@@ -175,6 +193,8 @@ pub struct BuildInput<'a> {
     /// Milliseconds, on the canvas's monotonic clock.
     pub now: f64,
     pub draft_id: &'a str,
+    /// What the session window shows: a doc there is drawn compact (DOC-035).
+    pub in_window: &'a [String],
 }
 
 /// `buildNodes` (BOARD-007): archive, pad, sections, cards, views, shapes
@@ -190,6 +210,7 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         flights,
         now,
         draft_id,
+        in_window,
     } = input;
     let prev_by_id: HashMap<&str, &FlowNode> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
     let archived_count = board.cards.iter().filter(|c| c.node.archived).count();
@@ -264,7 +285,8 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
                 .iter()
                 .filter(|v| inside(super::layout::rect_at(Point { x: v.x, y: v.y }, view_size(v))))
                 .count()
-            + board.shapes.iter().filter(|s| inside(s.rect())).count();
+            + board.shapes.iter().filter(|s| inside(s.rect())).count()
+            + board.docs.iter().filter(|d| inside(d.rect())).count();
         out.push(FlowNode {
             kind: NodeKind::Section { index, count, status },
             position: match (live, p) {
@@ -290,6 +312,40 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             dragging: dragging_of(&id),
             clip: None,
             id,
+        });
+    }
+
+    // RAIL-020, RAIL-029: rails, areas over the frames and under the cards,
+    // each as tall as its diagram needs at the width it's drawn (live while
+    // it's resized, RAIL-028).
+    let tickets = Tickets::new(&board.tickets);
+    for (index, rail) in board.rails.iter().enumerate() {
+        let p = prev_by_id.get(rail.id.as_str());
+        let live = held.get(&rail.id);
+        let held_here = p.is_some_and(|p| p.dragging || busy.contains(&rail.id));
+        let shown = live.map(|r| BoardRail {
+            w: r.w,
+            h: r.h,
+            ..rail.clone()
+        });
+        let shown = shown.as_ref().unwrap_or(rail);
+        let h = diagram::drawn_height(shown, &diagram::layout(shown, &tickets));
+        out.push(FlowNode {
+            id: rail.id.clone(),
+            kind: NodeKind::Rail { index },
+            position: match (live, p) {
+                (Some(r), _) => Point { x: r.x, y: r.y },
+                (None, Some(p)) if held_here => p.position,
+                _ => Point { x: rail.x, y: rail.y },
+            },
+            size: Size { w: shown.w, h },
+            hidden: false,
+            z: -1,
+            draggable: true,
+            selectable: false,
+            selected: false,
+            dragging: dragging_of(&rail.id),
+            clip: None,
         });
     }
 
@@ -514,6 +570,40 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             clip: None,
         });
     }
+    // DOC-020: doc cards, with cards, notes and views at z 0. DOC-030,
+    // DOC-031: an open one is its open size and stacks above compact cards
+    // (XCARD-032), unless it's in the session window (DOC-035).
+    for (index, doc) in board.docs.iter().enumerate() {
+        let p = prev_by_id.get(doc.id.as_str());
+        let live = held.get(&doc.id);
+        let held_here = p.is_some_and(|p| p.dragging || busy.contains(&doc.id));
+        let open = doc.is_open() && !in_window.contains(&crate::terminal::panes::doc_pane(&doc.id));
+        let (w, h) = if open {
+            doc.open_size()
+        } else {
+            (nodus_domain::BoardDoc::W, nodus_domain::BoardDoc::H)
+        };
+        out.push(FlowNode {
+            id: doc.id.clone(),
+            kind: NodeKind::Doc { index },
+            position: match (live, p) {
+                (Some(r), _) if open => Point { x: r.x, y: r.y },
+                (_, Some(p)) if held_here => p.position,
+                _ => Point { x: doc.x, y: doc.y },
+            },
+            size: match live {
+                Some(r) if open => Size { w: r.w, h: r.h },
+                _ => Size { w, h },
+            },
+            hidden: false,
+            z: i32::from(open),
+            draggable: true,
+            selectable: true,
+            selected: selected_of(&doc.id),
+            dragging: dragging_of(&doc.id),
+            clip: None,
+        });
+    }
     // SHAPE-001: shapes, oldest first, over the views and under the notes;
     // stickers with the notes, so one stuck on a card shows over it.
     for (index, shape) in board.shapes.iter().enumerate() {
@@ -674,6 +764,9 @@ mod tests {
             tiles: vec![],
             goals: vec![],
             coordinator: None,
+            rails: vec![],
+            tickets: vec![],
+            docs: vec![],
             viewport: None,
             offline: false,
         }
@@ -710,6 +803,7 @@ mod tests {
             flights,
             now,
             draft_id: "draft",
+            in_window: &[],
         })
     }
 
@@ -738,6 +832,104 @@ mod tests {
         assert_eq!(get(&nodes, NOTEPAD_ID).position, Point { x: 0.0, y: 386.0 });
         assert_eq!(get(&nodes, "draft").position, Point { x: 64.0, y: 438.0 });
         assert_eq!(get(&nodes, "s").z, -2);
+    }
+
+    #[test]
+    fn doc_020_doc_023_a_doc_is_a_thing_on_the_board_at_z_0() {
+        let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
+        b.docs.push(nodus_domain::BoardDoc {
+            id: "d".into(),
+            path: "docs/intent.md".into(),
+            x: 900.0,
+            y: 40.0,
+            expanded: None,
+            w: None,
+            h: None,
+            session_id: None,
+            from: None,
+            created_at: 1.0,
+            extra: Map::new(),
+        });
+        let stack = closed_stack(&b);
+        let nodes = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        let d = get(&nodes, "d");
+        assert_eq!(d.kind, NodeKind::Doc { index: 0 });
+        assert_eq!(d.position, Point { x: 900.0, y: 40.0 });
+        assert_eq!(d.size, Size { w: 214.0, h: 160.0 });
+        assert_eq!(d.z, 0);
+        assert!(d.draggable && d.selectable);
+        // Frames and groups take it, and links hold it (DOC-023).
+        assert!(crate::board::frames::groupable(d));
+        assert!(crate::board::shapes::attachable(d));
+    }
+
+    #[test]
+    fn doc_030_doc_035_an_open_doc_is_its_open_size_above_cards_unless_in_a_pane() {
+        let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
+        b.docs.push(nodus_domain::BoardDoc {
+            id: "d".into(),
+            path: "docs/intent.md".into(),
+            x: 900.0,
+            y: 40.0,
+            expanded: Some(true),
+            w: None,
+            h: None,
+            session_id: None,
+            from: None,
+            created_at: 1.0,
+            extra: Map::new(),
+        });
+        let stack = closed_stack(&b);
+        let nodes = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        let d = get(&nodes, "d");
+        assert_eq!(
+            (d.position, d.size),
+            (Point { x: 900.0, y: 40.0 }, Size { w: 620.0, h: 560.0 })
+        );
+        assert_eq!(d.z, 1, "above compact cards (XCARD-032)");
+        // Resized (DOC-031), and while it's being resized.
+        b.docs[0].w = Some(700.0);
+        let nodes = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        assert_eq!(get(&nodes, "d").size, Size { w: 700.0, h: 560.0 });
+        let held = HashMap::from([(
+            "d".to_owned(),
+            Rect {
+                x: 880.0,
+                y: 40.0,
+                w: 720.0,
+                h: 500.0,
+            },
+        )]);
+        let nodes = build_nodes(BuildInput {
+            board: &b,
+            prev: &[],
+            busy: &HashSet::new(),
+            archive_busy: false,
+            held: &held,
+            stack: &stack,
+            flights: &mut HashMap::new(),
+            now: 0.0,
+            draft_id: "draft",
+            in_window: &[],
+        });
+        let d = get(&nodes, "d");
+        assert_eq!((d.position.x, d.size.w, d.size.h), (880.0, 720.0, 500.0));
+        // In a pane of the session window, its card is compact.
+        let in_window = ["s1".to_owned(), "doc:d".to_owned()];
+        let nodes = build_nodes(BuildInput {
+            board: &b,
+            prev: &[],
+            busy: &HashSet::new(),
+            archive_busy: false,
+            held: &HashMap::new(),
+            stack: &stack,
+            flights: &mut HashMap::new(),
+            now: 0.0,
+            draft_id: "draft",
+            in_window: &in_window,
+        });
+        let d = get(&nodes, "d");
+        assert_eq!((d.size, d.z), (Size { w: 214.0, h: 160.0 }, 0));
     }
 
     #[test]

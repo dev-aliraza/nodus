@@ -205,6 +205,7 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 - **BOARD-049** A click on the empty pane closes the context menu (and deselects everything per Canvas mechanics).
 - **BOARD-186** A press stays a click while the pointer stays within 4px (screen, Euclidean) of where it went down: past that a press on a node drags it and one on the pane draws a marquee. A mouse or trackpad click often moves the pointer a point or two, and React Flow's 1px drag threshold with `nodeClickDistance = 0` dropped those clicks or made them tiny drags (feedback #15, added after 1.0.32).
 - **BOARD-187** Selection follows the press, not the click: a left press on an unselected selectable node selects it at once (its group too, GROUP-010; added to the selection with multi-select held), and a left press on the empty pane deselects everything at once. What waits for the click: deselecting a selected node with multi-select held, and opening a card (BOARD-043). A press on a selected node changes nothing, so a drag moves the whole selection (added after 1.0.32).
+- **BOARD-190** Nodes being dragged snap to what's near them and show what they lined up with (added after 1.0.37). The box round what's dragged snaps across to the nearest left, middle or right, and down to the nearest top, middle or bottom, of the nodes in view that aren't dragged (frames, the archive and the note pad aside), within 6 screen px each way; dragging the archive, the note pad or a frame doesn't snap. Each line it snapped to is drawn while it holds, 1px of the accent, from the top (or left) of everything on it to the bottom (or right), 10 units past each end (`nodus_board::guides`). The lines go when the drag ends.
 
 ### Pointer: drag and drop
 
@@ -328,10 +329,10 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 - **BOARD-141** The confirm dialog focuses its confirm button when it opens, so Enter (or Space) confirms; Escape, a pointer-down on the backdrop or `Cancel` resolve false.
 - **BOARD-142** "Overlay open" (which blocks board shortcuts and menu commands) = a context menu, confirm, merge dialog, actions-rail dialog/menu, New view dialog, or ⌘K search is up.
 - **BOARD-143** The selection bar shows while at least one card is selected and the merge dialog is closed; counts/disabled rules and actions per § UI details › Selection bar wiring.
-- **BOARD-144** The New view dialog (04) opens from the pane menu with a point (the view is centred there) or from the title bar's `New` menu with none (centred in view); it closes via its own close.
+- **BOARD-144** The New view dialog (04) opens from the pane menu with a point (the view is centred there) or from the title bar's New grid with none (centred in view); it closes via its own close.
 - **BOARD-145** ⌘K search (11) receives the non-terminal cards (active and archived) and a query that persists between openings; `onStart(ids)` closes search and starts a merge with the query as focus.
-- **BOARD-146** The empty-board hint shows while the board has no active cards (terminals count as active).
-- **BOARD-147** The title bar shows the board's `New` menu (see UI details); its `New session` creates a session at the default spot, and on a server's board it adds projects from that server (08 UI-329). Changed after 1.0.25: it was two split buttons, `New Automation` and `New Session`. Changed after 1.0.27: a server's board gained `Add from GitHub on <server>…`.
+- **BOARD-146** The empty-board hint shows while the board has no active cards (terminals count as active) and no rails or tickets (23 RAIL-147).
+- **BOARD-147** The title bar shows the board's `New session` split button (see UI details): one click creates a session at the default spot, as ⌘N does, and its chevron drops the New grid of everything else the board can make, which on a server's board also adds projects from that server (08 UI-329). Changed after 1.0.25: it was two split buttons, `New Automation` and `New Session`. Changed after 1.0.27: a server's board gained `Add from GitHub on <server>…`. Changed after 1.0.39: it was a menu button, `New`, whose menu listed `New session` first and the rest as rows.
 
 ### Board actions exposed to nodes (10/04 call these)
 
@@ -510,7 +511,18 @@ Toast strings (verbatim; `<m>` = the error's message, or `String(err)` for non-E
 
 ### Title-bar actions (component chrome: 08)
 
-One menu button (08 UI-339) in the title bar's action slot, so the board has a single primary action: `New` with a `Plus` icon (15px, stroke 2.2). Its menu has `New session` (`Plus`, hint `⌘N` / `Ctrl+N`), `New terminal` (`SquareTerminal`, hint `⌘T` / `Ctrl+T`) and `New view…` (`LayoutDashboard`, no hint), then a separator, `New automation…` (`Clock`, 20 SCHED-045), `New goal…` (`Target`, 21 GOAL-014) and `New coordinator…` (`Network`, hint `Beta`; `Open coordinator` on a board that has one, 22 COORD-010; neither on a server's or read-only board). On a board in the app (not a server's), a separator and `Own worktree per session` follow, a checkbox for the project (`Square` when off, `SquareCheck` when on; off by default) that toggles its `worktrees` (03 SESS-217). On a server's board, while its server is connected, a separator and `Add from GitHub on <server>…` (`FolderPlus`) follow instead, opening that server's Add from GitHub dialog (08 UI-329, 18 SRV-120), as the grid's New Project menu does (08 UI-308).
+One split button (08 UI-172…UI-176) in the title bar's action slot, so the board has a single primary action: `New session` with a `Plus` icon (15px, stroke 2.2), tooltip `New session (⌘N)` (`Ctrl+N` off a Mac). Its main part creates a session at the default spot. Its chevron, tooltip `More to add`, drops the New grid: tiles two to a line (08 UI-341) in three groups split by separators, with no headings, each tile its icon, its name and one line saying what it makes:
+
+| Group | Tile | Icon | Line | Does |
+| --- | --- | --- | --- | --- |
+| Sessions | `Terminal`, hint `⌘T` / `Ctrl+T` | `SquareTerminal` | `A shell in the project folder` | a terminal at the default spot |
+| Sessions | `Coordinator…`, hint `Beta`; `Open coordinator` on a board that has one | `Network` | `Runs other sessions for you` | 22 COORD-010 |
+| Work | `Rail` | `TrainTrack` | `A work queue that runs tickets` | 23 RAIL-010 |
+| Work | `Goal…` | `Target` | `Works until a number is met` | 21 GOAL-014 |
+| Watch | `View…` | `LayoutDashboard` | `A live dashboard Claude builds` | the New view dialog (BOARD-144) |
+| Watch | `Automation…` | `Clock` | `Runs a prompt on a schedule` | 20 SCHED-045 |
+
+A server's board has no `Rail` and no coordinator tile, and a read-only board has no `New session` at all (18 SRV-028). The arrow keys move between the tiles and Return picks one; Escape closes the grid (08 UI-342, UI-160). On a board in the app (not a server's), a separator and `Own worktree per session` follow the tiles as an ordinary row, a checkbox for the project (`Square` when off, `SquareCheck` when on; off by default) that toggles its `worktrees` (03 SESS-217). On a server's board, while its server is connected, a separator and `Add from GitHub on <server>…` (`FolderPlus`) follow instead, opening that server's Add from GitHub dialog (08 UI-329, 18 SRV-120), as the grid's New Project menu does (08 UI-308). Changed after 1.0.39: this was a menu button, `New` (08 UI-339), whose menu had `New session`, `New terminal`, `New view…`, then `New automation…`, `New goal…`, `New rail` and the coordinator's item as rows.
 
 ### Selection bar wiring (content and look: 11)
 
@@ -839,6 +851,7 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-050 Any drag start closes the context menu and cancels a pending title-click open.
 - [x] BOARD-186 A press stays a click within 4px; past it, a drag or a marquee (feedback #15)
 - [x] BOARD-187 A press selects an unselected node (or clears on the pane) at once; deselect and open wait for the click (feedback #15)
+- [x] BOARD-190 A drag snaps to the edges and middles of the nodes in view within 6px and draws the lines it snapped to (feedback #25)
 - [x] BOARD-051 Dragging the archive: marks the archive busy and the board `is-moving-archive` (card, note and pad glides off)…
 - [x] BOARD-052 Dropping the archive saves the archive rect `{x: round(x), y: round(y), w, h}` (stored w/h unchanged) to the store…
 - [x] BOARD-053 Dragging a section by its header marks it and its members busy, sets `is-moving-section` (card glides off), and…
@@ -934,8 +947,8 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-143 The selection bar shows while at least one card is selected and the merge dialog is closed; counts/disabled rules…
 - [x] BOARD-144 The New view dialog (04) opens from the pane menu with a point (the view is centred there) or from the title-bar…
 - [x] BOARD-145 ⌘K search (11) receives the non-terminal cards (active and archived) and a query that persists between openings…
-- [x] BOARD-146 The empty-board hint shows while the board has no active cards (terminals count as active).
-- [x] BOARD-147 The title bar shows the board's `New` menu (see UI details); its `New session` creates a session at the default spot, and on a server's board it adds projects from that server.
+- [x] BOARD-146 The empty-board hint shows while the board has no active cards (terminals count as active) and no rails or tickets (23 RAIL-147).
+- [x] BOARD-147 The title bar shows the board's `New session` split button (see UI details): one click creates a session at the default spot, its chevron drops the New grid, and on a server's board it adds projects from that server.
 - [x] BOARD-148 Only one thing is renamed or written in at a time: a single "renaming" id is shared by cards, sections, notes and…
 - [x] BOARD-149 `rename(sessionId, title)` saves the card's custom title (empty clears the override) via `patchCards`.
 - [x] BOARD-150 `expand(ids, expanded)` affects only active cards among the ids whose expanded state differs (none → nothing)…

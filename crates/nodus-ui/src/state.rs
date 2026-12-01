@@ -112,6 +112,8 @@ pub struct AppState {
 
     /// The open board; boards load once the board track's API is in.
     pub board: Option<BoardSnapshot>,
+    /// Its doc cards' files as the core last read them (spec 24).
+    pub docs: crate::board::docs::DocFiles,
     pub board_loading: bool,
     pub diff_open: bool,
     /// The session whose files the Changes window lists (CARD-060, GIT-057);
@@ -184,6 +186,7 @@ impl AppState {
             server_updates: std::collections::HashMap::new(),
             server_dialog: None,
             board: None,
+            docs: Default::default(),
             board_loading: false,
             diff_open: false,
             diff_session: None,
@@ -270,6 +273,13 @@ impl AppState {
                 self.server_updates.insert(server_id, status);
                 cx.notify();
             }
+            // DOC-053: a doc's file changed on disk.
+            Event::DocFile {
+                project_id,
+                doc_id,
+                file,
+                by,
+            } => self.doc_file_changed(&project_id, doc_id, file, by, cx),
             Event::Menu(command) => self.on_menu(command, cx),
             Event::OpenCard(request) => self.show_card(request, cx),
             Event::RunFinished(run) => cx.emit(StateEvent::RunFinished(run)),

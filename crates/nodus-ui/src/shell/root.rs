@@ -72,7 +72,7 @@ impl Shell {
                     }
                     // The board lets go of Space (React Flow's key state).
                     if let Some(board) = this.board.clone() {
-                        board.update(cx, |b, _| b.release_keys());
+                        board.update(cx, BoardCanvas::release_keys);
                     }
                 }
             }),
@@ -254,7 +254,7 @@ impl Render for Shell {
         let pinned = self.state.read(cx).pin_rail();
         let actions = match route {
             Route::Projects => vec![new_project_button(&self.state, &self.menus, window, cx)],
-            // BOARD-147: the board's `New` menu; none on a read-only board
+            // BOARD-147: the board's `New session`; none on a read-only board
             // (SRV-028).
             Route::Board(_) => self
                 .board
@@ -322,11 +322,17 @@ impl Render for Shell {
             .text_size(TEXT_MD)
             .line_height(px(18.2))
             .text_color(t.text_primary)
-            // UI-160: Escape closes a menu and goes no further.
+            // UI-160: Escape closes a menu and goes no further; UI-342: the
+            // arrow keys and Return go to one with tiles.
             .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 if menus_open && e.keystroke.key == "escape" {
                     cx.stop_propagation();
                     this.menus.update(cx, |m, cx| m.close(window, cx));
+                } else if menus_open
+                    && !e.keystroke.modifiers.modified()
+                    && MenuLayer::take_key(&this.menus, &e.keystroke.key, window, cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(Self::on_key_down))

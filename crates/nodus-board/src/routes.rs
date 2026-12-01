@@ -1,9 +1,10 @@
-//! Where a link runs (spec 14, LINK-001): straight runs at right angles
-//! with rounded bends, from the side of what holds one end to the facing
-//! side of what holds the other. The window draws links along it, and so
-//! does a session's picture of the board.
+//! Where a link runs (spec 14, LINK-001): curved as lineage edges are, in
+//! straight runs at right angles with rounded bends, or straight, from the
+//! side of what holds one end to the facing side of what holds the other.
+//! The window draws links along it, and so does a session's picture of the
+//! board.
 
-use nodus_domain::Rect;
+use nodus_domain::{LinkRoute, Rect};
 
 use crate::geometry::Point;
 
@@ -24,6 +25,8 @@ pub const BEND: f64 = 10.0;
 const SHARED: f64 = 16.0;
 /// How many pieces a bend is drawn in.
 const BEND_STEPS: usize = 8;
+/// How many pieces a curve is drawn in.
+const CURVE_STEPS: usize = 32;
 
 fn centre(r: Rect) -> Point {
     Point {
@@ -208,9 +211,146 @@ pub fn rounded(corners: &[Point], radius: f64) -> Vec<Point> {
     out
 }
 
-/// Where a link runs, as a line to draw (LINK-001).
+/// Where a link runs at right angles, as a line to draw (LINK-001).
 pub fn route(from: End, to: End) -> Vec<Point> {
     rounded(&corners(from, to), BEND)
+}
+
+/// Where a link runs the way it's set to, as a line to draw (LINK-001).
+pub fn route_as(how: LinkRoute, from: End, to: End) -> Vec<Point> {
+    match how {
+        LinkRoute::Curved => curve(from, to),
+        LinkRoute::Elbow => route(from, to),
+        LinkRoute::Straight => straight(from, to),
+    }
+}
+
+/// Which side of a box a link leaves from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Side {
+    pub const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+
+    /// The way out of the box from this side.
+    pub fn normal(self) -> (f64, f64) {
+        match self {
+            Self::Left => (-1.0, 0.0),
+            Self::Right => (1.0, 0.0),
+            Self::Top => (0.0, -1.0),
+            Self::Bottom => (0.0, 1.0),
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// The middle of this side of a box.
+    pub fn middle(self, r: Rect) -> Point {
+        match self {
+            Self::Left => pt(r.x, r.y + r.h / 2.0),
+            Self::Right => pt(r.x + r.w, r.y + r.h / 2.0),
+            Self::Top => pt(r.x + r.w / 2.0, r.y),
+            Self::Bottom => pt(r.x + r.w / 2.0, r.y + r.h),
+        }
+    }
+}
+
+/// The side of a box facing a point, by the box's own proportions, as
+/// lineage edges pick theirs (BOARD-029).
+pub fn facing(r: Rect, to: Point) -> Side {
+    let c = centre(r);
+    let (dx, dy) = (to.x - c.x, to.y - c.y);
+    if dx.abs() / r.w.max(1e-6) > dy.abs() / r.h.max(1e-6) {
+        if dx > 0.0 { Side::Right } else { Side::Left }
+    } else if dy > 0.0 {
+        Side::Bottom
+    } else {
+        Side::Top
+    }
+}
+
+/// How far a curve's control point sits out from its end, React Flow's
+/// `getBezierPath` with curvature 0.25 (BOARD-030).
+fn control(side: Side, p: Point, other: Point) -> Point {
+    let (nx, ny) = side.normal();
+    let ahead = (other.x - p.x) * nx + (other.y - p.y) * ny;
+    let out = if ahead >= 0.0 {
+        0.5 * ahead
+    } else {
+        0.25 * 25.0 * (-ahead).sqrt()
+    };
+    pt(p.x + nx * out, p.y + ny * out)
+}
+
+/// Where each end of a link sits, and the side it leaves from.
+fn ends(from: End, to: End) -> Option<((Point, Side), (Point, Side))> {
+    Some(match (from, to) {
+        (End::Node(a), End::Node(b)) => {
+            let (sa, sb) = (facing(a, centre(b)), facing(b, centre(a)));
+            ((sa.middle(a), sa), (sb.middle(b), sb))
+        }
+        (End::Node(a), End::Point(p)) => {
+            let sa = facing(a, p);
+            ((sa.middle(a), sa), (p, sa.opposite()))
+        }
+        (End::Point(p), End::Node(b)) => {
+            let sb = facing(b, p);
+            ((p, sb.opposite()), (sb.middle(b), sb))
+        }
+        (End::Point(_), End::Point(_)) => return None,
+    })
+}
+
+/// A curve from the facing side of one end to the facing side of the
+/// other, as lineage edges run (BOARD-029, BOARD-030).
+pub fn curve(from: End, to: End) -> Vec<Point> {
+    let Some(((s, ss), (t, ts))) = ends(from, to) else {
+        return straight(from, to);
+    };
+    let (c1, c2) = (control(ss, s, t), control(ts, t, s));
+    (0..=CURVE_STEPS)
+        .map(|i| {
+            let u = i as f64 / CURVE_STEPS as f64;
+            let v = 1.0 - u;
+            let (a, b, c, d) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u);
+            pt(
+                a * s.x + b * c1.x + c * c2.x + d * t.x,
+                a * s.y + b * c1.y + c * c2.y + d * t.y,
+            )
+        })
+        .collect()
+}
+
+/// A straight line from the edge of one end to the edge of the other,
+/// aimed at each other's middles.
+pub fn straight(from: End, to: End) -> Vec<Point> {
+    let middle = |e: End| match e {
+        End::Node(r) => centre(r),
+        End::Point(p) => p,
+    };
+    let (a, b) = (middle(from), middle(to));
+    let edge = |e: End, toward: Point| match e {
+        End::Node(r) => edge_toward(r, toward),
+        End::Point(p) => p,
+    };
+    vec![edge(from, b), edge(to, a)]
+}
+
+/// The line the other way round, for drawing what's at its start.
+pub fn reversed(line: &[Point]) -> Vec<Point> {
+    line.iter().rev().copied().collect()
 }
 
 /// The first `t` (0…1) of a line's length, and the point it ends at.
@@ -252,6 +392,32 @@ fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
     (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy)
 }
 
+/// How far along a line (0…1 of its length) its point nearest `p` is.
+pub fn nearest(line: &[Point], p: Point) -> f64 {
+    let total: f64 = line.windows(2).map(|w| len(w[0], w[1])).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let (mut best, mut best_d, mut walked) = (0.0, f64::INFINITY, 0.0);
+    for w in line.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let l = len(a, b);
+        let k = if l > 0.0 {
+            (((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (l * l)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = pt(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k);
+        let d = len(q, p);
+        if d < best_d {
+            best_d = d;
+            best = (walked + l * k) / total;
+        }
+        walked += l;
+    }
+    best
+}
+
 /// How far a point is from a line.
 pub fn distance(line: &[Point], p: Point) -> f64 {
     match line {
@@ -287,6 +453,63 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn curves_from_facing_sides_as_lineage_edges_do() {
+        let a = rect(0.0, 0.0, 180.0, 96.0);
+        let b = rect(400.0, 0.0, 180.0, 96.0);
+        let line = curve(End::Node(a), End::Node(b));
+        assert_eq!(line.len(), CURVE_STEPS + 1);
+        assert_eq!(line[0], pt(180.0, 48.0));
+        assert_eq!(line[CURVE_STEPS], pt(400.0, 48.0));
+        // In a row, the curve is a straight run.
+        assert!(line.iter().all(|p| (p.y - 48.0).abs() < 1e-9));
+        // Further down than across, by their proportions: out of the bottom
+        // and into the top, bending on the way.
+        let c = rect(400.0, 300.0, 180.0, 96.0);
+        let line = curve(End::Node(a), End::Node(c));
+        assert_eq!(line[0], pt(90.0, 96.0));
+        assert_eq!(line[CURVE_STEPS], pt(490.0, 300.0));
+        let mid = at(&line, 0.5);
+        assert!(mid.x > 90.0 && mid.x < 490.0 && mid.y > 96.0 && mid.y < 300.0);
+        // Its head points down into the top.
+        let [tip, l, r] = head(&line, 10.0);
+        assert_eq!(tip, pt(490.0, 300.0));
+        assert!(l.y < 300.0 && r.y < 300.0);
+    }
+
+    #[test]
+    fn curves_out_to_a_loose_end() {
+        let a = rect(0.0, 0.0, 180.0, 96.0);
+        let line = curve(End::Node(a), End::Point(pt(400.0, 200.0)));
+        assert_eq!(line[0], pt(180.0, 48.0));
+        assert_eq!(*line.last().unwrap(), pt(400.0, 200.0));
+        assert_eq!(curve(End::Point(pt(0.0, 0.0)), End::Point(pt(5.0, 5.0))).len(), 2);
+    }
+
+    #[test]
+    fn runs_straight_between_edges_toward_middles() {
+        let a = rect(0.0, 0.0, 100.0, 100.0);
+        let b = rect(300.0, 300.0, 100.0, 100.0);
+        assert_eq!(
+            straight(End::Node(a), End::Node(b)),
+            vec![pt(100.0, 100.0), pt(300.0, 300.0)]
+        );
+        assert_eq!(
+            route_as(LinkRoute::Elbow, End::Node(a), End::Node(b)),
+            route(End::Node(a), End::Node(b))
+        );
+        assert_eq!(facing(a, pt(50.0, -10.0)), Side::Top);
+        assert_eq!(Side::Left.middle(a), pt(0.0, 50.0));
+    }
+
+    #[test]
+    fn finds_how_far_along_a_point_is() {
+        let line = vec![pt(0.0, 0.0), pt(100.0, 0.0), pt(100.0, 100.0)];
+        assert_eq!(nearest(&line, pt(50.0, 10.0)), 0.25);
+        assert_eq!(nearest(&line, pt(130.0, 50.0)), 0.75);
+        assert_eq!(nearest(&line, pt(-20.0, 0.0)), 0.0);
     }
 
     #[test]

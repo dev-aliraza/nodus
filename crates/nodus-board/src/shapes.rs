@@ -7,13 +7,14 @@
 //! and saves it (`Store::update` does).
 
 use nodus_domain::js;
-use nodus_domain::{BoardLink, BoardShape, LinkEnd, Rect, ShapeKind};
+use nodus_domain::{BoardLink, BoardShape, LinkEnd, LinkLabel, LinkStyle, Rect, ShapeKind};
 use nodus_store::BoardState;
 use serde_json::Map;
 
 use crate::cards::set;
 use crate::geometry::{GAP, Point, Size, card_size, dock_rect, find_free_spot, find_spot_beside, note_size, view_size};
 use crate::notes::{obstacles, rightmost_card};
+use crate::routes::{self, Side};
 
 /// The smallest and largest a shape is, in board units.
 pub const SHAPE_MIN: f64 = 16.0;
@@ -24,6 +25,10 @@ pub const SHAPE_CORNER: f64 = 6.0;
 pub const SHAPE_MAX_TEXT: usize = 2000;
 /// How much text a link's label keeps.
 pub const LINK_MAX_LABEL: usize = 200;
+/// How many labels a link keeps.
+pub const LINK_MAX_LABELS: usize = 12;
+/// How near a label comes to a link's ends, as a share of its length.
+pub const LABEL_END_ROOM: f64 = 0.05;
 /// How many shapes and links a board keeps.
 pub const MAX_SHAPES: usize = 2000;
 pub const MAX_LINKS: usize = 2000;
@@ -79,6 +84,7 @@ pub fn clean_shape(shape: &BoardShape) -> Option<BoardShape> {
         image,
         by: shape.by.clone(),
         created_at: shape.created_at,
+        style: shape.style.normalized(),
         extra: Map::new(),
     })
 }
@@ -108,25 +114,49 @@ pub fn clean_link(link: &BoardLink) -> Option<BoardLink> {
     if from.node.is_some() && from.node == to.node {
         return None;
     }
-    Some(BoardLink {
+    let labels = link
+        .labels()
+        .into_iter()
+        .filter(|l| l.at.is_finite())
+        .map(|l| LinkLabel {
+            text: js::slice_utf16(js::trim(&l.text), 0, LINK_MAX_LABEL),
+            at: (js::round(l.at * 1000.0) / 1000.0).clamp(LABEL_END_ROOM, 1.0 - LABEL_END_ROOM),
+        })
+        .filter(|l| !l.text.is_empty())
+        .take(LINK_MAX_LABELS)
+        .collect();
+    let bare = BoardLink {
         id: link.id.clone(),
         from,
         to,
         color: link.color,
-        label: js::slice_utf16(js::trim(&link.label), 0, LINK_MAX_LABEL),
+        label: String::new(),
         by: link.by.clone(),
+        transfer: link.transfer,
         created_at: link.created_at,
+        style: LinkStyle {
+            route: link.style.route.filter(|r| *r != nodus_domain::LinkRoute::Curved),
+            start_head: link.style.start_head.filter(|h| *h != nodus_domain::LinkHead::None),
+            end_head: link.style.end_head.filter(|h| *h != nodus_domain::LinkHead::Arrow),
+            dashed: link.style.dashed,
+            label_at: None,
+            more_labels: Vec::new(),
+        },
         extra: Map::new(),
-    })
+    };
+    Some(bare.with_labels(labels))
 }
 
 /// Whether something with this id is on the board, archived cards included
-/// (their links wait for them to come back).
+/// (their links wait for them to come back). Rails hold links too
+/// (RAIL-020), and docs (DOC-023).
 pub fn holds(board: &BoardState, id: &str) -> bool {
     board.nodes.contains_key(id)
         || board.notes.contains_key(id)
         || board.views.contains_key(id)
         || board.shapes.contains_key(id)
+        || board.rails.contains_key(id)
+        || board.docs.contains_key(id)
 }
 
 /// Whether both of a link's ends are there to hold it.
@@ -136,7 +166,8 @@ pub fn ends_held(board: &BoardState, link: &BoardLink) -> bool {
         .all(|end| end.node.as_deref().is_none_or(|id| holds(board, id)))
 }
 
-/// Drops the links whose ends lost what held them.
+/// Drops the links whose ends lost what held them, and keeps the rest's
+/// transfers right (RAIL-101).
 pub fn prune_links(board: &mut BoardState) {
     let gone: Vec<String> = board
         .links
@@ -147,6 +178,7 @@ pub fn prune_links(board: &mut BoardState) {
     for id in gone {
         board.links.shift_remove(&id);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 /// Keeps these shapes, new or changed: each is cleaned, and one already on
@@ -184,7 +216,8 @@ pub fn remove_shapes(board: &mut BoardState, ids: &[String]) {
 }
 
 /// Keeps these links, new or changed. One whose ends aren't on the board is
-/// left out.
+/// left out. A link from a rail to a rail keeps its transfer unless it's
+/// given one, settled with the others' (RAIL-101).
 pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
     for link in links {
         let Some(mut clean) = clean_link(link) else {
@@ -197,6 +230,7 @@ pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
             Some(stored) => {
                 clean.created_at = stored.created_at;
                 clean.by.clone_from(&stored.by);
+                clean.transfer = clean.transfer.or(stored.transfer);
                 clean.extra.clone_from(&stored.extra);
             }
             None => {
@@ -210,21 +244,23 @@ pub fn save_links(board: &mut BoardState, links: &[BoardLink], now: f64) {
         }
         board.links.insert(clean.id.clone(), clean);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 pub fn remove_links(board: &mut BoardState, ids: &[String]) {
     for id in ids {
         board.links.shift_remove(id);
     }
+    crate::rails::outputs::settle_transfers(board);
 }
 
 /// Where something on the board is drawn: an active card, a free note, a
-/// view or a shape. None for anything else (an archived card, a run, a note
-/// stuck to a card).
+/// view, a shape, a rail or a doc. None for anything else (an archived card, a
+/// run, a card off the board, a note stuck to a card).
 pub fn item_rect(board: &BoardState, id: &str) -> Option<Rect> {
     let rect = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
     if let Some(n) = board.nodes.get(id) {
-        if n.archived || set(n.run_of.as_deref()) || set(n.view_of.as_deref()) {
+        if n.archived || set(n.run_of.as_deref()) || set(n.view_of.as_deref()) || n.off_board() {
             return None;
         }
         let size = card_size(Some(n));
@@ -241,7 +277,242 @@ pub fn item_rect(board: &BoardState, id: &str) -> Option<Rect> {
         let size = view_size(v);
         return Some(rect(v.x, v.y, size.w, size.h));
     }
+    if let Some(rail) = board.rails.get(id) {
+        return Some(crate::rails::diagram::drawn_rect(
+            rail,
+            &crate::rails::Tickets::new(board.tickets.values()),
+        ));
+    }
+    if let Some(doc) = board.docs.get(id) {
+        return Some(doc.rect());
+    }
     board.shapes.get(id).map(BoardShape::rect)
+}
+
+/// How far a shape's words keep in from its box's edges, in board units.
+pub const WORDS_INSET: f64 = 12.0;
+
+/// How far an input/output's top runs right of its bottom.
+fn slant(r: Rect) -> f64 {
+    22.0_f64.min(r.w * 0.15)
+}
+
+/// How far a hexagon's points stand out from its top and bottom.
+fn hex_point(r: Rect) -> f64 {
+    (r.h * 0.45).min(r.w * 0.2).min(26.0)
+}
+
+/// How tall a database's lid is, half of it, in board units.
+pub fn lid(r: Rect) -> f64 {
+    11.0_f64.min(r.h * 0.14)
+}
+
+/// A shape's outline as a closed line, clockwise from the top left, and for
+/// a database the front of its lid, a line of its own. The window and a
+/// session's picture of the board draw the same outlines.
+pub fn outline(kind: ShapeKind, r: Rect) -> (Vec<Point>, Option<Vec<Point>>) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+    let pt = |x: f64, y: f64| Point { x, y };
+    let arc = |cx: f64, cy: f64, rx: f64, ry: f64, from: f64, to: f64, steps: usize| {
+        (0..=steps).map(move |i| {
+            let a = from + (to - from) * i as f64 / steps as f64;
+            pt(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+    };
+    match kind {
+        ShapeKind::Ellipse => (
+            arc(
+                x + w / 2.0,
+                y + h / 2.0,
+                w / 2.0,
+                h / 2.0,
+                -FRAC_PI_2,
+                TAU - FRAC_PI_2,
+                72,
+            )
+            .collect(),
+            None,
+        ),
+        ShapeKind::Diamond => (
+            vec![
+                pt(x + w / 2.0, y),
+                pt(x + w, y + h / 2.0),
+                pt(x + w / 2.0, y + h),
+                pt(x, y + h / 2.0),
+                pt(x + w / 2.0, y),
+            ],
+            None,
+        ),
+        ShapeKind::Parallelogram => {
+            let k = slant(r);
+            (
+                vec![
+                    pt(x + k, y),
+                    pt(x + w, y),
+                    pt(x + w - k, y + h),
+                    pt(x, y + h),
+                    pt(x + k, y),
+                ],
+                None,
+            )
+        }
+        ShapeKind::Hexagon => {
+            let k = hex_point(r);
+            (
+                vec![
+                    pt(x + k, y),
+                    pt(x + w - k, y),
+                    pt(x + w, y + h / 2.0),
+                    pt(x + w - k, y + h),
+                    pt(x + k, y + h),
+                    pt(x, y + h / 2.0),
+                    pt(x + k, y),
+                ],
+                None,
+            )
+        }
+        ShapeKind::Cylinder => {
+            let (ry, rx, cx) = (lid(r), w / 2.0, x + w / 2.0);
+            // The back of the lid and its right side, the bottom, back up.
+            let mut line: Vec<Point> = arc(cx, y + ry, rx, ry, PI, TAU, 24).collect();
+            line.extend(arc(cx, y + h - ry, rx, ry, 0.0, PI, 24));
+            line.push(pt(x, y + ry));
+            let front = arc(cx, y + ry, rx, ry, PI, 0.0, 24).collect();
+            (line, Some(front))
+        }
+        _ => {
+            let rad = SHAPE_CORNER.min(w / 2.0).min(h / 2.0);
+            let mut line = vec![pt(x + rad, y), pt(x + w - rad, y)];
+            line.extend(arc(x + w - rad, y + rad, rad, rad, -FRAC_PI_2, 0.0, 8).skip(1));
+            line.push(pt(x + w, y + h - rad));
+            line.extend(arc(x + w - rad, y + h - rad, rad, rad, 0.0, FRAC_PI_2, 8).skip(1));
+            line.push(pt(x + rad, y + h));
+            line.extend(arc(x + rad, y + h - rad, rad, rad, FRAC_PI_2, PI, 8).skip(1));
+            line.push(pt(x, y + rad));
+            line.extend(arc(x + rad, y + rad, rad, rad, PI, PI + FRAC_PI_2, 8).skip(1));
+            (line, None)
+        }
+    }
+}
+
+/// The box a shape's words fill: its middle, kept in from its edges, and a
+/// diamond's middle half.
+pub fn words_box(kind: ShapeKind, r: Rect) -> Rect {
+    let inset = |l: f64, t: f64, rr: f64, b: f64| Rect {
+        x: r.x + l,
+        y: r.y + t,
+        w: (r.w - l - rr).max(0.0),
+        h: (r.h - t - b).max(0.0),
+    };
+    match kind {
+        ShapeKind::Text => r,
+        ShapeKind::Diamond => inset(r.w / 4.0, r.h / 4.0, r.w / 4.0, r.h / 4.0),
+        ShapeKind::Ellipse => inset(r.w * 0.14, r.h * 0.12, r.w * 0.14, r.h * 0.12),
+        ShapeKind::Parallelogram => {
+            let k = slant(r) + WORDS_INSET;
+            inset(k, WORDS_INSET, k, WORDS_INSET)
+        }
+        ShapeKind::Hexagon => {
+            let k = hex_point(r) + 8.0;
+            inset(k, WORDS_INSET, k, WORDS_INSET)
+        }
+        ShapeKind::Cylinder => {
+            let ry = lid(r);
+            inset(WORDS_INSET, 2.0 * ry + 6.0, WORDS_INSET, ry + 6.0)
+        }
+        _ => inset(WORDS_INSET, WORDS_INSET, WORDS_INSET, WORDS_INSET),
+    }
+}
+
+/// How tall a shape must be for words `words_h` tall to fit in it: shapes
+/// grow with their words, never below the height they were given.
+pub fn fitted_height(kind: ShapeKind, h: f64, words_h: f64) -> f64 {
+    let need = match kind {
+        ShapeKind::Text => words_h,
+        ShapeKind::Diamond => words_h * 2.0 + 28.0,
+        ShapeKind::Ellipse => words_h * 1.45 + 22.0,
+        ShapeKind::Cylinder => words_h + 52.0,
+        _ => words_h + 2.0 * WORDS_INSET + 4.0,
+    };
+    h.max(js::round(need))
+}
+
+/// How far a shape made from another's edge sits from it, in board units.
+pub const EDGE_GAP: f64 = 64.0;
+
+/// Where a shape `w` × `h` made from a side of `from` goes (SHAPE-061):
+/// `EDGE_GAP` out from that side and lined up on its middle, else slid
+/// along the side, else further out, until it's clear of `obstacles` (16
+/// units round each); the first spot when none is.
+pub fn place_beside(from: Rect, side: Side, w: f64, h: f64, obstacles: &[Rect]) -> Rect {
+    let base = match side {
+        Side::Right => Point {
+            x: from.x + from.w + EDGE_GAP,
+            y: from.y + from.h / 2.0 - h / 2.0,
+        },
+        Side::Left => Point {
+            x: from.x - EDGE_GAP - w,
+            y: from.y + from.h / 2.0 - h / 2.0,
+        },
+        Side::Bottom => Point {
+            x: from.x + from.w / 2.0 - w / 2.0,
+            y: from.y + from.h + EDGE_GAP,
+        },
+        Side::Top => Point {
+            x: from.x + from.w / 2.0 - w / 2.0,
+            y: from.y - EDGE_GAP - h,
+        },
+    };
+    let across = matches!(side, Side::Left | Side::Right);
+    let (step, out) = if across {
+        (h + 32.0, w + EDGE_GAP)
+    } else {
+        (w + 32.0, h + EDGE_GAP)
+    };
+    let (nx, ny) = side.normal();
+    let clear = |r: &Rect| {
+        !obstacles.iter().any(|o| {
+            r.x < o.x + o.w + 16.0 && o.x - 16.0 < r.x + r.w && r.y < o.y + o.h + 16.0 && o.y - 16.0 < r.y + r.h
+        })
+    };
+    for col in 0..4 {
+        for k in [0.0, 1.0, -1.0, 2.0, -2.0] {
+            let c = f64::from(col) * out;
+            let r = Rect {
+                x: js::round(base.x + nx * c + if across { 0.0 } else { k * step }),
+                y: js::round(base.y + ny * c + if across { k * step } else { 0.0 }),
+                w,
+                h,
+            };
+            if clear(&r) {
+                return r;
+            }
+        }
+    }
+    Rect {
+        x: js::round(base.x),
+        y: js::round(base.y),
+        w,
+        h,
+    }
+}
+
+/// Where a shape `w` × `h` goes when a link from `from` is let go at `p`
+/// (SHAPE-062): its side facing `from` at the point, middled on it.
+pub fn place_at(from: Rect, p: Point, w: f64, h: f64) -> Rect {
+    let (x, y) = match routes::facing(from, p) {
+        Side::Right => (p.x, p.y - h / 2.0),
+        Side::Left => (p.x - w, p.y - h / 2.0),
+        Side::Bottom => (p.x - w / 2.0, p.y),
+        Side::Top => (p.x - w / 2.0, p.y - h),
+    };
+    Rect {
+        x: js::round(x),
+        y: js::round(y),
+        w,
+        h,
+    }
 }
 
 /// A new shape's or link's id.
@@ -254,8 +525,9 @@ pub fn new_id() -> String {
 pub fn drawn_size(kind: ShapeKind) -> Size {
     let size = |w: f64, h: f64| Size { w, h };
     match kind {
-        ShapeKind::Rect | ShapeKind::Ellipse => size(180.0, 90.0),
+        ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Parallelogram | ShapeKind::Hexagon => size(180.0, 90.0),
         ShapeKind::Diamond => size(160.0, 110.0),
+        ShapeKind::Cylinder => size(150.0, 100.0),
         ShapeKind::Text => size(220.0, 44.0),
         ShapeKind::Image => size(240.0, 180.0),
     }
@@ -304,6 +576,67 @@ mod tests {
     use super::*;
     use nodus_domain::{BoardNote, FolderColor, InkColor};
 
+    #[test]
+    fn places_beside_an_edge_clear_of_what_is_there() {
+        let from = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 160.0,
+            h: 72.0,
+        };
+        let r = place_beside(from, Side::Right, 160.0, 72.0, &[]);
+        assert_eq!((r.x, r.y), (224.0, 0.0));
+        let r = place_beside(from, Side::Bottom, 160.0, 72.0, &[]);
+        assert_eq!((r.x, r.y), (0.0, 136.0));
+        // Taken: slid down a row.
+        let taken = Rect {
+            x: 224.0,
+            y: 0.0,
+            w: 160.0,
+            h: 72.0,
+        };
+        let r = place_beside(from, Side::Right, 160.0, 72.0, &[taken]);
+        assert_eq!((r.x, r.y), (224.0, 104.0));
+        // Let go to the right of it: its left side at the point.
+        let r = place_at(from, Point { x: 400.0, y: 40.0 }, 160.0, 72.0);
+        assert_eq!((r.x, r.y), (400.0, 4.0));
+    }
+
+    #[test]
+    fn outlines_close_and_words_fit_inside() {
+        let r = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 180.0,
+            h: 96.0,
+        };
+        for &kind in ShapeKind::BODIES {
+            let (line, lid_front) = outline(kind, r);
+            let (first, last) = (line[0], *line.last().unwrap());
+            assert!(
+                (first.x - last.x).abs() < 1e-6 && (first.y - last.y).abs() < 1e-6,
+                "{kind} closes"
+            );
+            assert!(
+                line.iter().all(|p| p.x >= r.x - 1e-6
+                    && p.x <= r.x + r.w + 1e-6
+                    && p.y >= r.y - 1e-6
+                    && p.y <= r.y + r.h + 1e-6),
+                "{kind} stays in its box"
+            );
+            assert_eq!(lid_front.is_some(), kind == ShapeKind::Cylinder);
+            let words = words_box(kind, r);
+            assert!(
+                words.x >= r.x && words.x + words.w <= r.x + r.w && words.w > 40.0,
+                "{kind} has room for words"
+            );
+        }
+        // Shapes grow with their words, never below their own height.
+        assert_eq!(fitted_height(ShapeKind::Rect, 96.0, 21.0), 96.0);
+        assert_eq!(fitted_height(ShapeKind::Rect, 96.0, 105.0), 133.0);
+        assert_eq!(fitted_height(ShapeKind::Diamond, 112.0, 63.0), 154.0);
+    }
+
     pub(crate) fn shape(id: &str, kind: ShapeKind) -> BoardShape {
         BoardShape {
             id: id.into(),
@@ -317,6 +650,7 @@ mod tests {
             image: None,
             by: None,
             created_at: 0.0,
+            style: Default::default(),
             extra: Map::new(),
         }
     }
@@ -329,7 +663,9 @@ mod tests {
             color: InkColor::Graphite,
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: 0.0,
+            style: Default::default(),
             extra: Map::new(),
         }
     }

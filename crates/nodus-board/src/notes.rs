@@ -72,12 +72,13 @@ pub fn fit_note(text: &str) -> Size {
 }
 
 /// Cards that are drawn on the board: not archived, not a run, not a view's
-/// brain, not inside the coordinator (COORD-004).
+/// brain, not inside the coordinator (COORD-004) nor working for a rail
+/// (RAIL-140).
 pub fn active_cards(board: &BoardState) -> impl Iterator<Item = &BoardNode> {
     board
         .nodes
         .values()
-        .filter(|n| !n.archived && !set(n.run_of.as_deref()) && !set(n.view_of.as_deref()) && !n.inside())
+        .filter(|n| !n.archived && !set(n.run_of.as_deref()) && !set(n.view_of.as_deref()) && !n.off_board())
 }
 
 /// The rightmost active card; on a tie, the earlier one (NOTE-006 (4)).
@@ -89,8 +90,8 @@ pub fn rightmost_card(board: &BoardState) -> Option<&BoardNode> {
 }
 
 /// What a note or view put up by a session keeps clear of: active cards,
-/// notes not stuck to a card, views but the one called `except`, and shapes
-/// (NOTE-005; views.ts's `obstacles`).
+/// notes not stuck to a card, views but the one called `except`, shapes,
+/// tiles, rails and docs (NOTE-005; views.ts's `obstacles`).
 pub fn obstacles(board: &BoardState, except: Option<&str>) -> Vec<Rect> {
     let rect = |x: f64, y: f64, size: Size| Rect {
         x,
@@ -118,6 +119,10 @@ pub fn obstacles(board: &BoardState, except: Option<&str>) -> Vec<Rect> {
         .chain(board.shapes.values().map(nodus_domain::BoardShape::rect))
         // And scheduled actions' tiles (SCHED-025).
         .chain(board.tiles.values().map(nodus_domain::BoardTile::rect))
+        // And rails, as they're drawn (RAIL-020).
+        .chain(crate::rails::rail_rects(board).into_iter().map(|(_, r)| r))
+        // And doc cards (DOC-023).
+        .chain(board.docs.values().map(nodus_domain::BoardDoc::rect))
         .collect()
 }
 

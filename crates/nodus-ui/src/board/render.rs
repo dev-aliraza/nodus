@@ -25,8 +25,8 @@ use super::layout::{note_pad_rect, pad_sheet_spot};
 use super::moments::{self, Arrival};
 use super::node_view::{self, NodeView};
 use super::nodes::{
-    ArchiveNode, BoardCx, CardNode, GoalNode, NodeRenderers, NodeState, NoteNode, PadNode, ShapeNode, StackPlace,
-    StackStyle, TileNode, ViewNode, renderers,
+    ArchiveNode, BoardCx, CardNode, DocNode, GoalNode, NodeRenderers, NodeState, NoteNode, PadNode, ShapeNode,
+    StackPlace, StackStyle, TileNode, ViewNode, renderers,
 };
 use super::scene::{FlowNode, NodeKind, paint_order};
 use super::section::SectionProps;
@@ -115,6 +115,9 @@ fn card_glow(angle: f64, opacity: f32, w: f32, h: f32, z: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// DOC-030: how long a doc takes to open in place or fold back.
+pub const DOC_GROW_MS: u64 = 300;
+
 /// How a node's drawn box follows its place (`transition` in board.css).
 enum Motion {
     /// No transition: it jumps.
@@ -170,11 +173,32 @@ impl BoardCanvas {
                 }
             }
             NodeKind::Pad | NodeKind::View { .. } => Motion::None,
-            NodeKind::Tile { .. } | NodeKind::Goal { .. } => {
+            // DOC-030, DOC-034: opening grows it from its card's box to the
+            // open doc's over 300 ms, its top left staying put, and folding
+            // shrinks it back; it follows the pointer while it's resized.
+            NodeKind::Doc { .. } if self.held.contains_key(&node.id) => Motion::None,
+            NodeKind::Doc { .. }
+                if self
+                    .glides
+                    .get(&node.id)
+                    .is_some_and(|g| (g.to.w, g.to.h) != (node.size.w, node.size.h)) =>
+            {
+                Motion::Size(DOC_GROW_MS)
+            }
+            NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } => {
                 if self.moving_section {
                     Motion::None
                 } else {
                     Motion::Position(420, 0, motion::ease_out)
+                }
+            }
+            // RAIL-027, RAIL-028: a rail glides as a tile does, and follows
+            // the pointer with no glide while it's resized.
+            NodeKind::Rail { .. } => {
+                if self.held.contains_key(&node.id) {
+                    Motion::None
+                } else {
+                    Motion::Box(420)
                 }
             }
             // SHAPE-010: as notes, so ⌘Z and a session's moves glide.
@@ -256,6 +280,7 @@ impl BoardCanvas {
                 | NodeKind::Shape { .. }
                 | NodeKind::Tile { .. }
                 | NodeKind::Goal { .. }
+                | NodeKind::Doc { .. }
         );
         NodeMoment {
             arrival: arrives.then(|| self.moments.arrival(&node.id, now)).flatten(),
@@ -476,6 +501,43 @@ impl BoardCanvas {
                     cx,
                 )
             }
+            NodeKind::Doc { index } => {
+                let doc = &snapshot.docs[*index];
+                // DOC-030, DOC-035: open in place unless it's in a pane.
+                let open = doc.is_open() && !self.last_in_modal.contains(&crate::terminal::panes::doc_pane(&doc.id));
+                let (read, status, message) = {
+                    let s = self.state.read(cx);
+                    let read = s.docs.read.get(&doc.id).cloned();
+                    let change = s.docs.changes.get(&doc.id);
+                    let title = |id: &str| {
+                        snapshot
+                            .cards
+                            .iter()
+                            .find(|c| c.node.session_id == id)
+                            .map(super::layout::card_title)
+                    };
+                    let now = crate::parity::now_ms(cx);
+                    let status = super::cards::doc::status_line(read.as_deref(), change, now, title);
+                    let message = open
+                        .then(|| super::docs::change_message(&doc.path, change, now, title))
+                        .flatten();
+                    (read, status, message)
+                };
+                renderers.doc(
+                    DocNode {
+                        node: state,
+                        doc,
+                        read,
+                        status,
+                        open,
+                        message,
+                    },
+                    board,
+                    window,
+                    cx,
+                )
+            }
+            NodeKind::Rail { index } => self.render_rail(snapshot, *index, drawn.w, drawn.h, z, window, cx),
             NodeKind::Section { index, count, status } => {
                 let props = SectionProps {
                     section: snapshot.sections[*index].clone(),
@@ -521,6 +583,22 @@ impl BoardCanvas {
                 .child(content)
                 .child(header)
                 .children(zones)
+                .into_any_element();
+        }
+        // RAIL-027, RAIL-028: a rail takes the pointer over its whole lane,
+        // and its bottom-right corner resizes it.
+        if let NodeKind::Rail { .. } = node.kind {
+            let zone = (!self.read_only()).then(|| self.rail_resize_zone(&id, w, h, cx));
+            return self
+                .node_hit(div().id(element_id), &id, cx)
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .h(px(h))
+                .when(node.dragging, |d| d.cursor(CursorStyle::ClosedHand))
+                .child(content)
+                .children(zone)
                 .into_any_element();
         }
         // Pile cards under the top one let the pointer through to the archive.
@@ -615,10 +693,37 @@ impl BoardCanvas {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.release_keys();
+                    this.release_keys(cx);
                     this.node_menu(&right, e.position, cx);
                 }),
             )
+    }
+
+    /// RAIL-028: the 16-unit zone at a rail's bottom-right corner, over a
+    /// rail drawn `w`×`h` screen px.
+    fn rail_resize_zone(&self, id: &str, w: f32, h: f32, cx: &mut Context<'_, Self>) -> AnyElement {
+        let side = (super::rails::RESIZE_ZONE * self.viewport.zoom) as f32;
+        let id = id.to_owned();
+        div()
+            .id(ElementId::Name(format!("rail-resize-{id}").into()))
+            .absolute()
+            .left(px(w - side))
+            .top(px(h - side))
+            .w(px(side))
+            .h(px(side))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.start_rail_resize(&id, e.position, window, cx);
+                }),
+            )
+            // No click handler: the release lands on it, and the board must
+            // see it to end the resize (as a frame's edges do).
+            .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
+            .into_any_element()
     }
 
     /// The post-marquee selection rectangle (`NodesSelection`), over the nodes.
@@ -681,7 +786,7 @@ impl BoardCanvas {
     }
 
     /// The flow rect the canvas shows.
-    fn visible_rect(&self) -> Rect {
+    pub(crate) fn visible_rect(&self) -> Rect {
         let (w, h) = self.canvas_size();
         let vp = self.viewport;
         Rect {
@@ -1054,7 +1159,7 @@ impl Render for BoardCanvas {
         self.share_presence(cx);
         self.take_open_request(cx);
         if let Some(id) = self.pending_link_label.take() {
-            self.ink_open_link_label(id, window, cx);
+            self.ink_open_link_label(id, Some(0), 0.5, window, cx);
         }
 
         let board_cx = self.board_cx(cx);
@@ -1083,8 +1188,7 @@ impl Render for BoardCanvas {
         let node_views: HashSet<EntityId> = self.node_views.values().map(Entity::entity_id).collect();
         // Others' pointers moving draw nothing on the nodes (SRV-181).
         let peers = self.state.read(cx).peers.entity_id();
-        // LOUPE-003: the lens following the pointer redraws only itself.
-        let partial = node_view::partial_frame(&node_views, &[peers, self.loupe.tick_id()], window, cx);
+        let partial = node_view::partial_frame(&node_views, &[peers], window, cx);
         for node in &nodes {
             let (drawn, moving) = self.drawn(node, now, cx);
             gliding |= moving;
@@ -1129,10 +1233,12 @@ impl Render for BoardCanvas {
         let vp = self.viewport;
         let dot = t.canvas_dot;
         let panning = matches!(self.gesture, Gesture::Pan { .. });
+        // BOARD-146, RAIL-147: no active cards, and no rails or tickets
+        // (whose own sessions aren't drawn) for the hint to cover.
         let empty = self
             .board
             .as_ref()
-            .is_some_and(|b| b.cards.iter().all(|c| c.node.archived));
+            .is_some_and(|b| b.cards.iter().all(|c| c.node.archived) && b.rails.is_empty() && b.tickets.is_empty());
 
         // The marker covers the canvas and its controls. Floating menus and dialogs
         // above it occlude it. Register the listener below the nodes so its capture
@@ -1227,6 +1333,31 @@ impl Render for BoardCanvas {
         let group_outlines = self.render_group_outlines(&t);
         let selection = self.render_selection_rect(&t, cx);
         let marquee = self.render_marquee(&t);
+        // BOARD-190: the guides a drag snapped to.
+        let guides = (!self.guides.is_empty()).then(|| {
+            let (lines, vp, accent) = (self.guides.clone(), self.viewport, t.accent);
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let at = |p: Point| {
+                        point(
+                            bounds.origin.x + px((vp.x + p.x * vp.zoom) as f32),
+                            bounds.origin.y + px((vp.y + p.y * vp.zoom) as f32),
+                        )
+                    };
+                    for (a, b) in &lines {
+                        let (a, b) = (at(*a), at(*b));
+                        let r = Bounds::from_corners(
+                            point(a.x.min(b.x) - px(0.5), a.y.min(b.y) - px(0.5)),
+                            point(a.x.max(b.x) + px(0.5), a.y.max(b.y) + px(0.5)),
+                        );
+                        window.paint_quad(fill(r, accent));
+                    }
+                },
+            )
+            .absolute()
+            .size_full()
+        });
         let pill = self.render_zoom_pill(window, cx);
         let minimap = self.render_minimap(cx);
         // Its keys and bar aren't there on a read-only board (SRV-028).
@@ -1257,8 +1388,6 @@ impl Render for BoardCanvas {
         let ink_hitbox = self.render_ink_hitbox(cx);
         // SRV-181, SRV-182: others' pointers, and whom this window follows.
         let cursors = self.render_cursors(window, cx);
-        // LOUPE-003: the lens, over the nodes and the ink, under the dock.
-        let loupe = self.render_loupe(window, cx);
         let following = self.render_following(cx);
         // SHAPE-008: pictures dropped from Finder go up where they land,
         // over the nodes too (which hide the board's own box from a drop).
@@ -1273,12 +1402,22 @@ impl Render for BoardCanvas {
                 let at = this.bounds.contains(&at).then(|| this.to_flow(at));
                 this.add_images(paths.paths().to_vec(), at, cx);
             }));
+        // TICKET-020: the card of the ticket the pointer rests on.
+        let ticket_card = self.render_ticket_card(window, cx);
+        // TICKET-026…TICKET-028: a ticket lifted off its rail, over the board.
+        let lifted = self.render_lifted_ticket(window, cx);
         let ink_dock = (!read_only).then(|| self.render_ink_dock(window, cx));
-        let bubble = if read_only {
+        // SHAPE-063: the menu of shapes, over the board's surface.
+        let shape_menu = self.render_shape_menu(window, cx);
+        // SHAPE-070, LINK-030: the bar over the selected shape or link.
+        let shape_bar = self.render_shape_bar(window, cx);
+        let mut spot = if read_only {
             Vec::new()
         } else {
-            self.render_bubble(window, cx)
+            self.render_spot(window, cx)
         };
+        // RING-001: the ring and the hold that opens it, with the asks.
+        spot.extend(self.render_ring(window, cx));
         let read_only_cover = self.render_read_only_cover(cx);
         let reconnecting = self.render_reconnecting(cx);
         // Spec 04: views' webviews kept in step, their large window and the New view dialog.
@@ -1287,6 +1426,8 @@ impl Render for BoardCanvas {
         views_layer.extend(super::goal_dialog::render(self, window, cx));
         views_layer.extend(super::session_dialog::render(self, window, cx));
         views_layer.extend(super::coordinator_dialog::render(self, window, cx));
+        // Spec 23: rails' dialogs.
+        views_layer.extend(super::rail_dialogs::render(self, window, cx));
 
         div()
             .id("board-canvas")
@@ -1308,7 +1449,7 @@ impl Render for BoardCanvas {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.release_keys();
+                    this.release_keys(cx);
                     this.pane_menu(e.position, cx);
                 }),
             )
@@ -1338,18 +1479,22 @@ impl Render for BoardCanvas {
             .children(group_outlines)
             .children(selection)
             .children(marquee)
+            .children(guides)
             .children(cursors)
-            .children(loupe)
             .child(ink_hitbox)
             .child(drop_layer)
             .children(hint)
             .children(ink_dock)
+            .children(shape_bar)
+            .children(shape_menu)
             .children(read_only_cover)
             .children(following)
             .child(pill)
             .child(minimap)
+            .children(lifted)
+            .children(ticket_card)
             .children(bar_and_scroll.into_iter().flatten())
-            .children(bubble)
+            .children(spot)
             .children(search)
             .children(merge)
             .children(confirm)

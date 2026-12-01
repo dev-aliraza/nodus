@@ -13,6 +13,11 @@ use serde_json::Map;
 use crate::geometry::{CARD_H, CARD_W, Point, card_size};
 use crate::shapes::holds;
 
+/// What a group can hold: anything on the board but a rail (RAIL-020).
+fn groupable(board: &BoardState, id: &str) -> bool {
+    holds(board, id) && !board.rails.contains_key(id)
+}
+
 /// A frame's header strip, its handle, and the room left round what it holds.
 pub const FRAME_HEADER_H: f64 = 44.0;
 pub const FRAME_PAD: f64 = 24.0;
@@ -163,7 +168,7 @@ pub fn save_groups(board: &mut BoardState, groups: &[BoardGroup], now: f64) {
         let Some(mut clean) = clean_group(group) else {
             continue;
         };
-        clean.members.retain(|m| holds(board, m));
+        clean.members.retain(|m| groupable(board, m));
         if clean.members.len() < 2 {
             continue;
         }
@@ -207,7 +212,7 @@ pub fn prune_groups(board: &mut BoardState) {
         .map(|g| {
             (
                 g.id.clone(),
-                g.members.iter().filter(|m| holds(board, m)).cloned().collect(),
+                g.members.iter().filter(|m| groupable(board, m)).cloned().collect(),
             )
         })
         .collect();

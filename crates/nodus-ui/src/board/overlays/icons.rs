@@ -1,6 +1,7 @@
 //! The lucide icons only the board's overlays draw (lucide-react 1.49, ISC
-//! licence), served beside the shared ones in `components::icon` under their
-//! own asset prefix, at the stroke width each place asks for.
+//! licence), and a few drawn the same way for shapes and links, served
+//! beside the shared ones in `components::icon` under their own asset
+//! prefix, at the stroke width each place asks for.
 
 use gpui::{Rgba, SharedString, Styled, Svg, px, svg};
 
@@ -22,10 +23,25 @@ pub enum OvIcon {
     RotateCcw,
     Diamond,
     Image,
+    Database,
+    Parallelogram,
+    Hexagon,
+    LinkCurved,
+    LinkElbow,
+    LinkStraight,
+    HeadNone,
+    HeadArrow,
+    HeadOpen,
+    HeadDot,
+    HeadBar,
+    LineDashed,
+    LabelChip,
+    Bold,
+    SquareDashed,
 }
 
 impl OvIcon {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 30] = [
         Self::MousePointer2,
         Self::MessageCircleMore,
         Self::MoveUpRight,
@@ -41,6 +57,21 @@ impl OvIcon {
         Self::RotateCcw,
         Self::Diamond,
         Self::Image,
+        Self::Database,
+        Self::Parallelogram,
+        Self::Hexagon,
+        Self::LinkCurved,
+        Self::LinkElbow,
+        Self::LinkStraight,
+        Self::HeadNone,
+        Self::HeadArrow,
+        Self::HeadOpen,
+        Self::HeadDot,
+        Self::HeadBar,
+        Self::LineDashed,
+        Self::LabelChip,
+        Self::Bold,
+        Self::SquareDashed,
     ];
 
     pub fn name(self) -> &'static str {
@@ -60,6 +91,21 @@ impl OvIcon {
             Self::RotateCcw => "rotate-ccw",
             Self::Diamond => "diamond",
             Self::Image => "image",
+            Self::Database => "database",
+            Self::Parallelogram => "parallelogram",
+            Self::Hexagon => "hexagon-wide",
+            Self::LinkCurved => "link-curved",
+            Self::LinkElbow => "link-elbow",
+            Self::LinkStraight => "link-straight",
+            Self::HeadNone => "head-none",
+            Self::HeadArrow => "head-arrow",
+            Self::HeadOpen => "head-open",
+            Self::HeadDot => "head-dot",
+            Self::HeadBar => "head-bar",
+            Self::LineDashed => "line-dashed",
+            Self::LabelChip => "label-chip",
+            Self::Bold => "bold",
+            Self::SquareDashed => "square-dashed",
         }
     }
 
@@ -96,6 +142,23 @@ impl OvIcon {
             }
             Self::Image => {
                 r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#
+            }
+            Self::Database => r#"<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/>"#,
+            Self::Parallelogram => r#"<path d="M7.5 5H22l-5.5 14H2z"/>"#,
+            Self::Hexagon => r#"<path d="M7 4.5h10l5 7.5-5 7.5H7L2 12z"/>"#,
+            Self::LinkCurved => r#"<path d="M3 20C13 20 11 4 21 4"/>"#,
+            Self::LinkElbow => r#"<path d="M3 20h6a3 3 0 0 0 3-3V7a3 3 0 0 1 3-3h6"/>"#,
+            Self::LinkStraight => r#"<path d="M3 21 21 3"/>"#,
+            Self::HeadNone => r#"<path d="M2 12h20"/>"#,
+            Self::HeadArrow => r#"<path d="M2 12h13"/><path d="M22 12l-7-4.5v9z" fill="black"/>"#,
+            Self::HeadOpen => r#"<path d="M2 12h19"/><path d="m15 6 6 6-6 6"/>"#,
+            Self::HeadDot => r#"<path d="M2 12h13"/><circle cx="18.5" cy="12" r="3.5" fill="black"/>"#,
+            Self::HeadBar => r#"<path d="M2 12h19"/><path d="M21 5v14"/>"#,
+            Self::LineDashed => r#"<path d="M2 12h4"/><path d="M10 12h4"/><path d="M18 12h4"/>"#,
+            Self::LabelChip => r#"<rect x="2" y="7" width="20" height="10" rx="5"/><path d="M7.5 12h9"/>"#,
+            Self::Bold => r#"<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>"#,
+            Self::SquareDashed => {
+                r#"<path d="M5 3a2 2 0 0 0-2 2"/><path d="M19 3a2 2 0 0 1 2 2"/><path d="M21 19a2 2 0 0 1-2 2"/><path d="M5 21a2 2 0 0 1-2-2"/><path d="M9 3h1"/><path d="M9 21h1"/><path d="M14 3h1"/><path d="M14 21h1"/><path d="M3 9v1"/><path d="M21 9v1"/><path d="M3 14v1"/><path d="M21 14v1"/>"#
             }
         }
     }

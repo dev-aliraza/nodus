@@ -58,6 +58,7 @@ mod codex;
 mod coordinator;
 #[cfg(test)]
 mod core_tests;
+mod docs;
 mod drawer;
 mod error;
 mod feedback;
@@ -72,6 +73,7 @@ mod notifications;
 mod pool;
 mod projects;
 mod prompts;
+mod rails;
 mod realpath;
 mod routing;
 mod schedules;
@@ -92,6 +94,7 @@ pub use board::BoardApi;
 pub use board::images_dir as board_images_dir;
 pub use capture::{CaptureApi, CaptureSystem, WindowSize};
 pub use coordinator::CoordinatorApi;
+pub use docs::DocsApi;
 pub use error::{CommandError, CommandResult};
 pub use feedback::{AreaShot, FeedbackApi};
 pub use git::GitApi;
@@ -116,6 +119,7 @@ pub use nodus_voice::controller::{VoiceBackend, VoiceController};
 pub use notifications::Notifications;
 pub use pool::{AccountSession, CONTINUE, PoolAccount, TOKEN_VAR as CLAUDE_TOKEN_VAR};
 pub use projects::ProjectsApi;
+pub use rails::{RailsApi, TicketDraft};
 pub use servers::{ServersApi, SetupSession, SignIn};
 /// What a Nodus server says of itself and its people, as `nodus.servers()`
 /// hands it out (SRV-040…063, SRV-210): setting it up, signing in, its
@@ -136,6 +140,10 @@ pub use views::ViewsApi;
 pub use voice::VoiceApi;
 pub use zoom::ZoomApi;
 
+/// What `window.api.docs` takes and gives (spec 24).
+pub use nodus_board::docs::{DocCard, DocPatch, PutDoc};
+/// What the window gives `window.api.rails` (spec 23).
+pub use nodus_board::rails::{NewTicket, RailPatch, TicketPatch};
 /// The board's stop rules, for the window's Stop (SESS-149…152).
 pub use nodus_board::{StopConfirmation, stop_confirmation, stoppable};
 /// The types the API takes and gives, for callers that don't depend on

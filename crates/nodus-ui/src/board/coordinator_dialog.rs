@@ -1,5 +1,5 @@
 //! The New coordinator dialog (spec 22, COORD-011), opened from the title
-//! bar's `New` menu. The coordinator starts at once, a session of its own
+//! bar's New grid. The coordinator starts at once, a session of its own
 //! that the board's other sessions report to.
 
 use gpui::Focusable as _;
