@@ -44,7 +44,7 @@ Sources (new files marked so):
   - Events: `ev:doc-file { projectId, docId, text, mtime, exists, by }` whenever a doc's file is read and has changed (DOC-053), `by` being `nodus`, `claude`, a session's id, or `editor`. `ev:doc-shown { projectId, docId }` when a session's `create_doc` or `open_doc` finds the file's card there already, for the window on that board to move to it and flash it (DOC-130, DOC-132).
   - Errors: `That doc is gone`, `That comment is gone`, and the ones each item names.
 - **DOC-005** A doc's path is relative to the project's folder (the folder sessions start in, SESS-119), with `/` between its parts on every OS. It ends in `.md` or `.markdown` (case aside), else `<path> isn’t a markdown file (.md)`. Resolved, `..` and symbolic links included, it stays inside the folder, else `<path> is outside this project`, checked as GIT-015 checks a diff's path. An absolute path inside the folder is taken as its relative path, and so is one inside a session's own worktree (SESS-217), so a session in a worktree writes and opens docs in the user's checkout.
-- **DOC-006** Docs aren't on a server's board yet: every `docs:*` command fails there with `Docs aren’t on server boards yet`, its `New` menu has no `New doc…`, and dropped markdown files are left out (pictures still go up, SHAPE-008).
+- **DOC-006** Docs aren't on a server's board yet: every `docs:*` command fails there with `Docs aren’t on server boards yet`, its New grid has no `Doc…`, and dropped markdown files are left out (pictures still go up, SHAPE-008).
 
 ### What a doc is
 
@@ -161,7 +161,7 @@ Each of these is read from the file's text, again whenever it changes. Code fenc
 
 ### New doc
 
-- **DOC-060** The title bar's `New` menu (09 BOARD-147) has `New doc…` (lucide `file-text`) first after the separator, before `New automation…`. The order is now `New session`, `New terminal`, `New view…`, a separator, `New doc…`, `New automation…`, `New goal…`, `New rail`, then the coordinator's item (RAIL-146). A server's or read-only board has none (DOC-006).
+- **DOC-060** The board's New grid (09 BOARD-147) has a `Doc…` tile (`FileText`, lucide `file-text`; `An intent or a blank page`) first in its Work group, before `Rail` (23 RAIL-010). It opens the New doc dialog (DOC-062) for a card in the middle of the view (DOC-064). The Work group is now `Doc…`, `Rail`, `Goal…` (RAIL-146). A server's or read-only board has none (DOC-006).
 - **DOC-061** The board's menu has `New doc here…` after `New rail here`, off over the dock and on a read-only board.
 - **DOC-062** The New doc dialog, a modal 340 wide:
   - Its title is `New doc`.
@@ -172,7 +172,7 @@ Each of these is read from the file's text, again whenever it changes. Code fenc
   - `Cancel` and `Create` (off while the name is empty; `Creating…` while it's made).
   - Return creates it (with a name) and Esc closes the dialog. A failure shows as `Couldn’t create it: <why>`.
 - **DOC-063** The slug is the name lowercased, each run of characters other than `a`–`z` and `0`–`9` made one `-`, `-` trimmed from its ends, cut to 60 units (and a `-` the cut leaves at its end trimmed too); empty, it's `untitled`. When the file is already there, or a card on the board holds that path, the slug gets `-2`, `-3`… until it isn't, and the `File` line shows that path.
-- **DOC-064** `docs:create` writes the file, making its folders, and doesn't commit it. An intent's text is `# <Name>\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n`, and a blank page's is `# <Name>\n\n`, `<Name>` being the name trimmed, as typed. Its card goes with its top left at `at` (the board menu's spot) or, from the `New` menu, its middle at the view's middle, moved to the nearest free spot when that isn't clear (`find_free_spot`, NOTE-005's obstacles and the dock). It pops in (MOTION-010), the board pans to it, and it opens (DOC-030) with the caret at the start of its third line. Its message line says `Created <path> · not committed`.
+- **DOC-064** `docs:create` writes the file, making its folders, and doesn't commit it. An intent's text is `# <Name>\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n`, and a blank page's is `# <Name>\n\n`, `<Name>` being the name trimmed, as typed. Its card goes with its top left at `at` (the board menu's spot) or, from the New grid's `Doc…`, its middle at the view's middle, moved to the nearest free spot when that isn't clear (`find_free_spot`, NOTE-005's obstacles and the dock). It pops in (MOTION-010), the board pans to it, and it opens (DOC-030) with the caret at the start of its third line. Its message line says `Created <path> · not committed`.
 
 ### Dropping files
 
