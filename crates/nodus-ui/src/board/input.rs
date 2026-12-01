@@ -947,14 +947,21 @@ impl BoardCanvas {
         });
         // RAIL-034: a sticky note, or a Claude card that can go on a rail
         // (TICKET-015), with its centre over a rail lights it up; so does a
-        // loose ticket over the rail it would go onto (TICKET-034).
+        // loose ticket over the rail it would go onto (TICKET-034), unless
+        // it's working where it is (TICKET-038).
         let lights = match node.kind {
             NodeKind::Note { index: Some(_) } => true,
             _ => node.is_card() && nodus_board::rails::takes_card(board, &node.id),
         };
+        let working = |id: &str| {
+            board
+                .tickets
+                .iter()
+                .any(|t| t.id == id && t.status == nodus_domain::TicketStatus::Working)
+        };
         let rail = if node.is_ticket() {
             match self.under(&node.id, node.rect()) {
-                super::ticket_drag::Under::Rail(rail) => Some(rail),
+                super::ticket_drag::Under::Rail(rail) if !working(&node.id) => Some(rail),
                 _ => None,
             }
         } else if lights {

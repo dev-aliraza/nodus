@@ -88,11 +88,12 @@ pub fn leads_to_a_rail<'a>(
 
 /// RAIL-065: a ticket done on its rail: its rail added to `passed`, its
 /// results taken from its last report and the pull requests its sessions'
-/// cards keep (`card_prs`), each once. Results from earlier rails stay.
+/// cards keep (`card_prs`), each once. Results from earlier rails stay. A
+/// loose one done where it is (TICKET-037) has no rail to add.
 pub fn ticket_done(ticket: &mut BoardTicket, card_prs: &[String], now: f64) {
     ticket.status = TicketStatus::Done;
     ticket.done_at = Some(now);
-    if ticket.passed.last() != Some(&ticket.rail) {
+    if !ticket.is_loose() && ticket.passed.last() != Some(&ticket.rail) {
         ticket.passed.push(ticket.rail.clone());
     }
     let report = ticket.report.as_ref();
