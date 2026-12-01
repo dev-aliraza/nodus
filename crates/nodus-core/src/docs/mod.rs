@@ -3,6 +3,7 @@
 //! board yet (DOC-006).
 
 mod files;
+mod tools;
 
 use std::io::Write as _;
 use std::path::Path;
@@ -19,6 +20,7 @@ use crate::nodus::Inner;
 use crate::{CommandError, CommandResult, Nodus};
 
 pub(crate) use files::DocFiles;
+pub(crate) use tools::CoreDocTools;
 
 /// DOC-004.
 const GONE: &str = "That doc is gone";

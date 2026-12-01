@@ -411,7 +411,8 @@ pub fn unread_face(path: &str) -> DocFace {
     DocFace::read(path, &DocFile::missing())
 }
 
-/// A doc card, closed.
+/// A doc card, closed, flashing from `flash` when the board just moved to
+/// it (DOC-071, DOC-130, DOC-132).
 fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = theme::tokens(cx);
     let z = node.node.zoom;
