@@ -27,6 +27,10 @@
 //!                                                  {server, linked}
 //! {"cmd":"open","project":"storefront"}          a project's board, by name
 //! {"cmd":"board","project":"storefront"}         that board as the core has it (cards, notes, ink, views)
+//! {"cmd":"doc","path":"docs/intent.md","x":400,"y":300}   a doc card put on the open board
+//!                                                  (spec 24), its top left there (the view's
+//!                                                  middle without x, y), or its card shown
+//!                                                  when the file has one: {docId, card, x, y}
 //! {"cmd":"pick","label":"Restore to board"}       the open context menu's row, chosen
 //! {"cmd":"wait","ms":300}
 //! {"cmd":"idle"}                                    until the window stops drawing
@@ -569,6 +573,29 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
             Ok(Value::Null)
         }
         "terminal" => crate::terminal::driver::run(command, cx).await,
+        // The step New doc, drops and the session tools share (spec 24).
+        "doc" => {
+            let path = command
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("doc needs a path")?
+                .to_owned();
+            let at = match (
+                command.get("x").and_then(Value::as_f64),
+                command.get("y").and_then(Value::as_f64),
+            ) {
+                (Some(x), Some(y)) => Some(nodus_board::geometry::Point { x, y }),
+                _ => None,
+            };
+            let task = cx
+                .update(|cx| {
+                    let canvas = window::main_shell(cx)?.read(cx).board()?.clone();
+                    Some(canvas.update(cx, |c, cx| c.put_doc(path, at, cx)))
+                })
+                .ok_or("no board open")?;
+            let put = task.await.map_err(|e| e.message().to_owned())?;
+            Ok(json!({ "docId": put.doc.id, "card": put.card.as_str(), "x": put.doc.x, "y": put.doc.y }))
+        }
         // The open context menu's row with this label, chosen as a click
         // chooses it (closes, then runs); the labels when there's none.
         "pick" => {

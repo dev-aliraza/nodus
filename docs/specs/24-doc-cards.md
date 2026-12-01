@@ -36,6 +36,7 @@ Sources (new files marked so):
 - **DOC-004** `window.api.docs`, each with the project's id first. A failure's text is shown as ACT-083 has it, with the command's channel:
   - `docs:read { docId }` → the file as DOC-003 holds it. `docs:save { docId, text, base }` → `{ mtime }` (DOC-052), `base` being the text the edit started from.
   - `docs:change { docId, patch: { x?, y?, w?, h?, expanded? } }` → the doc. `docs:remove { docId }` (DOC-027).
+  - `docs:put { path, at: { x, y }, from? }` → `{ doc, card: new | existing }`: the step every way in shares. The file at `path` (DOC-005) goes up with its card's top left at `at`, moved to the nearest spot clear of NOTE-005's obstacles and the dock. When the file has a card already, that card comes back as `existing`, and the window selects it and brings it into view. The file needn't be there (DOC-056).
   - `docs:create { kind: intent|blank, name, at?: { x, y } }` → the doc (DOC-062). `docs:add { paths, at?: { x, y } }` → the docs (DOC-070).
   - `docs:ask { docId, ask }` (DOC-090…DOC-093), `ask` being `{ kind: selection, start, end, text }` (`start` and `end` UTF-16 offsets in the text), `{ kind: write, line, text }` or `{ kind: comment, commentId }`. `docs:claude { docId }` → its Claude's session id, starting it idle when it has none (DOC-081).
   - `docs:comment { docId, anchor, text }` → the thread. `docs:reply { docId, commentId, text }` → the thread. `docs:resolve { docId, commentId }` (DOC-110…DOC-115).
@@ -56,13 +57,13 @@ Each of these is read from the file's text, again whenever it changes. Code fenc
   - It's `plan.md`, ends `-plan.md` or `.plan.md`, or sits under a folder named `plans` and isn't `README.md`: `plan`.
   - Otherwise `doc`.
 - **DOC-011** Its title is its first heading of level 1 (`# ` and words), through `stripMarkdown` (CARD-027) and trimmed. Without one it's the file name without its extension.
-- **DOC-012** Its preview is its first paragraph: the first non-blank line that isn't a heading, a list item (`- `, `* `, `+ `, `1. `), a quote, a table row (`|`), a rule (`---`, `***`), an HTML comment or a fence, through `stripMarkdown`. A doc without one has `No text yet`.
-- **DOC-013** Its summary, by role:
-  - `spec`: `1 criterion` / `N criteria`, counting the list items under the first heading whose words include `criteria` (case aside), up to the next heading of its level or above. Without such a heading, the list items that start with a bold ID such as `**RAIL-001**`, as this repo's specs do. With neither, `No criteria yet`.
-  - `plan`: `1 slice` / `N slices`, counting the numbered items under the first heading whose words include `slice`, else every numbered item at the left edge. With none, `No slices yet`.
+- **DOC-012** Its preview is its first paragraph. That starts at the first non-blank line that isn't a heading, a list item (`- `, `* `, `+ `, `1. `), a quote, a table row (`|`), a rule (`---`, `***`), an HTML comment or a fence. It runs on until a blank line or one of those, its lines joined with spaces, through `stripMarkdown`. A doc without one has `No text yet`.
+- **DOC-013** Its summary, by role. A list item nested in another (indented 2 or more) is part of it and isn't counted on its own.
+  - `spec`: `1 criterion` / `N criteria`, counting the list items under the first heading whose words include `criteria` or `criterion` (case aside), up to the next heading of its level or above. Without such a heading, the list items that start with a bold ID such as `**RAIL-001**`, as this repo's specs do. With neither, or none counted, `No criteria yet`.
+  - `plan`: `1 slice` / `N slices`, counting the numbered items under the first heading whose words include `slice` or `slices`, else every numbered item at the left edge. With none, `No slices yet`.
   - `rules`: `1 command` / `N commands`, counting the list items that start with a code span (`` - `cargo test` ``) and the non-blank lines of fences marked `sh`, `bash`, `zsh`, `shell` or `console`. With none, `No commands yet`.
   - `intent`: its level-2 headings, in order, lowercased, joined with ` · ` (`desired outcome · success · out of scope`). With none, no summary.
-  - `doc`: `1 word` / `N words`, the text split on whitespace.
+  - `doc`: `1 word` / `N words`, the text split on whitespace, marks on their own (`#`, `-`, `|`) left out.
 - **DOC-014** Its short path is the path's last two parts (`team-billing/intent.md`), or the file name for a file at the folder's root (`CLAUDE.md`).
 
 ### On the board
@@ -77,8 +78,8 @@ Each of these is read from the file's text, again whenever it changes. Code fenc
 - **DOC-022** The status line, first that applies:
   - Its Claude is working: the sparkle twinkling and `Claude is writing…` with the light passing through it, as MOTION-034 has it.
   - Its Claude is waiting for the user: `Claude needs you`, in `status_waiting`.
-  - Within 4 s of the file changing on disk (DOC-053): `Changed in your editor · up to date`, `Changed by “<session title>” · up to date`, or `Changed by its Claude · up to date`.
-  - The file isn't there: `File not found`, and the face at 55% (DOC-056).
+  - The file isn't there: `File not found`, and the face's words at 55% (DOC-056). A file just deleted says so at once.
+  - Within 4 s of the file changing on disk (DOC-053): `Changed in your editor · up to date`, `Changed by “<session title>” · up to date`, or `Changed by its Claude · up to date`. A session no longer on the board reads as the editor. Nodus's own save (`by: nodus`) says nothing (DOC-055).
   - Otherwise `edited <time>`, the file's modified time as CARD-041 words it (`edited just now`, `edited 5m ago`, `edited 2d ago`, `edited Oct 3`), recomputed whenever the card is drawn again and at least every 30 s.
 - **DOC-023** A doc card is a thing on the board like a note: it's selected by a press or a marquee (BOARD-186, BOARD-187), dragged with the selection and saved where it lands, rounded (`docs:change`), and dropped on the dock it goes back. Frames hold it by its middle (FRAME), groups take it (GROUP), and links hold it as a box (LINK-010), so the user can draw `intent → spec → plan`. It's an obstacle for notes, views and drawings placed from then on (NOTE-005).
 - **DOC-024** A click on the card, or ↩ or `E` with it the one thing selected, opens it (DOC-030).

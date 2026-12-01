@@ -284,6 +284,8 @@ pub(crate) struct Inner {
     pub(crate) drawers: crate::drawer::Drawers,
     /// Rails' steps, and what their sessions did since (spec 23).
     pub(crate) rails: crate::rails::Rails,
+    /// Docs' files as last read, followed on disk (spec 24, DOC-050).
+    pub(crate) docs: Arc<crate::docs::DocFiles>,
 }
 
 impl Nodus {
@@ -432,6 +434,11 @@ impl Nodus {
             } else {
                 runner
             };
+            let docs = crate::docs::DocFiles::new(
+                &config.runtime,
+                Arc::clone(&sink),
+                crate::docs::editing_session(core.clone()),
+            );
             let updater = Updater::new(
                 Arc::new(CoreUpdaterApp(core.clone())),
                 config
@@ -479,6 +486,7 @@ impl Nodus {
                 coordinator_waits: crate::coordinator::Waits::default(),
                 drawers: crate::drawer::Drawers::default(),
                 rails: crate::rails::Rails::default(),
+                docs,
             }
         });
         config
@@ -587,6 +595,7 @@ impl Nodus {
         self.inner.remotes.close_all();
         self.inner.host.disconnect();
         self.inner.board.watcher().unwatch_all();
+        self.inner.docs.forget_all();
         self.inner.views.flush();
         self.inner.store.flush();
         self.inner.updater.on_will_quit();
@@ -595,6 +604,11 @@ impl Nodus {
     /// `window.api` (top level): app info, the open-card request, menu commands.
     pub fn app(&self) -> AppApi<'_> {
         AppApi { nodus: self }
+    }
+
+    /// `window.api.docs` (spec 24).
+    pub fn docs(&self) -> crate::DocsApi<'_> {
+        crate::DocsApi { nodus: self }
     }
 
     /// `window.api.settings`.
@@ -785,6 +799,7 @@ impl Nodus {
         let inner = &self.inner;
         inner.host.kill_project(project_id);
         inner.board.watcher().unwatch_project(project_id);
+        inner.docs.forget(project_id);
         let board = inner.store.read(|state| state.board(project_id).cloned());
         inner.views.remove_project_views(board.as_ref());
     }

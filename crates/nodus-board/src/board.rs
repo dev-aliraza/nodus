@@ -245,6 +245,7 @@ impl Board {
                 coordinator: board.coordinators.values().next().cloned(),
                 rails: sorted(board.rails.values(), |r| r.created_at),
                 tickets: sorted(board.tickets.values(), |t| t.created_at),
+                docs: sorted(board.docs.values(), |d| d.created_at),
                 viewport: board.viewport,
                 offline: false,
             };
