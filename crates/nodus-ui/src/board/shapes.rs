@@ -46,14 +46,14 @@ pub fn outline_line(kind: ShapeKind, r: Rect) -> Vec<Point> {
 }
 
 /// Whether a link can hold on to a node: an active card, a free note, a
-/// view or a shape, drawn.
-fn attachable(node: &FlowNode) -> bool {
+/// view, a shape or a doc (DOC-023), drawn.
+pub(crate) fn attachable(node: &FlowNode) -> bool {
     !node.hidden
         && match node.kind {
             NodeKind::Card { stack, .. } => stack.is_none(),
             NodeKind::Note { index } => index.is_some(),
             // RAIL-020: links hold a rail as a whole box.
-            NodeKind::View { .. } | NodeKind::Shape { .. } | NodeKind::Rail { .. } => true,
+            NodeKind::View { .. } | NodeKind::Shape { .. } | NodeKind::Rail { .. } | NodeKind::Doc { .. } => true,
             NodeKind::Archive { .. }
             | NodeKind::Pad
             | NodeKind::Section { .. }

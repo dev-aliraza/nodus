@@ -140,6 +140,19 @@ pub struct GoalNode<'a> {
     pub running: Option<nodus_domain::SessionStatus>,
 }
 
+/// A doc card (spec 24): the doc, its file and what its face says once
+/// it's been read, its status line with whether the file is gone (DOC-022),
+/// and, open in place (DOC-030), what its message line says (DOC-033).
+pub struct DocNode<'a> {
+    pub node: NodeState,
+    pub doc: &'a nodus_domain::BoardDoc,
+    pub read: Option<Rc<super::docs::ReadDoc>>,
+    pub status: (String, bool),
+    /// Drawn open in place: open, and not in the session window (DOC-035).
+    pub open: bool,
+    pub message: Option<String>,
+}
+
 /// The archive frame: the folded stack, or the open panel.
 pub struct ArchiveNode {
     pub node: NodeState,
@@ -298,6 +311,37 @@ impl BoardActions {
     pub fn edit_note(&self, note: &BoardNote, text: &str, cx: &mut App) {
         let (note, text) = (note.clone(), text.to_owned());
         self.with(cx, move |c, cx| c.edit_note(note, text, cx));
+    }
+
+    /// DOC-030: opens a doc in place, or gives it the keyboard when it's open.
+    pub fn open_doc(&self, doc_id: &str, cx: &mut App) {
+        let id = doc_id.to_owned();
+        self.with(cx, move |c, cx| c.open_doc(&id, cx));
+    }
+
+    /// DOC-034: folds an open doc back to its card.
+    pub fn collapse_doc(&self, doc_id: &str, cx: &mut App) {
+        let id = doc_id.to_owned();
+        self.with(cx, move |c, cx| c.collapse_doc(&id, cx));
+    }
+
+    /// DOC-035: a doc in the session window.
+    pub fn doc_to_window(&self, doc_id: &str, cx: &mut App) {
+        let id = doc_id.to_owned();
+        self.with(cx, move |c, cx| c.doc_to_window(&id, cx));
+    }
+
+    /// DOC-056: the card of a doc whose file is gone, off the board.
+    pub fn remove_doc(&self, doc_id: &str, cx: &mut App) {
+        let ids = vec![doc_id.to_owned()];
+        self.with(cx, move |c, cx| c.state.update(cx, |s, cx| s.remove_docs(ids, cx)));
+    }
+
+    /// DOC-031: an open doc resized to `rect`, kept at once and saved as
+    /// its text's size; the live box it had while resized goes after.
+    pub fn resize_doc(&self, doc_id: &str, rect: Rect, cx: &mut App) {
+        let id = doc_id.to_owned();
+        self.with(cx, move |c, cx| c.resize_doc(&id, rect, cx));
     }
 
     /// SCHED-036: opens a tile's last run.
@@ -508,6 +552,12 @@ pub trait NodeRenderers: 'static {
     fn goal(&self, node: GoalNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
         let _ = (board, window);
         placeholder(&node.node, node.goal.title.clone(), cx)
+    }
+
+    /// A doc card (spec 24).
+    fn doc(&self, node: DocNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
+        let _ = (board, window);
+        placeholder(&node.node, node.doc.path.clone(), cx)
     }
 
     /// `ViewNode` (spec 04): the views' own renderer ([`ViewRenderer`])

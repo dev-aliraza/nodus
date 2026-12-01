@@ -520,8 +520,14 @@ impl BoardCanvas {
             // SPLIT-022: the board pans to the card the keyboard was in, so to it last.
             closed.sort_by_key(|id| self.last_focused.as_ref() == Some(id));
             for id in closed {
-                self.expand_after_modal(&id, cx);
+                if crate::terminal::panes::pane_doc(&id).is_some() {
+                    self.open_after_pane(&id, cx);
+                } else {
+                    self.expand_after_modal(&id, cx);
+                }
             }
+            // DOC-035: a doc in a pane is drawn compact on the board.
+            self.rebuild(cx);
         }
         self.last_focused = focused;
         cx.notify();
@@ -638,6 +644,7 @@ impl BoardCanvas {
             flights: &mut self.flights,
             now,
             draft_id: &self.draft_id,
+            in_window: &self.last_in_modal,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {
@@ -756,6 +763,19 @@ impl BoardCanvas {
     }
 
     /// `screenToFlowPosition`.
+    /// A node's box in the window as it's placed now (the test driver's
+    /// `node`): x, y, w, h in points, and its z as drawn.
+    pub fn node_on_screen(&self, id: &str) -> Option<(f64, f64, f64, f64, i32)> {
+        let n = self.node(id)?;
+        let (x, y) = viewport::to_screen(self.viewport, n.position.x, n.position.y);
+        let (ox, oy) = (
+            f64::from(f32::from(self.bounds.origin.x)),
+            f64::from(f32::from(self.bounds.origin.y)),
+        );
+        let zoom = self.viewport.zoom;
+        Some((ox + x, oy + y, n.size.w * zoom, n.size.h * zoom, n.z_drawn()))
+    }
+
     pub(crate) fn to_flow(&self, p: GPoint<Pixels>) -> Point {
         let (x, y) = self.local(p);
         let (fx, fy) = viewport::to_flow(self.viewport, x, y);
@@ -909,8 +929,8 @@ impl BoardCanvas {
         self.fly_to(to, duration_ms, cx);
     }
 
-    /// `fitActive` (BOARD-032): the active cards, free notes, views and the
-    /// sections holding cards; or with none, the archive and room right of it.
+    /// `fitActive` (BOARD-032): the active cards, free notes, views, docs and
+    /// the sections holding cards; or with none, the archive and room right of it.
     pub fn fit_active(&mut self, duration_ms: f64, cx: &mut Context<'_, Self>) {
         let Some(board) = &self.board else { return };
         let mut ids: Vec<String> = board
@@ -925,7 +945,8 @@ impl BoardCanvas {
             .filter(|n| n.session_id.is_none())
             .map(|n| n.id.clone())
             .collect();
-        let views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        let mut views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        views.extend(board.docs.iter().map(|d| d.id.clone()));
         if !ids.is_empty() || !notes.is_empty() || !views.is_empty() {
             let frames = layout::section_views(&board.sections, &board.cards)
                 .into_iter()

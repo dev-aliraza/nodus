@@ -503,6 +503,14 @@ impl BoardCanvas {
             self.clear_selection(cx);
             return;
         }
+        // DOC-024: a click on a doc's card opens it; on an open doc's title
+        // bar, it takes the keyboard (as BOARD-042 has a card's terminal).
+        if let NodeKind::Doc { .. } = node.kind {
+            if !modifier {
+                self.open_doc(id, cx);
+            }
+            return;
+        }
         // BOARD-038.
         if node.is_draft() {
             if click_count == 1 {
@@ -869,6 +877,7 @@ impl BoardCanvas {
                         | NodeKind::Tile { .. }
                         | NodeKind::Goal { .. }
                         | NodeKind::Rail { .. }
+                        | NodeKind::Doc { .. }
                 )
             {
                 let pos = n.position;
@@ -1058,6 +1067,10 @@ impl BoardCanvas {
             .iter()
             .filter(|n| matches!(n.kind, NodeKind::Rail { .. }))
             .collect();
+        let moved_docs: Vec<&FlowNode> = moved
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Doc { .. }))
+            .collect();
         // TICKET-014: free notes let go with their centre over a rail become
         // its tickets, each rail's in one go; one with no words goes back.
         let mut onto_rails: Vec<(String, Vec<String>)> = Vec::new();
@@ -1194,6 +1207,14 @@ impl BoardCanvas {
                 bounced.push((n.id.clone(), Point { x: rail.x, y: rail.y }));
             }
         }
+        // DOC-023: so does a doc.
+        for n in &moved_docs {
+            let NodeKind::Doc { index } = n.kind else { continue };
+            let Some(doc) = board.docs.get(index) else { continue };
+            if is_in_archive(n.position, zone, n.size) || is_on_pad(n.position, pad, n.size) {
+                bounced.push((n.id.clone(), Point { x: doc.x, y: doc.y }));
+            }
+        }
         for (id, back) in &bounced {
             if let Some(n) = self.node_mut(id) {
                 n.position = *back;
@@ -1274,6 +1295,11 @@ impl BoardCanvas {
             .filter(|n| !is_bounced(&n.id))
             .map(|n| (n.id.clone(), n.position))
             .collect();
+        let docs_moved: Vec<(String, Point)> = moved_docs
+            .iter()
+            .filter(|n| !is_bounced(&n.id))
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
         // TICKET-014, TICKET-015: notes going onto a rail stay where they
         // were let go until they're its tickets, and a card until it's put
         // on it or goes back.
@@ -1296,6 +1322,7 @@ impl BoardCanvas {
                 for view in views {
                     s.patch_view(view, cx);
                 }
+                s.move_docs(&docs_moved, cx);
             });
             c.move_shapes(&shapes_moved, cx);
             c.move_tiles(&tiles_moved, cx);
@@ -1516,7 +1543,12 @@ impl BoardCanvas {
         let note_sel = self.selected_notes();
         let view_sel = self.selected_views();
         let shape_sel = self.selected_shapes();
-        let any = !sel.is_empty() || !note_sel.is_empty() || !view_sel.is_empty() || !shape_sel.is_empty();
+        let doc_sel = self.selected_docs();
+        let any = !sel.is_empty()
+            || !note_sel.is_empty()
+            || !view_sel.is_empty()
+            || !shape_sel.is_empty()
+            || !doc_sel.is_empty();
         let plain = !m.platform && !m.control && !m.alt;
         match key.as_str() {
             // BOARD-160.
@@ -1583,6 +1615,10 @@ impl BoardCanvas {
                         }
                         c.archive_cards(&sel, cx);
                         c.delete_views(&view_sel, cx);
+                        // DOC-027: the cards go; their files stay.
+                        if !doc_sel.is_empty() {
+                            c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
+                        }
                     },
                     cx,
                 );
@@ -1603,6 +1639,16 @@ impl BoardCanvas {
                 {
                     // SHAPE-012: Return writes in the one selected shape.
                     self.set_renaming(Some(one.clone()), cx);
+                    true
+                } else if let [one] = doc_sel.as_slice()
+                    && sel.is_empty()
+                    && note_sel.is_empty()
+                    && shape_sel.is_empty()
+                    && view_sel.is_empty()
+                {
+                    // DOC-024: Return opens the one thing selected, a doc.
+                    let one = one.clone();
+                    self.open_doc(&one, cx);
                     true
                 } else {
                     false
@@ -1673,7 +1719,8 @@ impl BoardCanvas {
                         })
                         .unwrap_or_default();
                     if active.is_empty() {
-                        return false;
+                        // DOC-024, DOC-034: or opens or folds the docs.
+                        return self.toggle_docs(&doc_sel, cx);
                     }
                     let expand = active.iter().any(|e| !e);
                     self.expand_cards(&sel, expand, cx);

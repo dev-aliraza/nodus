@@ -43,7 +43,13 @@ impl BoardApi<'_> {
                 self.nodus.inner.capture.board_opened(project_id);
                 match route {
                     Some(route) => route.load_board().await,
-                    None => self.nodus.inner.board.load(project_id).on("board:load"),
+                    None => {
+                        let snapshot = self.nodus.inner.board.load(project_id).on("board:load")?;
+                        // DOC-050: its docs' files read, and followed.
+                        let folder = PathBuf::from(&snapshot.project.repo_path);
+                        self.nodus.inner.docs.follow(project_id, &folder, &snapshot.docs);
+                        Ok(snapshot)
+                    }
                 }
             })
             .await

@@ -87,6 +87,14 @@ pub fn open_main_window(cx: &mut App) -> Option<WindowHandle<gpui::base::Root>> 
                     })
                     .detach();
                 }
+                // DOC-050: docs' files are read again as the window gains focus.
+                let state = view.read(cx).state.clone();
+                cx.observe_window_activation(window, move |_, window, cx| {
+                    if window.is_window_active() {
+                        state.update(cx, crate::state::AppState::refresh_docs);
+                    }
+                })
+                .detach();
                 gpui::base::Root::new(view, window, cx)
             })
         })

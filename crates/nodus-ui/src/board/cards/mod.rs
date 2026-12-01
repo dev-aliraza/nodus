@@ -26,6 +26,7 @@ pub mod anim;
 pub mod archive_zone;
 pub mod border;
 pub mod coordinator;
+pub mod doc;
 pub mod drawer;
 pub mod expanded_card;
 pub mod goal;
@@ -401,6 +402,8 @@ pub enum Resized {
     Note(Box<BoardNote>),
     /// A shape, by id (SHAPE-011).
     Shape(String),
+    /// An open doc, by id (DOC-031).
+    Doc(String),
 }
 
 /// The board actions cards, notes and the archive use (`BoardActions` in

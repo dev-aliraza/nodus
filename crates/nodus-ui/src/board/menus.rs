@@ -206,6 +206,7 @@ impl BoardCanvas {
             NodeKind::Shape { index } => self.shape_menu(&board.shapes[*index], &me),
             NodeKind::Tile { index } => self.tile_menu(&board.tiles[*index], &me),
             NodeKind::Goal { index } => self.goal_menu(&board.goals[*index], &me),
+            NodeKind::Doc { index } => self.doc_menu(&board.docs[*index], &board.project.repo_path, &me),
             // RAIL-030: a rail's menu; a read-only board's has none.
             NodeKind::Rail { index } => {
                 let items = self.rail_menu(&board.rails[*index], &me);
@@ -581,6 +582,66 @@ impl BoardCanvas {
                 c.remove_section(&remove, cx);
             }),
         ]
+    }
+
+    /// DOC-025: a doc's menu: `Open`, `Open in the session window`, then
+    /// where its file is, then taking it off; its Claude comes with Part 3.
+    /// Remove acts on the selected docs when this one is among them. A
+    /// read-only board's has `Open` and `Copy path` only.
+    fn doc_menu(&self, doc: &nodus_domain::BoardDoc, folder: &str, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        let open_id = doc.id.clone();
+        let open = item(me, "Open", Icon::FileText, move |c, cx| c.open_doc(&open_id, cx)).hint(keys("↩"));
+        let window_id = doc.id.clone();
+        let in_window = item(me, "Open in the session window", Icon::Maximize2, move |c, cx| {
+            c.doc_to_window(&window_id, cx);
+        });
+        let copy = doc.path.clone();
+        let copy_path = MenuItem::Item {
+            label: "Copy path".into(),
+            icon: None,
+            hint: None,
+            danger: false,
+            disabled: false,
+            on_select: Rc::new(move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))),
+        };
+        if self.read_only() {
+            return vec![open, copy_path];
+        }
+        let file = std::path::Path::new(folder).join(&doc.path);
+        // Off while the file isn't there (DOC-056).
+        let there = file.is_file();
+        let reveal = MenuItem::Item {
+            label: if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in Explorer"
+            }
+            .into(),
+            icon: Some(Icon::FolderOpen),
+            hint: None,
+            danger: false,
+            disabled: !there,
+            on_select: Rc::new(move |_, _| nodus_platform::shell::show_item_in_folder(&file)),
+        };
+        let sel = self.selected_docs();
+        let ids = if sel.contains(&doc.id) && sel.len() > 1 {
+            sel
+        } else {
+            vec![doc.id.clone()]
+        };
+        [open, in_window, MenuItem::Separator, reveal, copy_path]
+            .into_iter()
+            .chain(self.thing_items(&doc.id, me))
+            .chain([
+                MenuItem::Separator,
+                item(me, "Remove from board", Icon::Trash2, move |c, cx| {
+                    let ids = ids.clone();
+                    c.state.update(cx, |s, cx| s.remove_docs(ids, cx));
+                })
+                .hint(keys("⌫"))
+                .danger(),
+            ])
+            .collect()
     }
 
     /// The note menu: acts on the selected notes when this one is among them.
