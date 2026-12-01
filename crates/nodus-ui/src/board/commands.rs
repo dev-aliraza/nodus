@@ -84,11 +84,12 @@ impl BoardCanvas {
     }
 
     /// Notes sit on top of cards, and views among them, so new cards (and
-    /// notes) keep clear of both (`notesInTheWay`).
+    /// notes) keep clear of both (`notesInTheWay`), and of docs (DOC-023).
     pub(crate) fn notes_in_the_way(&self) -> Vec<nodus_domain::Rect> {
         let Some(board) = &self.board else { return Vec::new() };
         let mut out = note_obstacles(&board.notes);
         out.extend(view_obstacles(&board.views));
+        out.extend(board.docs.iter().map(nodus_domain::BoardDoc::rect));
         out
     }
 

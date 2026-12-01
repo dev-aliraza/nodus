@@ -909,8 +909,8 @@ impl BoardCanvas {
         self.fly_to(to, duration_ms, cx);
     }
 
-    /// `fitActive` (BOARD-032): the active cards, free notes, views and the
-    /// sections holding cards; or with none, the archive and room right of it.
+    /// `fitActive` (BOARD-032): the active cards, free notes, views, docs and
+    /// the sections holding cards; or with none, the archive and room right of it.
     pub fn fit_active(&mut self, duration_ms: f64, cx: &mut Context<'_, Self>) {
         let Some(board) = &self.board else { return };
         let mut ids: Vec<String> = board
@@ -925,7 +925,8 @@ impl BoardCanvas {
             .filter(|n| n.session_id.is_none())
             .map(|n| n.id.clone())
             .collect();
-        let views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        let mut views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
+        views.extend(board.docs.iter().map(|d| d.id.clone()));
         if !ids.is_empty() || !notes.is_empty() || !views.is_empty() {
             let frames = layout::section_views(&board.sections, &board.cards)
                 .into_iter()

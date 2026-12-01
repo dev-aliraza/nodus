@@ -91,7 +91,7 @@ pub fn rightmost_card(board: &BoardState) -> Option<&BoardNode> {
 
 /// What a note or view put up by a session keeps clear of: active cards,
 /// notes not stuck to a card, views but the one called `except`, shapes,
-/// tiles and rails (NOTE-005; views.ts's `obstacles`).
+/// tiles, rails and docs (NOTE-005; views.ts's `obstacles`).
 pub fn obstacles(board: &BoardState, except: Option<&str>) -> Vec<Rect> {
     let rect = |x: f64, y: f64, size: Size| Rect {
         x,
@@ -121,6 +121,8 @@ pub fn obstacles(board: &BoardState, except: Option<&str>) -> Vec<Rect> {
         .chain(board.tiles.values().map(nodus_domain::BoardTile::rect))
         // And rails, as they're drawn (RAIL-020).
         .chain(crate::rails::rail_rects(board).into_iter().map(|(_, r)| r))
+        // And doc cards (DOC-023).
+        .chain(board.docs.values().map(nodus_domain::BoardDoc::rect))
         .collect()
 }
 

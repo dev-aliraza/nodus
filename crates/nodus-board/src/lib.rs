@@ -19,6 +19,7 @@ pub mod cards;
 pub mod compose;
 pub mod coordinator;
 mod create;
+pub mod docs;
 pub mod drawing;
 pub mod frames;
 pub mod geometry;
@@ -143,4 +144,7 @@ pub enum BoardError {
     /// What the user asked for can't be done; the text says why (spec 21).
     #[error("{0}")]
     Invalid(String),
+    /// A doc couldn't be put up or changed (spec 24).
+    #[error(transparent)]
+    Doc(#[from] docs::DocError),
 }

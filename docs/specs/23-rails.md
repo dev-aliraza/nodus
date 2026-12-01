@@ -70,9 +70,9 @@ Sources (new files marked so):
 
 ## Making a rail
 
-- **RAIL-010** The title bar's `New` menu (09 BOARD-147) has `New rail` (the `TrainTrack` icon, lucide `train-track`) after `New goal…` and before the coordinator's item, which now follows it (COORD-010). A server's or read-only board has no `New`.
+- **RAIL-010** The board's New grid (09 BOARD-147) has a `Rail` tile (the `TrainTrack` icon, lucide `train-track`; `A work queue that runs tickets`) first in its Work group, before `Goal…` (GOAL-014). A server's board has no `Rail`, and a read-only board no `New session` at all. Changed after 1.0.39: it was `New rail` in the `New` menu, after `New goal…` and before the coordinator's item.
 - **RAIL-011** The board's menu has `New rail here` after `New goal here…`, off over the dock and on a read-only board.
-- **RAIL-012** `rails:create` puts a new rail (RAIL-002) with its top-left corner at `at` (the board menu's spot) or, from the `New` menu, its middle at the middle of the view. When that box isn't clear of the board's things, frames and the dock, it goes to the nearest free spot (`find_free_spot`). The board pans to show it and opens its name for writing.
+- **RAIL-012** `rails:create` puts a new rail (RAIL-002) with its top-left corner at `at` (the board menu's spot) or, from the New grid, its middle at the middle of the view. When that box isn't clear of the board's things, frames and the dock, it goes to the nearest free spot (`find_free_spot`). The board pans to show it and opens its name for writing.
 - **RAIL-013** The name is written in place over the header (placeholder `Rail name`), as a frame is renamed: Return or leaving the field keeps it, Esc leaves it as it was, and an empty name is `Rail`. A double-click on the name, or `Rename` in its menu, writes it again.
 
 ## On the board
@@ -315,7 +315,7 @@ Sources (new files marked so):
 - **RAIL-144** What's new (06 UPD-098) gets a slide for the release rails come in: title `Rails run your tickets`, text `A rail is a work queue: each ticket gets its own session and pull request, in the order it needs.`, pictures `<version>-rails-{light,dark}.jpg` of a Code → Review → Release line mid-run.
 - **RAIL-145** The action dialog's global hint (05 ACT-071) says `A global button, in the actions bar of all your projects. Claude writes its prompt to work in any repository.` (it said `actions rail`), so the app has one kind of rail. Code names (`ActionRail`, `ProjectRail`) stay.
 - **RAIL-147** The empty board's hint (09 BOARD-146) doesn't show while the board has rails or tickets, whose sessions aren't drawn: it covered a rail's header.
-- **RAIL-146** The `New` menu's order is now `New session`, `New terminal`, `New view…`, a separator, `New automation…`, `New goal…`, `New rail`, then the coordinator's item (COORD-010, GOAL-014 and SCHED-045 say where theirs sit).
+- **RAIL-146** `New session` is the board's split button and its chevron's New grid holds the rest in three groups (09 BOARD-147): Sessions (`Terminal`, the coordinator's tile), Work (`Rail`, `Goal…`) and Watch (`View…`, `Automation…`); COORD-010, GOAL-014 and SCHED-045 say where theirs sit. Changed after 1.0.39: the `New` menu's order was `New session`, `New terminal`, `New view…`, a separator, `New automation…`, `New goal…`, `New rail`, then the coordinator's item.
 
 ## Not covered yet
 

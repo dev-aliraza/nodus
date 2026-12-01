@@ -25,8 +25,8 @@ use super::layout::{note_pad_rect, pad_sheet_spot};
 use super::moments::{self, Arrival};
 use super::node_view::{self, NodeView};
 use super::nodes::{
-    ArchiveNode, BoardCx, CardNode, GoalNode, NodeRenderers, NodeState, NoteNode, PadNode, ShapeNode, StackPlace,
-    StackStyle, TileNode, ViewNode, renderers,
+    ArchiveNode, BoardCx, CardNode, DocNode, GoalNode, NodeRenderers, NodeState, NoteNode, PadNode, ShapeNode,
+    StackPlace, StackStyle, TileNode, ViewNode, renderers,
 };
 use super::scene::{FlowNode, NodeKind, paint_order};
 use super::section::SectionProps;
@@ -170,7 +170,7 @@ impl BoardCanvas {
                 }
             }
             NodeKind::Pad | NodeKind::View { .. } => Motion::None,
-            NodeKind::Tile { .. } | NodeKind::Goal { .. } => {
+            NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } => {
                 if self.moving_section {
                     Motion::None
                 } else {
@@ -265,6 +265,7 @@ impl BoardCanvas {
                 | NodeKind::Shape { .. }
                 | NodeKind::Tile { .. }
                 | NodeKind::Goal { .. }
+                | NodeKind::Doc { .. }
         );
         NodeMoment {
             arrival: arrives.then(|| self.moments.arrival(&node.id, now)).flatten(),
@@ -479,6 +480,36 @@ impl BoardCanvas {
                         node: state,
                         goal,
                         running,
+                    },
+                    board,
+                    window,
+                    cx,
+                )
+            }
+            NodeKind::Doc { index } => {
+                let doc = &snapshot.docs[*index];
+                let (face, status) = {
+                    let s = self.state.read(cx);
+                    let read = s.docs.read.get(&doc.id);
+                    let change = s.docs.changes.get(&doc.id);
+                    let title = |id: &str| {
+                        snapshot
+                            .cards
+                            .iter()
+                            .find(|c| c.node.session_id == id)
+                            .map(super::layout::card_title)
+                    };
+                    (
+                        read.map(|r| r.face.clone()),
+                        super::cards::doc::status_line(read, change, crate::parity::now_ms(cx), title),
+                    )
+                };
+                renderers.doc(
+                    DocNode {
+                        node: state,
+                        doc,
+                        face,
+                        status,
                     },
                     board,
                     window,
