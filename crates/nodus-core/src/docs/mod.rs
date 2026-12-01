@@ -4,12 +4,15 @@
 
 mod files;
 
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use nodus_board::docs::{DocCard, DocPatch, PutDoc};
+use nodus_board::docs::{
+    AddedDocs, DocCard, DocError, DocPatch, NOT_ON_SERVERS, NewDocKind, PutDoc, doc_path, new_doc_path, new_doc_text,
+};
 use nodus_board::geometry::Point;
-use nodus_domain::{BoardDoc, DocFile, SessionStatus};
+use nodus_domain::{BoardDoc, DocFile, SessionStatus, js};
 
 use crate::error::OnChannel;
 use crate::nodus::Inner;
@@ -17,8 +20,6 @@ use crate::{CommandError, CommandResult, Nodus};
 
 pub(crate) use files::DocFiles;
 
-/// DOC-006.
-const NOT_ON_SERVERS: &str = "Docs aren’t on server boards yet";
 /// DOC-004.
 const GONE: &str = "That doc is gone";
 
@@ -55,6 +56,67 @@ impl DocsApi<'_> {
                     inner.follow_docs(project_id);
                 }
                 Ok(put)
+            })
+            .await
+    }
+
+    /// `docs:create` (DOC-062…DOC-064): New doc. Writes the new file, its
+    /// folders made, an intent's template or a blank page's title, at
+    /// `docs/work/<slug>/` (the slug stepping past files already there);
+    /// never commits it. Its card goes with its top left at `x`, `y`,
+    /// moved to the nearest free spot.
+    pub async fn create(
+        &self,
+        project_id: &str,
+        kind: NewDocKind,
+        name: &str,
+        x: f64,
+        y: f64,
+    ) -> CommandResult<BoardDoc> {
+        const CHANNEL: &str = "docs:create";
+        self.local(project_id, CHANNEL)?;
+        self.nodus
+            .on_core(async {
+                let inner = &self.nodus.inner;
+                if js::trim(name).is_empty() {
+                    return Err(DocError::NoName).on(CHANNEL);
+                }
+                let folder = inner.board.doc_folder(project_id).on(CHANNEL)?;
+                let held: Vec<String> = inner.board.docs(project_id).into_iter().map(|d| d.path).collect();
+                if held.len() >= BoardDoc::MAX {
+                    return Err(DocError::TooMany).on(CHANNEL);
+                }
+                let path = new_doc_path(kind, name, |p| {
+                    held.iter().any(|h| h == p) || folder.join(p).symlink_metadata().is_ok()
+                });
+                // Its folders may lead out of the project by a symbolic link.
+                let path = doc_path(&folder, &path).on(CHANNEL)?;
+                write_new(&folder.join(&path), &new_doc_text(kind, name))
+                    .map_err(|err| CommandError::new(CHANNEL, format!("Couldn’t write {path}: {err}")))?;
+                let put = inner
+                    .board
+                    .put_doc(project_id, &path, Point { x, y }, None)
+                    .on(CHANNEL)?;
+                inner.follow_docs(project_id);
+                Ok(put.doc)
+            })
+            .await
+    }
+
+    /// `docs:add` (DOC-070, DOC-071): files dropped on the board, the first
+    /// card's middle at `x`, `y`. Each markdown file in the project goes up
+    /// (or gives the card it has); the rest are left out, with why.
+    pub async fn add(&self, project_id: &str, paths: &[String], x: f64, y: f64) -> CommandResult<AddedDocs> {
+        const CHANNEL: &str = "docs:add";
+        self.local(project_id, CHANNEL)?;
+        self.nodus
+            .on_core(async {
+                let inner = &self.nodus.inner;
+                let added = inner.board.add_docs(project_id, paths, Point { x, y }).on(CHANNEL)?;
+                if added.docs.iter().any(|d| d.card == DocCard::New) {
+                    inner.follow_docs(project_id);
+                }
+                Ok(added)
             })
             .await
     }
@@ -138,6 +200,16 @@ impl Inner {
                 .then_some(session_id)
         })
     }
+}
+
+/// DOC-064: a new doc's file written, its folders made. One that appeared
+/// meanwhile is never written over.
+fn write_new(abs: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(abs)?;
+    file.write_all(text.as_bytes())
 }
 
 /// Who changed a doc's file, for the files' events (DOC-053).

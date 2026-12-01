@@ -164,12 +164,7 @@ impl Render for DocPane {
                         .find(|c| c.node.session_id == id)
                         .map(crate::board::layout::card_title)
                 };
-                crate::board::docs::change_message(
-                    &d.path,
-                    s.docs.changes.get(&self.doc_id),
-                    crate::parity::now_ms(cx),
-                    title,
-                )
+                crate::board::docs::doc_message(&s.docs, d, crate::parity::now_ms(cx), title)
             });
             (doc, read, message)
         };

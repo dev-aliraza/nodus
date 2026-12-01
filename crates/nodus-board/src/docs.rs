@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use nodus_domain::{BoardDoc, is_markdown, js};
 use nodus_store::BoardState;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Map;
 
 use crate::geometry::{Point, Size, dock_rect, find_free_spot};
@@ -23,6 +23,9 @@ const DOC_SIZE: Size = Size {
     w: BoardDoc::W,
     h: BoardDoc::H,
 };
+
+/// DOC-006, DOC-135: what every doc command and tool says on a server's board.
+pub const NOT_ON_SERVERS: &str = "Docs aren’t on server boards yet";
 
 /// Why a doc couldn't be put up or changed, in the words the window shows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -44,6 +47,9 @@ pub enum DocError {
     /// DOC-004.
     #[error("That doc is gone")]
     Gone,
+    /// DOC-062: New doc without a name.
+    #[error("name is required")]
+    NoName,
 }
 
 /// Whether a doc's card was put up just now, or was there already.
@@ -249,6 +255,126 @@ pub fn put_doc(
     })
 }
 
+/// What New doc makes (DOC-062): an intent from its template, or a blank
+/// page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewDocKind {
+    #[default]
+    Intent,
+    Blank,
+}
+
+impl NewDocKind {
+    /// DOC-062: the file's name in its folder.
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Intent => "intent.md",
+            Self::Blank => "notes.md",
+        }
+    }
+}
+
+/// DOC-064: the line a new doc's caret starts on, from 0: its third.
+pub const NEW_DOC_CARET_LINE: usize = 2;
+
+/// DOC-063: how long a slug is, at most.
+const SLUG_MAX: usize = 60;
+
+/// DOC-070: how far each next file of a drop steps down and right.
+pub const DROP_STEP: f64 = 32.0;
+
+/// DOC-063: a new doc's folder name: the name lowercased, each run of
+/// characters other than `a`–`z` and `0`–`9` made one `-`, `-` trimmed
+/// from its ends, cut to 60 (and trimmed again where the cut leaves a
+/// `-`); `untitled` when nothing's left.
+pub fn doc_slug(name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    // ASCII only, so a byte is a UTF-16 unit.
+    let slug = slug[..slug.len().min(SLUG_MAX)].trim_end_matches('-');
+    if slug.is_empty() {
+        "untitled".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// DOC-062, DOC-063: the path a new doc gets, `docs/work/<slug>/intent.md`
+/// or `…/notes.md`, its slug taking `-2`, `-3`… while `taken` says that
+/// path is already there.
+pub fn new_doc_path(kind: NewDocKind, name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let slug = doc_slug(name);
+    let at = |slug: &str| format!("docs/work/{slug}/{}", kind.file());
+    let mut path = at(&slug);
+    let mut n = 2;
+    while taken(&path) {
+        path = at(&format!("{slug}-{n}"));
+        n += 1;
+    }
+    path
+}
+
+/// DOC-064: what a new doc's file holds: the intent's template, or a blank
+/// page's title, `name` trimmed as typed.
+pub fn new_doc_text(kind: NewDocKind, name: &str) -> String {
+    let name = js::trim(name);
+    match kind {
+        NewDocKind::Intent => {
+            format!("# {name}\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n")
+        }
+        NewDocKind::Blank => format!("# {name}\n\n"),
+    }
+}
+
+/// DOC-070: where the `nth` new card of a drop at `at` goes before it's
+/// moved clear: the first with its middle at the drop point, each next one
+/// 32 units down and right of the one before. Its top left.
+pub fn dropped_doc_spot(at: Point, nth: usize) -> Point {
+    let step = DROP_STEP * nth as f64;
+    Point {
+        x: at.x - BoardDoc::W / 2.0 + step,
+        y: at.y - BoardDoc::H / 2.0 + step,
+    }
+}
+
+/// `docs:add` (DOC-070, DOC-071): the cards the files went up as or
+/// already had, in the order they came, and why each file left out was.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AddedDocs {
+    pub docs: Vec<PutDoc>,
+    pub left_out: Vec<DocError>,
+}
+
+/// DOC-070, DOC-071 on a board in hand: each file, as [`doc_path`] gave
+/// it, put up for a drop at `at`, a file with a card already giving that
+/// one. A file [`doc_path`] refused (outside the folder, not markdown) is
+/// left out, and so is one past a board's 200.
+pub fn add_docs(board: &mut BoardState, paths: Vec<Result<String, DocError>>, at: Point, now: f64) -> AddedDocs {
+    let mut added = AddedDocs::default();
+    let mut nth = 0;
+    for path in paths {
+        let put = path.and_then(|path| put_doc(board, &path, dropped_doc_spot(at, nth), None, now));
+        match put {
+            Ok(put) => {
+                if put.card == DocCard::New {
+                    nth += 1;
+                }
+                added.docs.push(put);
+            }
+            Err(err) => added.left_out.push(err),
+        }
+    }
+    added
+}
+
 /// `docs:change` on a board in hand: moved (rounded), opened or folded,
 /// resized within bounds (DOC-001, DOC-031).
 pub fn change_doc(board: &mut BoardState, id: &str, patch: &DocPatch) -> Result<BoardDoc, DocError> {
@@ -305,6 +431,16 @@ impl Board {
         Ok(self
             .store
             .update(|state| put_doc(state.board_mut(project_id), &path, at, from, now))?)
+    }
+
+    /// `docs:add` (DOC-070, DOC-071): files dropped on the board at `at`.
+    pub fn add_docs(&self, project_id: &str, paths: &[String], at: Point) -> Result<AddedDocs, BoardError> {
+        let folder = self.doc_folder(project_id)?;
+        let paths: Vec<Result<String, DocError>> = paths.iter().map(|p| doc_path(&folder, p)).collect();
+        let now = self.now();
+        Ok(self
+            .store
+            .update(|state| add_docs(state.board_mut(project_id), paths, at, now)))
     }
 
     /// `docs:change` (DOC-004).
@@ -513,6 +649,123 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert!(board.links.values().next().is_none());
         assert_eq!(board.groups.values().next().unwrap().members, [b, c]);
+    }
+
+    #[test]
+    fn doc_063_slugs_a_new_docs_name() {
+        assert_eq!(doc_slug("Saved searches"), "saved-searches");
+        assert_eq!(doc_slug("  Team billing: v2!! "), "team-billing-v2");
+        assert_eq!(doc_slug("--Café & crème--"), "caf-cr-me");
+        assert_eq!(doc_slug("Ünïcode"), "n-code");
+        assert_eq!(doc_slug("???"), "untitled");
+        assert_eq!(doc_slug(""), "untitled");
+        assert_eq!(doc_slug(&"a".repeat(100)), "a".repeat(60));
+        assert_eq!(
+            doc_slug(&format!("{} b", "a".repeat(59))),
+            "a".repeat(59),
+            "a cut that ends on - is trimmed"
+        );
+    }
+
+    #[test]
+    fn doc_062_063_a_new_docs_path_steps_past_files_already_there() {
+        let none = |_: &str| false;
+        assert_eq!(
+            new_doc_path(NewDocKind::Intent, "Saved searches", none),
+            "docs/work/saved-searches/intent.md"
+        );
+        assert_eq!(
+            new_doc_path(NewDocKind::Blank, "Saved searches", none),
+            "docs/work/saved-searches/notes.md"
+        );
+        let there = [
+            "docs/work/saved-searches/intent.md",
+            "docs/work/saved-searches-2/intent.md",
+        ];
+        assert_eq!(
+            new_doc_path(NewDocKind::Intent, "Saved searches", |p| there.contains(&p)),
+            "docs/work/saved-searches-3/intent.md"
+        );
+        assert_eq!(
+            new_doc_path(NewDocKind::Blank, "Saved searches", |p| there.contains(&p)),
+            "docs/work/saved-searches/notes.md",
+            "a blank page beside the intent is free"
+        );
+        assert_eq!(
+            new_doc_path(NewDocKind::Intent, " ", none),
+            "docs/work/untitled/intent.md"
+        );
+    }
+
+    #[test]
+    fn doc_064_a_new_docs_text_and_where_its_caret_starts() {
+        let intent = new_doc_text(NewDocKind::Intent, "  Saved searches ");
+        assert_eq!(
+            intent,
+            "# Saved searches\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n"
+        );
+        let blank = new_doc_text(NewDocKind::Blank, "Saved searches");
+        assert_eq!(blank, "# Saved searches\n\n");
+        // The third line: the blank one between the title and the first
+        // section, and the end of a blank page.
+        let lines: Vec<&str> = intent.split('\n').collect();
+        assert_eq!(
+            (
+                lines[NEW_DOC_CARET_LINE - 1],
+                lines[NEW_DOC_CARET_LINE],
+                lines[NEW_DOC_CARET_LINE + 1]
+            ),
+            ("", "", "")
+        );
+        assert_eq!(lines[NEW_DOC_CARET_LINE + 2], "## Desired outcome");
+        assert_eq!(blank.split('\n').nth(NEW_DOC_CARET_LINE), Some(""));
+        assert_eq!(
+            serde_json::from_str::<NewDocKind>("\"blank\"").unwrap(),
+            NewDocKind::Blank
+        );
+    }
+
+    #[test]
+    fn doc_070_071_dropped_files_go_up_where_they_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut board = BoardState::default();
+        let old = put_doc(&mut board, "docs/old.md", at(4000.0, 4000.0), None, 1.0)
+            .unwrap()
+            .doc;
+        let given = [
+            folder.join("docs/a.md").to_string_lossy().into_owned(),
+            dir.path().join("elsewhere.md").to_string_lossy().into_owned(),
+            folder.join("docs/old.md").to_string_lossy().into_owned(),
+            folder.join("notes.txt").to_string_lossy().into_owned(),
+            folder.join("docs/b.MD").to_string_lossy().into_owned(),
+        ];
+        let paths = given.iter().map(|p| doc_path(&folder, p)).collect();
+        let added = add_docs(&mut board, paths, at(1000.0, 600.0), 2.0);
+        let cards: Vec<(&str, DocCard)> = added.docs.iter().map(|p| (p.doc.path.as_str(), p.card)).collect();
+        assert_eq!(
+            cards,
+            [
+                ("docs/a.md", DocCard::New),
+                ("docs/old.md", DocCard::Existing),
+                ("docs/b.MD", DocCard::New)
+            ]
+        );
+        assert_eq!(
+            added.left_out,
+            [
+                DocError::Outside(given[1].clone()),
+                DocError::NotMarkdown(given[3].clone())
+            ]
+        );
+        // The first with its middle at the drop point; the next clear of it.
+        let (a, b) = (&added.docs[0].doc, &added.docs[2].doc);
+        assert_eq!((a.x, a.y), (1000.0 - 107.0, 600.0 - 80.0));
+        assert!(!crate::geometry::intersects(a.rect(), b.rect(), 0.0));
+        assert_eq!(added.docs[1].doc, old, "a file with a card adds nothing");
+        assert!(a.from.is_none() && b.from.is_none(), "DOC-073");
+        assert_eq!(dropped_doc_spot(at(1000.0, 600.0), 2), at(957.0, 584.0));
     }
 
     #[test]

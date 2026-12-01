@@ -96,18 +96,20 @@ pub fn markdown_mark(color: gpui::Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// A doc card on the board: open in place (DOC-030) or closed.
+/// A doc card on the board: open in place (DOC-030) or closed, flashing
+/// from `flash` when the board just moved to it (DOC-071).
 pub fn render(
     env: &Rc<BoardEnv>,
     node: &DocNode<'_>,
     actions: &BoardActions,
+    flash: Option<Instant>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     if node.open {
         render_open(env, node, actions, window, cx)
     } else {
-        render_card(node, window, cx)
+        render_card(node, flash, window, cx)
     }
 }
 
@@ -400,7 +402,7 @@ pub fn unread_face(path: &str) -> DocFace {
 }
 
 /// A doc card, closed.
-fn render_card(node: &DocNode<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = theme::tokens(cx);
     let z = node.node.zoom;
     let doc = node.doc;
@@ -423,6 +425,9 @@ fn render_card(node: &DocNode<'_>, window: &mut Window, cx: &mut App) -> AnyElem
     let mut shadows = crate::views::card::shadows(layers, z);
     if node.node.selected || node.node.dragging {
         shadows.push(shadow(0.0, 0.0, 0.0, 2.0 * z, t.accent));
+    }
+    if let Some(flash) = super::session_card::flash_shadow(&t, flash, window) {
+        shadows = flash.gpui(super::Z(z));
     }
     let edge = if hovered { t.border_strong } else { t.border };
 
