@@ -351,10 +351,15 @@ fn apply_line(s: &mut AgentParse, line: &Json, clock: &dyn Clock) {
     match field("type").and_then(Value::as_str) {
         Some("user") => {
             // A command it sent to the background, and later the notification that it ended.
-            if let Some(task) =
-                str_of(field("toolUseResult").and_then(|r| get(r, "backgroundTaskId"))).filter(|t| !t.is_empty())
-            {
+            let result = field("toolUseResult");
+            if let Some(task) = str_of(result.and_then(|r| get(r, "backgroundTaskId"))).filter(|t| !t.is_empty()) {
                 s.pending.insert(task.to_owned());
+            }
+            // A task it stopped itself (TaskStop, KillShell before it) ends with no notification.
+            for key in ["task_id", "shell_id"] {
+                if let Some(task) = str_of(result.and_then(|r| get(r, key))) {
+                    s.pending.remove(trim(task));
+                }
             }
             // The notification wakes the agent to deal with what finished.
             if is_task_notification(line) {
@@ -518,6 +523,28 @@ mod tests {
         assert_eq!(task_ids("<task-id>x<b></task-id>"), Vec::<&str>::new());
         assert_eq!(task_ids("<task-id>x"), Vec::<&str>::new());
         assert_eq!(task_ids("<task-id>a\nb</task-id>"), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn a_task_the_agent_stops_is_no_longer_pending() {
+        // HOST-187, T-21
+        use serde_json::json;
+        let mut s = AgentParse::default();
+        let mut apply = |result: Value| {
+            let line = json!({"type": "user", "toolUseResult": result});
+            apply_line(&mut s, line.as_object().unwrap(), &crate::hooks::SystemClock);
+        };
+        for task in ["t1", "t2", "t3", "t4"] {
+            apply(json!({"backgroundTaskId": task}));
+        }
+        apply(json!({"message": "Successfully stopped task: t1 (sleep 300)", "task_id": "t1"}));
+        apply(json!({"message": "Successfully killed shell: t2 (sleep 300)", "shell_id": " t2 "}));
+        // A stop that failed, and another tool's task id, stop nothing.
+        apply(json!("Error: Task t3 is not running (status: completed)"));
+        apply(json!({"taskId": "t4"}));
+        let mut pending: Vec<&str> = s.pending.iter().map(String::as_str).collect();
+        pending.sort_unstable();
+        assert_eq!(pending, vec!["t3", "t4"]);
     }
 
     #[test]

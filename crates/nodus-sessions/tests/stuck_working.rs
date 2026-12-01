@@ -4,11 +4,10 @@
 //! (trimmed to the fields that matter) when the main thread started an agent
 //! that sent `sleep 300` to the background, stopped it with `TaskStop`, and
 //! ended. A stopped task writes no `<task-notification>` to the agent's
-//! transcript, so its id stays pending (HOST-189): the agent's SubagentStop
-//! holds it at work (HOST-157), and every later read holds it again
-//! (HOST-193). Nothing wakes it, so only the process exiting clears it.
-//!
-//! Ignored until the Building rail fixes it; run with `--ignored`.
+//! transcript, so its id stayed pending (HOST-189): the agent's SubagentStop
+//! held it at work (HOST-157), and every later read held it again
+//! (HOST-195). Nothing woke it, so only the process exiting cleared it. Now
+//! the TaskStop result itself clears the task (HOST-187).
 
 mod common;
 
@@ -52,7 +51,6 @@ fn transcript() -> String {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "T-21: an agent whose background task was stopped stays working"]
 async fn a_turn_whose_agent_stopped_its_background_task_ends_done() {
     let home = tempfile::tempdir().unwrap();
     let dir = home
@@ -102,7 +100,7 @@ async fn a_turn_whose_agent_stopped_its_background_task_ends_done() {
 
     // Nothing is running: the agent's only task was stopped, and every turn ended.
     assert_eq!(machine.status(SESSION), SessionStatus::Done, "after the last Stop");
-    // The card reads its agents again on every change (HOST-193).
+    // The card reads its agents again on every change (HOST-195).
     let read = agents.read_agents(&machine, SESSION, &list_agent_files(&dir));
     assert_eq!(
         read[0].status,
