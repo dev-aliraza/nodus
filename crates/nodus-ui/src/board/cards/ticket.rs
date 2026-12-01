@@ -15,8 +15,8 @@ use nodus_board::rails::diagram::{CHIP_H, CHIP_W, PLACE_H, PLACE_W};
 use nodus_board::rails::order::{self, Tickets};
 use nodus_domain::{BoardRail, BoardTicket, PauseWhy, RailMode, SessionStatus, TicketSourceKind, TicketStatus, label};
 
-use super::Z;
 use super::status_dot::status_dot;
+use super::{Shade, Shadow, Z, anim};
 use crate::board::units::fu;
 use crate::components::icon::{Icon, icon};
 use crate::theme::fonts;
@@ -238,8 +238,8 @@ pub enum Tone {
     NeedsYou,
 }
 
-/// TICKET-031: what a loose ticket that's waiting says it's doing.
-pub const NOT_ON_A_RAIL: &str = "Not on a rail. Drop it on one to queue it.";
+/// TICKET-031, TICKET-036: what a loose ticket that's waiting says it's doing.
+pub const NOT_ON_A_RAIL: &str = "Not on a rail. ▶ runs it here, or drop it on one to queue it.";
 
 /// TICKET-020: what a ticket is doing: `Waiting for T-40` (`… and 2
 /// more`), `Waiting for the brain`, `Waiting for its turn`, `Working`
@@ -606,16 +606,143 @@ impl crate::board::canvas::BoardCanvas {
             window.request_animation_frame();
         }
         let id = ticket.id.clone();
+        // TICKET-036: its ▶, while the pointer is over it.
+        let over = window.use_keyed_state(anim::key(&ticket.id, "loose-over"), cx, |_, _| false);
+        let play = self
+            .can_start_here(ticket)
+            .then(|| self.play(&ticket.id, *over.read(cx) && !dragging, zoom, &t, window, cx));
         div()
             .id(ElementId::Name(format!("loose-ticket-{}", ticket.id).into()))
             .relative()
             .size_full()
             .when(!dragging, |d| d.cursor(gpui::CursorStyle::PointingHand))
             .child(chip(ticket, look, zoom, &t, window, cx))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.ticket_hover(&id, *hovered, cx)))
+            .children(play)
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                over.update(cx, |s, _| *s = *hovered);
+                window.refresh();
+                this.ticket_hover(&id, *hovered, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// TICKET-036: ▶ on a loose ticket's chip, as a note's (NOTEUI-022,
+    /// NOTEUI-023): a 22-unit circle over the chip's right end, centred
+    /// down it, in `text_primary` at 82% with a `bg_elevated` ▶; `accent`
+    /// with `text_on_accent` on hover, 0.92 pressed. It shows while the
+    /// pointer is over the chip (`shown`) and starts a session on it.
+    fn play(
+        &self,
+        ticket: &str,
+        shown: bool,
+        z: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut gpui::Context<'_, Self>,
+    ) -> AnyElement {
+        use crate::components::tween::transition;
+        use crate::theme::motion;
+        use std::time::Duration;
+        let hover = window.use_keyed_state(anim::key(ticket, "play-hover"), cx, |_, _| false);
+        let pressed = window.use_keyed_state(anim::key(ticket, "play-press"), cx, |_, _| false);
+        let (on, down) = (*hover.read(cx), *pressed.read(cx));
+        let ms = Duration::from_millis;
+        let opacity = transition(
+            window,
+            cx,
+            anim::key(ticket, "play-o"),
+            if shown { 1.0 } else { 0.0 },
+            ms(120),
+            motion::ease,
+        );
+        let scale = transition(
+            window,
+            cx,
+            anim::key(ticket, "play-s"),
+            if down && on {
+                0.92
+            } else if shown {
+                1.0
+            } else {
+                0.85
+            },
+            ms(220),
+            motion::ease_spring,
+        );
+        let ink = Rgba {
+            a: t.text_primary.a * 0.82,
+            ..t.text_primary
+        };
+        let bg = transition(
+            window,
+            cx,
+            anim::key(ticket, "play-bg"),
+            if on { t.accent } else { ink },
+            ms(120),
+            motion::ease,
+        );
+        let mark = if on { t.text_on_accent } else { t.bg_elevated };
+        let shadow = Shadow::of(&[Shade {
+            y: 2.0,
+            blur: 6.0,
+            color: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.18,
+            },
+            ..Shade::NONE
+        }])
+        .gpui(Z(z));
+        let (h2, p_down, p_up) = (hover.clone(), pressed.clone(), pressed);
+        let id = ticket.to_owned();
+        div()
+            .id(anim::key(ticket, "play"))
+            .aria_label(START_HERE)
+            .absolute()
+            .right(fu(6.))
+            .top(fu((CHIP_H as f32 - 22.0) / 2.0))
+            .size(fu(22.))
+            .pl(fu(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(bg)
+            .shadow(shadow)
+            .opacity(opacity)
+            .when(scale != 1.0, |d| d.scale(scale))
+            .cursor(gpui::CursorStyle::Arrow)
+            .tooltip(crate::components::tooltip::native_tooltip(START_HERE.into()))
+            .on_hover(move |h, window, cx| {
+                h2.update(cx, |s, _| *s = *h);
+                window.refresh();
+            })
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                p_down.update(cx, |s, _| *s = true);
+                window.refresh();
+            })
+            .on_mouse_up(gpui::MouseButton::Left, move |_, window, cx| {
+                p_up.update(cx, |s, _| *s = false);
+                window.refresh();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.start_ticket_here(&id, cx);
+            }))
+            .child(super::icons::card_icon(
+                super::icons::CardIcon::PlayFilled,
+                10.0 * z,
+                2.5,
+                mark,
+            ))
             .into_any_element()
     }
 }
+
+/// TICKET-036: ▶'s tooltip and accessible name.
+pub const START_HERE: &str = "Start a Claude session on this ticket";
 
 #[cfg(test)]
 mod tests {

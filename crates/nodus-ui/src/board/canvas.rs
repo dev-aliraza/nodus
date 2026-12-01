@@ -316,6 +316,8 @@ pub struct BoardCanvas {
     pub(crate) draft_id: String,
     pub(crate) starting_notes: HashSet<String>,
     pub(crate) last_in_modal: Vec<String>,
+    /// The docs whose Claude shows beside them, as last built (DOC-031).
+    pub(crate) last_with_claude: HashSet<String>,
     /// The pane the keyboard was last in (SPLIT-022).
     pub(crate) last_focused: Option<String>,
     pub(crate) run_ids: HashSet<String>,
@@ -429,6 +431,7 @@ impl BoardCanvas {
             draft_id: uuid::Uuid::new_v4().to_string(),
             starting_notes: HashSet::new(),
             last_in_modal: Vec::new(),
+            last_with_claude: HashSet::new(),
             last_focused: None,
             run_ids: HashSet::new(),
             view_starts: HashMap::new(),
@@ -474,7 +477,7 @@ impl BoardCanvas {
     /// follows the store: the terminal modal closing on a card (BOARD-103)
     /// and runs taken over (BOARD-105).
     pub(crate) fn sync(&mut self, cx: &mut Context<'_, Self>) {
-        let (snapshot, in_modal) = {
+        let (snapshot, in_modal, with_claude) = {
             let s = self.state.read(cx);
             let snapshot = s.board.clone().filter(|b| b.project.id == self.project_id);
             (
@@ -483,8 +486,14 @@ impl BoardCanvas {
                     s.session_window.ids().to_vec(),
                     s.session_window.focused().map(str::to_owned),
                 ),
+                s.docs.claude_shown.clone(),
             )
         };
+        // DOC-031: an open doc is wider while its Claude shows.
+        if with_claude != self.last_with_claude {
+            self.last_with_claude = with_claude;
+            self.rebuild(cx);
+        }
         if snapshot != self.source {
             let first = self.source.is_none();
             self.source = snapshot.clone();
@@ -649,6 +658,7 @@ impl BoardCanvas {
             now,
             draft_id: &self.draft_id,
             in_window: &self.last_in_modal,
+            with_claude: &self.last_with_claude,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {
