@@ -58,6 +58,14 @@ impl BoardToolHandlers for Mock {
     fn is_rail_brain(&self, session_id: &str) -> bool {
         session_id == BRAIN
     }
+    fn create_doc(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.record(json!(["createDoc", project_id, self_id, args]));
+        Ok(json!({ "doc_id": "d1", "path": "docs/spec.md", "card": "new" }))
+    }
+    fn open_doc(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.record(json!(["openDoc", project_id, self_id, args]));
+        Ok(json!({ "doc_id": "d1", "path": "docs/spec.md", "card": "existing" }))
+    }
     fn brain_tool<'a>(
         &'a self,
         self_id: &'a str,
@@ -180,6 +188,15 @@ impl BoardToolHandlers for Mock {
         self.record(json!(["eraseFromBoard", project_id, self_id, args]));
         Ok(json!({ "erased": ["sh1"], "skipped": [] }))
     }
+    fn create_frame(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.record(json!(["createFrame", project_id, self_id, args]));
+        if args["around"] == json!(["nope"]) {
+            return Err(
+                "around[0]: there’s nothing with the id “nope” on this board; list_board lists what’s there".into(),
+            );
+        }
+        Ok(json!({ "frame_id": "f1", "x": 0, "y": 0, "w": 768, "h": 818 }))
+    }
     fn look_at_board(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Look, ToolError> {
         self.record(json!(["lookAtBoard", project_id, self_id, args]));
         if args.get("around") == Some(&json!("nope")) {
@@ -284,11 +301,16 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
         "draw_on_board",
         "update_drawing",
         "erase_from_board",
+        // TOOL-116: frames, after the drawing tools.
+        "create_frame",
         // RAIL-130: rails, after the drawing tools.
         "list_rails",
         "add_tickets",
         // RAIL-150
         "delete_ticket",
+        // DOC-136: docs, after the rail tools.
+        "create_doc",
+        "open_doc",
         "create_view",
         "update_view",
         "get_view",
@@ -380,9 +402,12 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__draw_on_board",
             "mcp__nodus__update_drawing",
             "mcp__nodus__erase_from_board",
+            "mcp__nodus__create_frame",
             "mcp__nodus__list_rails",
             "mcp__nodus__add_tickets",
             "mcp__nodus__delete_ticket",
+            "mcp__nodus__create_doc",
+            "mcp__nodus__open_doc",
             "mcp__nodus__create_view",
             "mcp__nodus__update_view",
             "mcp__nodus__get_view",
@@ -651,7 +676,7 @@ async fn tools_say_the_board_isnt_there_before_handlers_are_given() {
     let reply = call_none(&server).await;
     assert_eq!(reply["result"]["content"][0]["text"], "The board is not available");
     let tools = server.answer(RUN, &json!({ "id": 1, "method": "tools/list" })).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 24);
 }
 
 async fn call_none(server: &McpServer<Mock>) -> Value {
@@ -721,6 +746,129 @@ async fn tools_draw_on_this_sessions_own_board_passing_the_arguments_through() {
     // A session that left the board can't draw on it.
     let gone = call(&server, "gone", "draw_on_board", Some(json!({}))).await;
     assert_eq!(text(&gone), "This session is no longer on a Nodus board");
+}
+
+#[tokio::test]
+async fn tools_put_docs_on_this_sessions_own_board_passing_the_arguments_through() {
+    // DOC-130, DOC-132: no project argument; the handlers check what Claude sent.
+    let server = server(Mock::default());
+    let args = json!({ "path": "docs/spec.md", "markdown": "# Spec", "replace": true, "project": "p2" });
+    let made = call(&server, "s1", "create_doc", Some(args.clone())).await;
+    assert_eq!(
+        parsed(&made),
+        json!({ "doc_id": "d1", "path": "docs/spec.md", "card": "new" })
+    );
+    let opened = call(&server, TICKET, "open_doc", Some(json!({ "path": "docs/spec.md" }))).await;
+    assert_eq!(parsed(&opened)["card"], "existing");
+    assert_eq!(
+        mock(&server).calls(),
+        [
+            json!(["createDoc", "p1", "s1", args]),
+            json!(["openDoc", "p1", TICKET, { "path": "docs/spec.md" }]),
+        ]
+    );
+    let gone = call(&server, "gone", "create_doc", Some(json!({}))).await;
+    assert_eq!(text(&gone), "This session is no longer on a Nodus board");
+}
+
+#[tokio::test]
+async fn tools_describe_the_doc_tools_and_the_instructions_name_them() {
+    // DOC-130, DOC-132, DOC-137
+    let server = server(Mock::default());
+    let reply = server.answer("s1", &json!({ "id": 1, "method": "tools/list" })).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
+    let create = tool("create_doc");
+    assert!(
+        create["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Writes a markdown file in this project, not committed, and puts it on the user's Nodus board as a doc card beside your card.")
+    );
+    assert_eq!(create["inputSchema"]["required"], json!(["path", "markdown"]));
+    assert_eq!(create["inputSchema"]["properties"]["replace"]["type"], "boolean");
+    let open = tool("open_doc");
+    assert!(
+        open["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Puts a markdown file from this project")
+    );
+    assert_eq!(open["inputSchema"]["required"], json!(["path"]));
+    let init = server.answer("s1", &json!({ "id": 2, "method": "initialize" })).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.ends_with(
+        " Rails are work queues: list_rails shows them, add_tickets adds work. To write a spec, plan or doc, call create_doc instead of replying with it; it goes on the board. open_doc puts up a file."
+    ));
+    assert!(
+        instructions.contains("The board also holds shapes, frames (create_frame) and links (arrows between things)")
+    );
+    assert_eq!(instructions.encode_utf16().count(), 2040);
+}
+
+#[tokio::test]
+async fn tools_make_frames_on_this_sessions_own_board_passing_the_arguments_through() {
+    // TOOL-116: no project argument; the handlers check what Claude sent.
+    let server = server(Mock::default());
+    let args = json!({ "name": "Ideas", "around": ["n1", "n2"], "project": "p2" });
+    let made = call(&server, "s1", "create_frame", Some(args.clone())).await;
+    assert_eq!(parsed(&made)["frame_id"], "f1");
+    let failed = call(
+        &server,
+        TICKET,
+        "create_frame",
+        Some(json!({ "name": "X", "around": ["nope"] })),
+    )
+    .await;
+    assert_eq!(failed["result"]["isError"], true);
+    assert_eq!(
+        text(&failed),
+        "around[0]: there’s nothing with the id “nope” on this board; list_board lists what’s there"
+    );
+    assert_eq!(
+        mock(&server).calls(),
+        [
+            json!(["createFrame", "p1", "s1", args]),
+            json!(["createFrame", "p1", TICKET, { "name": "X", "around": ["nope"] }]),
+        ]
+    );
+    let gone = call(&server, "gone", "create_frame", Some(json!({ "name": "X" }))).await;
+    assert_eq!(text(&gone), "This session is no longer on a Nodus board");
+}
+
+#[tokio::test]
+async fn tools_describe_create_frame_and_the_instructions_name_it() {
+    // TOOL-116, FRAME-041
+    let server = server(Mock::default());
+    let reply = server.answer("s1", &json!({ "id": 1, "method": "tools/list" })).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let frame = tools.iter().find(|t| t["name"] == "create_frame").unwrap();
+    assert!(
+        frame["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Puts a frame on the user’s Nodus board: a named, tinted box")
+    );
+    let schema = &frame["inputSchema"];
+    assert_eq!(schema["required"], json!(["name"]));
+    let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["name", "around", "at", "w", "h", "color"]);
+    assert_eq!(schema["properties"]["around"]["items"]["type"], "string");
+    // at is a point, or a frame's id from list_board.
+    let at = schema["properties"]["at"]["anyOf"].as_array().unwrap();
+    assert_eq!(at[0]["required"], json!(["x", "y"]));
+    assert_eq!(at[1]["type"], "string");
+    assert_eq!(
+        schema["properties"]["color"]["enum"],
+        json!(["blue", "purple", "pink", "red", "orange", "yellow", "green", "graphite"])
+    );
+    let init = server.answer("s1", &json!({ "id": 2, "method": "initialize" })).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("frames (create_frame)"));
+    // The other tools' sentences keep their meaning.
+    assert!(instructions.contains("call show_page to put a page beside your card"));
+    assert!(instructions.contains("keep it small, near your card"));
+    assert!(instructions.contains("look when the user points at something there"));
 }
 
 #[tokio::test]

@@ -218,6 +218,26 @@ pub fn delete_question(name: &str, tickets: usize) -> (String, String) {
     (format!("Delete “{name}”?"), message)
 }
 
+/// RAIL-032: what ⌫ asks for the rails selected, each a name and its
+/// tickets: one rail as `Delete rail…` does, several once for them all.
+pub fn delete_rails_question(rails: &[(String, usize)]) -> Option<(String, String)> {
+    match rails {
+        [] => None,
+        [(name, tickets)] => Some(delete_question(name, *tickets)),
+        _ => {
+            let message = match rails.iter().map(|(_, n)| n).sum::<usize>() {
+                0 => "They have no tickets.".to_owned(),
+                1 => "Their 1 ticket goes with them. Sessions still working on them stop and go to the archive."
+                    .to_owned(),
+                n => format!(
+                    "Their {n} tickets go with them. Sessions still working on them stop and go to the archive."
+                ),
+            };
+            Some((format!("Delete {} rails?", rails.len()), message))
+        }
+    }
+}
+
 /// RAIL-023: what the pace button says.
 pub fn pace_label(rail: &BoardRail) -> String {
     match rail.processor {
@@ -308,13 +328,14 @@ impl BoardCanvas {
         self.board.as_ref()?.tickets.iter().find(|t| t.id == id)
     }
 
-    /// The rail whose drawn box holds a board point, top first.
-    pub(crate) fn rail_at(&self, p: Point) -> Option<String> {
+    /// The rail whose drawn box holds a board point, top first: not one of
+    /// the things dragged, so what moves along with a rail never drops on it.
+    pub(crate) fn rail_at(&self, p: Point, dragged: &[(String, Point)]) -> Option<String> {
         super::scene::paint_order(&self.nodes)
             .into_iter()
             .rev()
             .map(|i| &self.nodes[i])
-            .filter(|n| matches!(n.kind, NodeKind::Rail { .. }))
+            .filter(|n| matches!(n.kind, NodeKind::Rail { .. }) && !dragged.iter().any(|(id, _)| id == &n.id))
             .find(|n| super::layout::contains_point(n.rect(), p))
             .map(|n| n.id.clone())
     }
@@ -329,10 +350,14 @@ impl BoardCanvas {
         }
     }
 
-    /// A ticket's chip on the board: its rail's node and its slot there.
+    /// A ticket's chip on the board: its rail's node and its slot there,
+    /// or its own node while it's loose (TICKET-030).
     pub(crate) fn ticket_box(&self, ticket_id: &str) -> Option<Rect> {
         let board = self.board.as_ref()?;
         let ticket = board.tickets.iter().find(|t| t.id == ticket_id)?;
+        if ticket.is_loose() {
+            return self.node(ticket_id).map(FlowNode::rect);
+        }
         let rail = board.rails.iter().find(|r| r.id == ticket.rail)?;
         let node = self.node(&rail.id)?;
         let layout = Self::rail_layout(board, rail, node.size.w);
@@ -871,24 +896,50 @@ impl BoardCanvas {
 
     /// RAIL-032: `Delete rail…`, asked first.
     fn delete_rail(&mut self, id: &str, cx: &mut Context<'_, Self>) {
-        let Some(rail) = self.rail(id).cloned() else { return };
-        let count = self
-            .board
-            .as_ref()
-            .map_or(0, |b| b.tickets.iter().filter(|t| t.rail == rail.id).count());
-        let (title, message) = delete_question(&rail.name, count);
+        self.delete_rails_then(&[id.to_owned()], |_, _| {}, cx);
+    }
+
+    /// RAIL-032: deletes these rails, asked first, then does `then`. A
+    /// cancel keeps them and skips `then` too, as BOARD-121's notes do, so
+    /// one ⌫ asks one question at a time. A read-only board's rails stay.
+    pub(crate) fn delete_rails_then(
+        &mut self,
+        ids: &[String],
+        then: impl FnOnce(&mut Self, &mut Context<'_, Self>) + 'static,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let rails: Vec<(String, String, usize)> = match &self.board {
+            Some(b) if !b.offline => b
+                .rails
+                .iter()
+                .filter(|r| ids.contains(&r.id))
+                .map(|r| {
+                    let tickets = b.tickets.iter().filter(|t| t.rail == r.id).count();
+                    (r.id.clone(), r.name.clone(), tickets)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let asked: Vec<(String, usize)> = rails.iter().map(|(_, name, n)| (name.clone(), *n)).collect();
+        let Some((title, message)) = delete_rails_question(&asked) else {
+            then(self, cx);
+            return;
+        };
         let ask = self.confirm(title, message, "Delete", true, cx);
-        let id = id.to_owned();
         cx.spawn(async move |this, cx| {
-            if ask.await.unwrap_or(false) {
-                let _ = this.update(cx, |c, cx| {
+            if !ask.await.unwrap_or(false) {
+                return;
+            }
+            let _ = this.update(cx, |c, cx| {
+                for (id, ..) in rails {
                     c.rails_do(
                         cx,
                         move |n, p| async move { n.rails().remove(&p, &id).await },
                         |_, _, _| {},
                     );
-                });
-            }
+                }
+                then(c, cx);
+            });
         })
         .detach();
     }
@@ -1090,7 +1141,19 @@ impl BoardCanvas {
         }
         let Some(ticket) = self.ticket(id).cloned() else { return };
         self.rails.hover = None;
-        let me = cx.entity().downgrade();
+        let items = self.ticket_menu(&ticket, &cx.entity().downgrade());
+        self.open_menu(at, items, cx);
+    }
+
+    /// TICKET-022: a ticket's menu. A loose one (TICKET-031) has no
+    /// `Retry` or `Mark done`, since it doesn't run, and its `Delete`
+    /// takes the selected loose tickets when it's among them, as a note's
+    /// does.
+    pub(crate) fn ticket_menu(&self, ticket: &BoardTicket, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        if self.read_only() {
+            return Vec::new();
+        }
+        let id = ticket.id.as_str();
         let mut items = Vec::new();
         let has_session = ticket.latest_session().is_some_and(|s| {
             self.source
@@ -1099,43 +1162,58 @@ impl BoardCanvas {
         });
         if has_session {
             let id = id.to_owned();
-            items.push(item(&me, "Open its session", Icon::Maximize2, move |c, cx| {
+            items.push(item(me, "Open its session", Icon::Maximize2, move |c, cx| {
                 c.open_ticket(&id, cx);
             }));
         }
         {
             let id = id.to_owned();
-            items.push(item(&me, "Edit ticket…", Icon::Pencil, move |c, cx| {
+            items.push(item(me, "Edit ticket…", Icon::Pencil, move |c, cx| {
                 c.rails.edit = Some(id.clone());
                 cx.notify();
             }));
         }
-        if ticket.status == TicketStatus::NeedsYou {
+        let runs = !ticket.is_loose();
+        if runs && ticket.status == TicketStatus::NeedsYou {
             let one = id.to_owned();
-            items.push(item(&me, "Retry", Icon::RotateCw, move |c, cx| {
+            items.push(item(me, "Retry", Icon::RotateCw, move |c, cx| {
                 c.retry_ticket(&one, None, cx);
             }));
             let two = id.to_owned();
-            items.push(item(&me, "Retry with a note…", Icon::RotateCw, move |c, cx| {
+            items.push(item(me, "Retry with a note…", Icon::RotateCw, move |c, cx| {
                 c.rails.retry_note = Some(two.clone());
                 cx.notify();
             }));
         }
-        if ticket.status != TicketStatus::Done {
+        if runs && ticket.status != TicketStatus::Done {
             let id = id.to_owned();
-            items.push(item(&me, "Mark done", Icon::Check, move |c, cx| {
+            items.push(item(me, "Mark done", Icon::Check, move |c, cx| {
                 c.mark_ticket_done(&id, cx);
             }));
         }
         items.push(MenuItem::Separator);
-        let gone = id.to_owned();
+        let sel = if runs { Vec::new() } else { self.selected_tickets() };
+        let gone = if sel.len() > 1 && sel.iter().any(|s| s == id) {
+            sel
+        } else {
+            vec![id.to_owned()]
+        };
+        let label = match gone.len() {
+            1 => "Delete ticket".to_owned(),
+            n => format!("Delete {n} tickets"),
+        };
         items.push(
-            item(&me, "Delete ticket", Icon::Trash2, move |c, cx| {
-                c.delete_ticket(&gone, cx);
+            item(me, label, Icon::Trash2, move |c, cx| {
+                c.delete_tickets(&gone, cx);
             })
             .danger(),
         );
-        self.open_menu(at, items, cx);
+        items
+    }
+
+    /// The selected loose tickets' ids (TICKET-031).
+    pub(crate) fn selected_tickets(&self) -> Vec<String> {
+        self.selected_ids(|k| matches!(k, NodeKind::Ticket { .. }))
     }
 
     /// RAIL-084: `Retry`, or `Retry with a note…`.
@@ -1158,20 +1236,22 @@ impl BoardCanvas {
         );
     }
 
-    /// TICKET-025: `Delete ticket`, at once.
-    fn delete_ticket(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+    /// TICKET-025: `Delete ticket`, at once; ⌫ on loose ones (TICKET-031).
+    pub(crate) fn delete_tickets(&mut self, ids: &[String], cx: &mut Context<'_, Self>) {
         self.state.update(cx, |s, cx| {
             if let Some(board) = s.board.as_mut() {
-                board.tickets.retain(|t| t.id != id);
+                board.tickets.retain(|t| !ids.contains(&t.id));
                 cx.notify();
             }
         });
-        let id = id.to_owned();
-        self.rails_do(
-            cx,
-            move |n, p| async move { n.rails().remove_ticket(&p, &id).await },
-            |_, _, _| {},
-        );
+        for id in ids {
+            let id = id.clone();
+            self.rails_do(
+                cx,
+                move |n, p| async move { n.rails().remove_ticket(&p, &id).await },
+                |_, _, _| {},
+            );
+        }
     }
 
     /// TICKET-023: the ticket card's changes. The card closes on success,
@@ -1509,6 +1589,33 @@ mod tests {
         assert_eq!(
             delete_question("Code", 5).1,
             "Its 5 tickets go with it. Sessions still working on them stop and go to the archive."
+        );
+    }
+
+    #[test]
+    fn rail_032_asks_once_for_the_rails_selected() {
+        let rails = |r: &[(&str, usize)]| r.iter().map(|(n, t)| ((*n).to_owned(), *t)).collect::<Vec<_>>();
+        assert_eq!(delete_rails_question(&[]), None);
+        assert_eq!(
+            delete_rails_question(&rails(&[("Code", 2)])),
+            Some(delete_question("Code", 2))
+        );
+        assert_eq!(
+            delete_rails_question(&rails(&[("Code", 0), ("Review", 0)])),
+            Some(("Delete 2 rails?".to_owned(), "They have no tickets.".to_owned()))
+        );
+        assert_eq!(
+            delete_rails_question(&rails(&[("Code", 1), ("Review", 0)])).map(|q| q.1),
+            Some(
+                "Their 1 ticket goes with them. Sessions still working on them stop and go to the archive.".to_owned()
+            )
+        );
+        assert_eq!(
+            delete_rails_question(&rails(&[("Code", 2), ("Review", 3), ("Release", 0)])),
+            Some((
+                "Delete 3 rails?".to_owned(),
+                "Their 5 tickets go with them. Sessions still working on them stop and go to the archive.".to_owned()
+            ))
         );
     }
 

@@ -1574,6 +1574,79 @@ async fn turn(world: &World, events: &mut Events, session_id: &str, end: &str, p
 }
 
 /// A folder that isn't a git repository, as a project.
+/// DOC-062…DOC-064: New doc writes its file under docs/work and puts its
+/// card up where asked; the same name again steps past it. DOC-070,
+/// DOC-071: dropped files go up where they land, a file with a card gives
+/// that one, and a file outside the project is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_docs_are_written_and_dropped_files_go_up() {
+    use nodus_core::{DocCard, NewDocKind};
+
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let folder = world.root().join("shop");
+    let docs = nodus.docs();
+    let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
+
+    let intent = docs
+        .create(&project.id, NewDocKind::Intent, " Saved searches ", 1000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(intent.path, "docs/work/saved-searches/intent.md");
+    assert_eq!((intent.x, intent.y, intent.from.as_deref()), (1000.0, 600.0, None));
+    assert_eq!(
+        read(&intent.path),
+        "# Saved searches\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n"
+    );
+    let file = docs.read(&project.id, &intent.id).await.unwrap();
+    assert!(file.exists && file.text.starts_with("# Saved searches"));
+
+    let again = docs
+        .create(&project.id, NewDocKind::Intent, "Saved searches", 1000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(again.path, "docs/work/saved-searches-2/intent.md");
+    assert_ne!((again.x, again.y), (intent.x, intent.y), "moved clear of the first");
+    let blank = docs
+        .create(&project.id, NewDocKind::Blank, "Saved searches", 3000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(blank.path, "docs/work/saved-searches/notes.md");
+    assert_eq!(read(&blank.path), "# Saved searches\n\n");
+    let err = docs
+        .create(&project.id, NewDocKind::Blank, "  ", 0.0, 0.0)
+        .await
+        .unwrap_err();
+    assert_eq!((err.channel, err.message()), ("docs:create", "name is required"));
+
+    std::fs::write(folder.join("README.md"), "# Shop\n").unwrap();
+    let outside = world.root().join("elsewhere.md");
+    std::fs::write(&outside, "# Elsewhere\n").unwrap();
+    let paths: Vec<String> = [folder.join("README.md"), outside, folder.join(&intent.path)]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let added = docs.add(&project.id, &paths, 2000.0, 2000.0).await.unwrap();
+    let cards: Vec<(&str, DocCard)> = added.docs.iter().map(|p| (p.doc.path.as_str(), p.card)).collect();
+    assert_eq!(
+        cards,
+        [("README.md", DocCard::New), (intent.path.as_str(), DocCard::Existing)]
+    );
+    let readme = &added.docs[0].doc;
+    assert_eq!(
+        (readme.x, readme.y),
+        (2000.0 - 107.0, 2000.0 - 80.0),
+        "its middle where it landed"
+    );
+    assert_eq!(added.left_out.len(), 1);
+    assert_eq!(
+        nodus.docs().read(&project.id, &readme.id).await.unwrap().text,
+        "# Shop\n"
+    );
+    world.stop(nodus).await;
+}
+
 async fn plain_project(world: &World, nodus: &Nodus, name: &str) -> Project {
     let folder = world.root().join(name);
     std::fs::create_dir_all(&folder).unwrap();
@@ -2935,5 +3008,101 @@ async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
     assert_eq!(err.message(), "Claude couldn’t draft it: claude exited with code 0");
     let err = rails.draft_ticket(&project.id, "gone", "x").await.unwrap_err();
     assert_eq!(err.message(), "That rail is gone");
+    world.stop(nodus).await;
+}
+
+/// DOC-130…DOC-134: a session writes a doc with create_doc, through the
+/// host, and its card goes up beside the session's own; written again, the
+/// same card is shown, and the window hears the change was the session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_writes_a_doc_and_its_card_goes_up_beside_it() {
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let writer = nodus
+        .sessions()
+        .create(&project.id, &CreateSessionOptions::default())
+        .await
+        .unwrap()
+        .node
+        .session_id;
+    events.printed(&writer, "stand-in ready").await;
+    let (port, token) = hook_target(&world.env_of(&writer));
+    let path = "docs/work/billing/spec.md";
+    let made = tool(
+        port,
+        &token,
+        &writer,
+        "create_doc",
+        json!({ "path": path, "markdown": "# Billing spec\n\nWhat it does." }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made["card"], "new");
+    let doc_id = made["doc_id"].as_str().unwrap().to_owned();
+    let file = world.root().join("shop").join(path);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Billing spec\n\nWhat it does.\n"
+    );
+    events
+        .until(|e| matches!(e, Event::BoardChanged { project_id } if *project_id == project.id))
+        .await;
+
+    // DOC-133, DOC-134: beside its card, titled from the file.
+    let listed = tool(port, &token, &writer, "list_board", json!({})).await.unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["this_session"] == true)
+        .unwrap()
+        .clone();
+    let doc = &listed["docs"][0];
+    assert_eq!(
+        (doc["id"].as_str(), doc["title"].as_str(), doc["role"].as_str()),
+        (Some(doc_id.as_str()), Some("Billing spec"), Some("spec"))
+    );
+    assert_eq!(doc["yours"], true);
+    // Right of it, or left where the dock is right of a new board's card.
+    let n = |v: &Value, k: &str| v[k].as_f64().unwrap();
+    let right = n(&card, "x") + n(&card, "w") + 32.0;
+    let left = n(&card, "x") - 32.0 - n(doc, "w");
+    assert!(
+        (n(doc, "x") == right || n(doc, "x") == left) && n(doc, "y") == n(&card, "y"),
+        "{doc} beside {card}"
+    );
+
+    // DOC-130, DOC-053: written again, the card that's there is shown, and
+    // the change is told as the session's.
+    let again = tool(
+        port,
+        &token,
+        &writer,
+        "create_doc",
+        json!({ "path": path, "markdown": "# Billing spec\n\n## Criteria\n\n- One\n", "replace": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, json!({ "doc_id": doc_id, "path": path, "card": "existing" }));
+    let changed = events
+        .until(|e| matches!(e, Event::DocFile { doc_id: d, .. } if *d == doc_id))
+        .await;
+    assert!(
+        matches!(&changed, Event::DocFile { by, file, .. } if *by == writer && file.text.contains("## Criteria")),
+        "{changed:?}"
+    );
+    events
+        .until(|e| matches!(e, Event::DocShown { doc_id: d, .. } if *d == doc_id))
+        .await;
+    let listed = tool(port, &token, &writer, "list_board", json!({})).await.unwrap();
+    assert_eq!(listed["docs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tool(port, &token, &writer, "open_doc", json!({ "path": path }))
+            .await
+            .unwrap()["card"],
+        "existing"
+    );
     world.stop(nodus).await;
 }
