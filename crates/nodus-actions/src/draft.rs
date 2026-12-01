@@ -11,7 +11,7 @@ use nodus_platform::env::EnvMap;
 use nodus_platform::process::{Signal, SpawnError};
 use nodus_platform::runner::{Program, RunRequest, Runner};
 use nodus_platform::{ClaudeNotFound, Env};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::normalize::{MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, clip, icon_or_default};
 
@@ -59,6 +59,17 @@ pub fn draft_prompt(description: &str, global: bool) -> String {
 
 /// ACT-021: `claude`'s arguments, each its own argv element.
 pub fn draft_args(description: &str, global: bool) -> Vec<String> {
+    headless_args(
+        &draft_schema_json(),
+        DRAFT_SYSTEM_PROMPT,
+        &draft_prompt(description, global),
+    )
+}
+
+/// ACT-021, TICKET-011: a quick headless `claude -p` on Sonnet that may read
+/// the repository and only read it, answering in JSON with `schema`, told
+/// `system_prompt` and asked `prompt`.
+pub(crate) fn headless_args(schema: &str, system_prompt: &str, prompt: &str) -> Vec<String> {
     let read_only = "Read,Glob,Grep";
     [
         "-p",
@@ -80,9 +91,9 @@ pub fn draft_args(description: &str, global: bool) -> Vec<String> {
     ]
     .iter()
     .map(|&s| s.to_owned())
-    .chain([draft_schema_json()])
-    .chain(["--output-format", "json", "--append-system-prompt", DRAFT_SYSTEM_PROMPT].map(str::to_owned))
-    .chain([draft_prompt(description, global)])
+    .chain([schema.to_owned()])
+    .chain(["--output-format", "json", "--append-system-prompt", system_prompt].map(str::to_owned))
+    .chain([prompt.to_owned()])
     .collect()
 }
 
@@ -118,16 +129,53 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+/// A JSON object.
+pub(crate) type Object = Map<String, Value>;
+
+/// ACT-026: what `claude -p --output-format json` printed, as an object
+/// (a parse failure is no result), and its draft, `structured_output`,
+/// unless it says it's an error.
+pub(crate) fn read_output(stdout: &str) -> (Option<Object>, Option<Object>) {
+    let parsed: Option<Value> = nodus_domain::json::from_str(trim(stdout)).ok();
+    let object = parsed.and_then(|v| match v {
+        Value::Object(o) => Some(o),
+        _ => None,
+    });
+    let draft = object
+        .as_ref()
+        .filter(|o| !truthy(o.get("is_error")))
+        .and_then(|o| o.get("structured_output"))
+        .and_then(Value::as_object)
+        .cloned();
+    (object, draft)
+}
+
+/// ACT-027: why there's no draft: Claude's own reason (`result`), else the
+/// last three lines of stderr joined with spaces, else the exit code.
+pub(crate) fn failure_reason(object: Option<&Object>, stderr: &str, code: Option<i32>) -> String {
+    let result = object
+        .and_then(|o| o.get("result"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty());
+    match result {
+        Some(result) => result.to_owned(),
+        None => {
+            let lines: Vec<&str> = trim(stderr).split('\n').collect();
+            let last = lines[lines.len().saturating_sub(3)..].join(" ");
+            if last.is_empty() {
+                let code = code.map_or_else(|| "null".to_owned(), |c| c.to_string());
+                format!("claude exited with code {code}")
+            } else {
+                last
+            }
+        }
+    }
+}
+
 /// ACT-026, ACT-027: what `claude -p --output-format json` printed, and how
 /// it ended (`code` is `None` when a signal stopped it).
 pub fn read_draft(stdout: &str, stderr: &str, code: Option<i32>) -> Result<ActionDraft, DraftError> {
-    // A parse failure is no result.
-    let parsed: Option<Value> = nodus_domain::json::from_str(trim(stdout)).ok();
-    let object = parsed.as_ref().and_then(Value::as_object);
-    let draft = object
-        .filter(|o| !truthy(o.get("is_error")))
-        .and_then(|o| o.get("structured_output"))
-        .and_then(Value::as_object);
+    let (object, draft) = read_output(stdout);
     if let Some(draft) = draft {
         let prompt = clip(draft.get("prompt"), MAX_PROMPT_CHARS);
         if !prompt.is_empty() {
@@ -143,24 +191,7 @@ pub fn read_draft(stdout: &str, stderr: &str, code: Option<i32>) -> Result<Actio
             });
         }
     }
-    let result = object
-        .and_then(|o| o.get("result"))
-        .and_then(Value::as_str)
-        .filter(|r| !r.is_empty());
-    let reason = match result {
-        Some(result) => result.to_owned(),
-        None => {
-            let lines: Vec<&str> = trim(stderr).split('\n').collect();
-            let last = lines[lines.len().saturating_sub(3)..].join(" ");
-            if last.is_empty() {
-                let code = code.map_or_else(|| "null".to_owned(), |c| c.to_string());
-                format!("claude exited with code {code}")
-            } else {
-                last
-            }
-        }
-    };
-    Err(DraftError::Failed(reason))
+    Err(DraftError::Failed(failure_reason(object.as_ref(), stderr, code)))
 }
 
 /// `actions:draft` once the login-shell env is ready (ACT-016): drafts in the

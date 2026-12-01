@@ -177,6 +177,9 @@ enum InkGesture {
         end: Pt,
         target: Option<String>,
         zoom: f64,
+        /// RAIL-024: drawn from a rail's left port, into the rail: `from`
+        /// is the rail, and the link runs from what it's let go over.
+        into: bool,
     },
     /// A link drawn from a thing's edge dot (SHAPE-062): let go where it
     /// was pressed, a click (SHAPE-061).

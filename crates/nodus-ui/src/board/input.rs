@@ -25,7 +25,7 @@ use crate::platform::Platform;
 
 /// How far the pointer may wander in a click, screen px (BOARD-186): past
 /// it a press on a node drags it and one on the pane draws a marquee.
-const DRAG_THRESHOLD: f32 = 4.0;
+pub(crate) const DRAG_THRESHOLD: f32 = 4.0;
 /// The archive frame's drag handle (`.archive-header`).
 pub(crate) const ARCHIVE_HEADER_H: f64 = 52.0;
 /// A view's drag handle (`.view-head`): the caption above its page.
@@ -36,7 +36,7 @@ pub(crate) fn multi_select(m: &Modifiers) -> bool {
     (m.shift ^ m.platform) && !m.control && !m.alt
 }
 
-fn distance(a: GPoint<Pixels>, b: GPoint<Pixels>) -> f32 {
+pub(crate) fn distance(a: GPoint<Pixels>, b: GPoint<Pixels>) -> f32 {
     let dx = f32::from(a.x - b.x);
     let dy = f32::from(a.y - b.y);
     (dx * dx + dy * dy).sqrt()
@@ -244,8 +244,9 @@ impl BoardCanvas {
 
     /// A press on the empty pane (or inside a section's frame).
     pub(crate) fn pane_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
-        // FRAME-013: a frame's edge under the press took it first.
-        if matches!(self.gesture, Gesture::FrameResize { .. }) {
+        // FRAME-013, RAIL-028: a frame's edge or a rail's corner under the
+        // press took it first.
+        if matches!(self.gesture, Gesture::FrameResize { .. } | Gesture::RailResize { .. }) {
             return;
         }
         self.pointer = Some(e.position);
@@ -389,6 +390,10 @@ impl BoardCanvas {
             Gesture::FrameResize { id, edges, start, rect } => {
                 self.frame_resize_move(&id, edges, start, rect, e.position, cx);
             }
+            Gesture::RailResize { id, start, rect } => {
+                self.rail_resize_move(&id, start, rect, e.position, cx);
+            }
+            Gesture::TicketPress { .. } | Gesture::TicketDrag { .. } => self.ticket_pointer_move(e.position, cx),
         }
     }
 
@@ -436,6 +441,12 @@ impl BoardCanvas {
             Gesture::Drag(drag) => self.end_drag(&drag, cx),
             Gesture::FrameResize { id, edges, start, rect } => {
                 self.end_frame_resize(&id, edges, start, rect, e.position, cx);
+            }
+            Gesture::RailResize { id, start, rect } => {
+                self.end_rail_resize(&id, start, rect, e.position, cx);
+            }
+            ticket @ (Gesture::TicketPress { .. } | Gesture::TicketDrag { .. }) if e.button == MouseButton::Left => {
+                self.ticket_pointer_up(ticket, cx);
             }
             other => self.gesture = other,
         }
@@ -485,6 +496,12 @@ impl BoardCanvas {
             self.handle_node_click(id, multi, cx);
         } else {
             self.selection_rect = false;
+        }
+        // RAIL-020: a rail isn't selected; a click on its lane is one on the pane.
+        if let NodeKind::Rail { .. } = node.kind {
+            self.close_menu(cx);
+            self.clear_selection(cx);
+            return;
         }
         // BOARD-038.
         if node.is_draft() {
@@ -536,6 +553,13 @@ impl BoardCanvas {
         let Some(node) = self.node(id).cloned() else { return };
         match &node.kind {
             NodeKind::Section { .. } => self.set_renaming(Some(id.to_owned()), cx),
+            // RAIL-013: a double-click on a rail's name writes it again.
+            NodeKind::Rail { .. } => {
+                if title && !self.read_only() {
+                    self.rails.rename = None;
+                    self.set_renaming(Some(id.to_owned()), cx);
+                }
+            }
             // BOARD-046: a free note opens for writing; the top sheet doesn't.
             NodeKind::Note { index } => {
                 if index.is_some() {
@@ -774,7 +798,7 @@ impl BoardCanvas {
     pub(crate) fn auto_pan_step(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let pointer = match &self.gesture {
             Gesture::Drag(d) => d.pointer,
-            Gesture::Marquee { pointer, .. } => *pointer,
+            Gesture::Marquee { pointer, .. } | Gesture::TicketDrag { pointer, .. } => *pointer,
             _ => return false,
         };
         let (x, y) = self.local(pointer);
@@ -794,6 +818,8 @@ impl BoardCanvas {
                 self.move_dragged(&drag, cx);
             }
             Gesture::Marquee { .. } => self.update_marquee(cx),
+            // TICKET-026: the chip stays under the pointer as the board pans.
+            Gesture::TicketDrag { .. } => self.ticket_hot(cx),
             _ => {}
         }
         true
@@ -842,6 +868,7 @@ impl BoardCanvas {
                         | NodeKind::Shape { .. }
                         | NodeKind::Tile { .. }
                         | NodeKind::Goal { .. }
+                        | NodeKind::Rail { .. }
                 )
             {
                 let pos = n.position;
@@ -905,15 +932,30 @@ impl BoardCanvas {
             let card = &board.cards[n.card_index().unwrap_or(0)];
             !is_terminal(card) && is_in_archive(n.position, zone, card_size(card))
         });
+        // RAIL-034: a sticky note, or a Claude card that can go on a rail
+        // (TICKET-015), with its centre over a rail lights it up.
+        let lights = match node.kind {
+            NodeKind::Note { index: Some(_) } => true,
+            _ => node.is_card() && nodus_board::rails::takes_card(board, &node.id),
+        };
+        let rail = if lights {
+            self.rail_at(Point {
+                x: node.position.x + node.size.w / 2.0,
+                y: node.position.y + node.size.h / 2.0,
+            })
+        } else {
+            None
+        };
         // FRAME-015: the frame the grabbed thing would land in lights up.
-        let hot = if over_archive || !super::frames::groupable(&node) {
+        let hot = if over_archive || rail.is_some() || !super::frames::groupable(&node) {
             None
         } else {
             section_at(node.position, &section_views(&board.sections, &board.cards), node.size)
         };
-        if self.archive_hot != over_archive || self.hot_section != hot {
+        if self.archive_hot != over_archive || self.hot_section != hot || self.rails.hot != rail {
             self.archive_hot = over_archive;
             self.hot_section = hot;
+            self.rails.hot = rail;
             cx.notify();
         }
     }
@@ -928,6 +970,7 @@ impl BoardCanvas {
         // BOARD-058.
         self.archive_hot = false;
         self.hot_section = None;
+        self.rails.hot = None;
         let Some(node) = self.node(&lead).cloned() else { return };
         let Some(board) = self.board.clone() else { return };
 
@@ -1011,12 +1054,66 @@ impl BoardCanvas {
             .iter()
             .filter(|n| matches!(n.kind, NodeKind::Goal { .. }))
             .collect();
+        let moved_rails: Vec<&FlowNode> = moved
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Rail { .. }))
+            .collect();
+        // TICKET-014: free notes let go with their centre over a rail become
+        // its tickets, each rail's in one go; one with no words goes back.
+        let mut onto_rails: Vec<(String, Vec<String>)> = Vec::new();
+        let mut blank_on_rail: Vec<String> = Vec::new();
+        for n in &moved_notes {
+            let NodeKind::Note { index: Some(i) } = n.kind else {
+                continue;
+            };
+            let centre = Point {
+                x: n.position.x + n.size.w / 2.0,
+                y: n.position.y + n.size.h / 2.0,
+            };
+            let Some(rail) = self.rail_at(centre) else { continue };
+            if js::trim(&board.notes[i].text).is_empty() {
+                blank_on_rail.push(n.id.clone());
+                continue;
+            }
+            match onto_rails.iter_mut().find(|(r, _)| r == &rail) {
+                Some((_, ids)) => ids.push(n.id.clone()),
+                None => onto_rails.push((rail, vec![n.id.clone()])),
+            }
+        }
+        let on_rail = |id: &str| onto_rails.iter().any(|(_, ids)| ids.iter().any(|n| n == id));
+        let moved_notes: Vec<&FlowNode> = moved_notes.into_iter().filter(|n| !on_rail(&n.id)).collect();
+        // TICKET-015: the Claude card grabbed, let go with its centre over a
+        // rail, asks for its next step there, where it was let go. Any other
+        // card let go over a rail (a terminal, the coordinator, a goal's,
+        // one already working for a rail, or more than the one grabbed) goes
+        // back where it was.
+        let mut take: Option<(String, String, Point, Point)> = None;
+        let mut off_rails: Vec<String> = Vec::new();
+        for n in &moved_cards {
+            let centre = Point {
+                x: n.position.x + n.size.w / 2.0,
+                y: n.position.y + n.size.h / 2.0,
+            };
+            let Some(rail) = self.rail_at(centre) else { continue };
+            if take.is_none() && n.id == lead && nodus_board::rails::takes_card(&board, &n.id) {
+                let card = &board.cards[n.card_index().unwrap_or(0)];
+                let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
+                    x: card.node.x,
+                    y: card.node.y,
+                });
+                take = Some((rail, n.id.clone(), centre, back));
+            } else {
+                off_rails.push(n.id.clone());
+            }
+        }
+        let taking = |id: &str| take.as_ref().is_some_and(|(_, s, _, _)| s == id);
+        let moved_cards: Vec<&FlowNode> = moved_cards.into_iter().filter(|n| !taking(&n.id)).collect();
 
         // BOARD-060, BOARD-061: bounces.
         let mut bounced: Vec<(String, Point)> = Vec::new();
         for n in &moved_cards {
             let card = &board.cards[n.card_index().unwrap_or(0)];
-            if is_terminal(card) && is_in_archive(n.position, zone, card_size(card)) {
+            if (is_terminal(card) && is_in_archive(n.position, zone, card_size(card))) || off_rails.contains(&n.id) {
                 let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
                     x: card.node.x,
                     y: card.node.y,
@@ -1030,7 +1127,10 @@ impl BoardCanvas {
             };
             let note = &board.notes[i];
             let size = nodus_board::geometry::note_size(note);
-            if is_in_archive(n.position, zone, size) || is_on_pad(n.position, pad, size) {
+            if is_in_archive(n.position, zone, size)
+                || is_on_pad(n.position, pad, size)
+                || blank_on_rail.contains(&n.id)
+            {
                 let back = self
                     .drag_start
                     .get(&n.id)
@@ -1084,6 +1184,14 @@ impl BoardCanvas {
             };
             if is_in_archive(n.position, zone, size) || is_on_pad(n.position, pad, size) {
                 bounced.push((n.id.clone(), Point { x: goal.x, y: goal.y }));
+            }
+        }
+        // RAIL-027: so does a rail.
+        for n in &moved_rails {
+            let NodeKind::Rail { index } = n.kind else { continue };
+            let Some(rail) = board.rails.get(index) else { continue };
+            if is_in_archive(n.position, zone, n.size) || is_on_pad(n.position, pad, n.size) {
+                bounced.push((n.id.clone(), Point { x: rail.x, y: rail.y }));
             }
         }
         for (id, back) in &bounced {
@@ -1161,7 +1269,22 @@ impl BoardCanvas {
             .filter(|n| !is_bounced(&n.id))
             .map(|n| (n.id.clone(), n.position))
             .collect();
-        let released: Vec<String> = moved.iter().map(|n| n.id.clone()).collect();
+        let rails_moved: Vec<(String, Point)> = moved_rails
+            .iter()
+            .filter(|n| !is_bounced(&n.id))
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
+        // TICKET-014, TICKET-015: notes going onto a rail stay where they
+        // were let go until they're its tickets, and a card until it's put
+        // on it or goes back.
+        let released: Vec<String> = moved
+            .iter()
+            .map(|n| n.id.clone())
+            .filter(|id| !on_rail(id) && !taking(id))
+            .collect();
+        if let Some((rail, session, at, back)) = take {
+            self.ask_to_take(&rail, &session, at, back, cx);
+        }
 
         // BOARD-065: the cards in one patch, then each moved note and view.
         let apply = move |c: &mut BoardCanvas, cx: &mut Context<'_, BoardCanvas>| {
@@ -1177,6 +1300,10 @@ impl BoardCanvas {
             c.move_shapes(&shapes_moved, cx);
             c.move_tiles(&tiles_moved, cx);
             c.move_goals(&goals_moved, cx);
+            c.move_rails(&rails_moved, cx);
+            for (rail, notes) in onto_rails {
+                c.notes_to_rail(&rail, notes, cx);
+            }
         };
         // BOARD-064: archiving a running session asks first.
         if !running.is_empty() {

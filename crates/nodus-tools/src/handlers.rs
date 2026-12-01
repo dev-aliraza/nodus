@@ -72,6 +72,15 @@ pub trait CoordinatorTools: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, String>>;
 }
 
+/// What the rail tools ask of nodus-core (RAIL-053): a step of the board's
+/// rails once tickets were put on one, so they start at once; and a rail's
+/// brain's tools (RAIL-134), which step it too, and deliver a retry.
+pub trait RailTools: Send + Sync {
+    fn tickets_added(&self, project_id: &str);
+    fn brain_tool<'a>(&'a self, brain: &'a str, tool: &'a str, args: &'a Value)
+    -> BoxFuture<'a, Result<Value, String>>;
+}
+
 pub struct StoreHandlers {
     store: Arc<Store>,
     board: Arc<Board>,
@@ -80,6 +89,7 @@ pub struct StoreHandlers {
     projects: Arc<dyn ProjectAdder>,
     views: Arc<dyn ViewTools>,
     coordinators: Option<Arc<dyn CoordinatorTools>>,
+    rails: Option<Arc<dyn RailTools>>,
     clock: Clock,
     home: Option<PathBuf>,
     on_server: bool,
@@ -97,6 +107,8 @@ pub struct StoreHandlersConfig {
     /// The coordinator's tools' work (spec 22); none where there are no
     /// coordinators.
     pub coordinators: Option<Arc<dyn CoordinatorTools>>,
+    /// What steps a board's rails (spec 23); none where nothing does.
+    pub rails: Option<Arc<dyn RailTools>>,
     /// `Date.now()`, for when a session is archived.
     pub clock: Clock,
     /// `os.homedir()`, for a project path that starts with `~`.
@@ -121,6 +133,7 @@ impl StoreHandlers {
             projects: config.projects,
             views: config.views,
             coordinators: config.coordinators,
+            rails: config.rails,
             clock: config.clock,
             home: config.home,
             on_server: config.on_server,
@@ -323,6 +336,54 @@ impl BoardToolHandlers for StoreHandlers {
         self.board.coordinator_of_session(session_id).is_some()
     }
 
+    fn is_ticket_session(&self, session_id: &str) -> bool {
+        !self.on_server && self.board.is_ticket_session(session_id)
+    }
+
+    /// RAIL-131, RAIL-136: a server's board has no rails yet.
+    fn list_rails(&self, project_id: &str) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Ok(json!({ "rails": [] }));
+        }
+        Ok(self.board.list_rails(project_id))
+    }
+
+    /// RAIL-132, RAIL-136, TICKET-016
+    fn add_tickets(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Err(nodus_board::rails::NOT_ON_SERVERS.into());
+        }
+        let added = self.board.add_tickets_from(project_id, self_id, args)?;
+        if let Some(rails) = &self.rails {
+            rails.tickets_added(project_id);
+        }
+        Ok(added)
+    }
+
+    /// RAIL-133
+    fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        Ok(self.board.finish_ticket_from(self_id, args)?)
+    }
+
+    fn is_rail_brain(&self, session_id: &str) -> bool {
+        !self.on_server && self.board.is_rail_brain(session_id)
+    }
+
+    /// RAIL-134
+    fn brain_tool<'a>(
+        &'a self,
+        self_id: &'a str,
+        tool: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            match &self.rails {
+                Some(rails) if !self.on_server => rails.brain_tool(self_id, tool, args).await.map_err(ToolError::from),
+                _ => Err(nodus_board::rails::brain::only_for_brain(tool).into()),
+            }
+        })
+    }
+
     /// COORD-033
     fn start_session<'a>(&'a self, self_id: &'a str, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -415,18 +476,23 @@ impl BoardToolHandlers for StoreHandlers {
         })
     }
 
-    /// TOOL-035; COORD-032 for the board's coordinator.
+    /// TOOL-035; COORD-032 for the board's coordinator. Sessions working
+    /// for a rail aren't listed (RAIL-140).
     fn list_sessions(&self, project_id: &str, self_id: &str, include_archived: bool) -> Result<Value, ToolError> {
         let items = self
             .board
             .session_list(project_id, Some(self_id), include_archived)
             .map_err(ToolError::of)?;
+        let nodes = self
+            .store
+            .read(|state| state.board(project_id).map(|b| b.nodes.clone()))
+            .unwrap_or_default();
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|i| nodes.get(&i.id).is_none_or(|n| n.rail().is_none()))
+            .collect();
         let mut value = serde_json::to_value(items).map_err(ToolError::of)?;
         if self.board.coordinator_of_session(self_id).is_some() {
-            let nodes = self
-                .store
-                .read(|state| state.board(project_id).map(|b| b.nodes.clone()))
-                .unwrap_or_default();
             for item in value.as_array_mut().into_iter().flatten() {
                 let Some(node) = item.get("id").and_then(Value::as_str).and_then(|id| nodes.get(id)) else {
                     continue;

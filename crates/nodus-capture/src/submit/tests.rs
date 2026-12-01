@@ -456,14 +456,15 @@ fn finds_a_spot_on_the_board() {
             size
         )
     );
-    // Right of the right-most card; the earlier one on a tie; runs, brains
-    // and archived cards don't count.
+    // Right of the right-most card; the earlier one on a tie; runs, brains,
+    // archived cards and cards off the board (RAIL-140) don't count.
     b = serde_json::from_value(board(
         &[
             node("a", json!({ "x": 3000, "y": 10 })),
             node("b", json!({ "x": 3000, "y": 99 })),
             node("run", json!({ "x": 9000, "y": 0, "runOf": "x" })),
             node("old", json!({ "x": 9000, "y": 0, "archived": true })),
+            node("ticket", json!({ "x": 9000, "y": 0, "rail": "r1" })),
         ],
         json!({}),
     ))

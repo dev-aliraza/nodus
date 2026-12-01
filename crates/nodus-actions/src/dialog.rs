@@ -232,7 +232,7 @@ impl ActionDialog {
     /// ACT-071.
     pub fn scope_hint(&self) -> &'static str {
         if self.global {
-            "A global button, in the actions rail of all your projects. Claude writes its prompt to work in any repository."
+            "A global button, in the actions bar of all your projects. Claude writes its prompt to work in any repository."
         } else {
             "Only this project has it."
         }
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(ActionDialog::new(Some(odd)).selected_icon(), None);
         assert_eq!(
             edit.scope_hint(),
-            "A global button, in the actions rail of all your projects. Claude writes its prompt to work in any repository."
+            "A global button, in the actions bar of all your projects. Claude writes its prompt to work in any repository."
         );
         assert_eq!(
             edit.back_button(),

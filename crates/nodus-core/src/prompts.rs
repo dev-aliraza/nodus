@@ -3,7 +3,7 @@
 //! wrote to each session's terminal, and when Claude's `UserPromptSubmit`
 //! hook comes, records that member as the prompt's sender on the card
 //! (`prompts`). The transcript then names each user turn's sender. A local
-//! core records nothing.
+//! core records no senders, only how each turn failed (RAIL-085).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError, Weak};
@@ -52,13 +52,18 @@ impl SessionInput for PromptInput {
     }
 
     fn hook(&self, event: &str, session_id: &str, payload: &Value, at: Option<f64>) {
-        self.status.receive_hook(event, session_id, payload, at);
-        // A live prompt to the session itself: not one replayed from a
-        // welcome (`at`), nor an agent's.
         let agent = payload
             .get("agent_id")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty());
+        // RAIL-085: how the session's own turn failed, kept before the
+        // status machine ends the turn.
+        if !agent && let Some(core) = self.core.upgrade() {
+            core.turn_hook(event, session_id, payload);
+        }
+        self.status.receive_hook(event, session_id, payload, at);
+        // A live prompt to the session itself: not one replayed from a
+        // welcome (`at`), nor an agent's.
         if event == "UserPromptSubmit"
             && at.is_none()
             && !agent

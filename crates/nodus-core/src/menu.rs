@@ -29,6 +29,8 @@ impl MenuApi<'_> {
     pub async fn quit_and_stop_sessions(&self) {
         self.nodus
             .on_core(async {
+                // Rails first, so the sessions stopped next aren't started again.
+                self.nodus.inner.close_rails();
                 self.nodus.inner.host.stop_all().await;
                 self.nodus.inner.shell.quit();
             })

@@ -282,6 +282,8 @@ pub(crate) struct Inner {
     pub(crate) coordinator_waits: crate::coordinator::Waits,
     /// The servers sessions started, for their cards' drawers (DRAWER-021).
     pub(crate) drawers: crate::drawer::Drawers,
+    /// Rails' steps, and what their sessions did since (spec 23).
+    pub(crate) rails: crate::rails::Rails,
 }
 
 impl Nodus {
@@ -352,6 +354,7 @@ impl Nodus {
                 projects: Arc::new(CoreProjects(core.clone())),
                 views: Arc::new(CoreViewTools(views.clone())),
                 coordinators: Some(Arc::new(crate::coordinator::CoreCoordinatorTools(core.clone()))),
+                rails: Some(Arc::new(crate::rails::CoreRailTools(core.clone()))),
                 clock: nodus_board::real_clock(),
                 home: Some(config.home.clone()),
                 on_server: config.hosting.is_some(),
@@ -371,15 +374,12 @@ impl Nodus {
                 move |transcript| pending_work.has_pending_work(transcript),
             );
             let endpoint = Arc::new(HookEndpoint::new());
-            // SRV-142: a server records who sent each prompt as its hook comes.
-            let session_input: Arc<dyn hooks::SessionInput> = if config.hosting.is_some() {
-                Arc::new(crate::prompts::PromptInput {
-                    status: status.clone(),
-                    core: core.clone(),
-                })
-            } else {
-                Arc::new(status.clone())
-            };
+            // SRV-142: a server records who sent each prompt as its hook
+            // comes; RAIL-085: the app keeps how each turn failed.
+            let session_input: Arc<dyn hooks::SessionInput> = Arc::new(crate::prompts::PromptInput {
+                status: status.clone(),
+                core: core.clone(),
+            });
             let wiring = Wiring {
                 events: Arc::clone(&sink),
                 status: session_input,
@@ -478,6 +478,7 @@ impl Nodus {
                 model_restarts: Mutex::new(HashMap::new()),
                 coordinator_waits: crate::coordinator::Waits::default(),
                 drawers: crate::drawer::Drawers::default(),
+                rails: crate::rails::Rails::default(),
             }
         });
         config
@@ -517,6 +518,13 @@ impl Nodus {
             .inner
             .runtime
             .spawn(crate::coordinator::follow_coordinators(Arc::downgrade(&nodus.inner)));
+        // RAIL-053: and rails' steps, on local boards.
+        if nodus.inner.hosted.is_none() {
+            nodus
+                .inner
+                .runtime
+                .spawn(crate::rails::follow_rails(Arc::downgrade(&nodus.inner)));
+        }
         // PLAT-010 step 7.
         nodus.inner.updater.start();
         Ok(nodus)
@@ -545,6 +553,8 @@ impl Nodus {
                 Err(ClientError::Failed(err)) => tracing::error!("[host] connect failed {err}"),
             }
             self.inner.notify.arm();
+            // RAIL-053: rails are stepped once their sessions are known.
+            self.inner.rails_launched();
             // SRV-160: the saved servers, connecting from now on.
             self.connect_servers().await;
             Ok(())
@@ -573,6 +583,7 @@ impl Nodus {
     pub fn shutdown(&self) {
         // Step 1: capture's key hook and permission poll (CAP-039).
         self.inner.capture.stop();
+        self.inner.close_rails();
         self.inner.remotes.close_all();
         self.inner.host.disconnect();
         self.inner.board.watcher().unwatch_all();
@@ -842,7 +853,11 @@ impl Inner {
         // COORD-030, COORD-031, COORD-040: the board's coordinator starts
         // with its playbook and ask rules, and its members with a note.
         let coordination = self.coordination(&opts.project_id, &opts.session_id);
-        if let Some(note) = coordination.note {
+        // RAIL-122: and a rail's brain with its playbook.
+        let note = coordination
+            .note
+            .or_else(|| self.rail_note(&opts.project_id, &opts.session_id));
+        if let Some(note) = note {
             opts.extra_args
                 .get_or_insert_with(Vec::new)
                 .extend(["--append-system-prompt".to_owned(), note]);
@@ -963,6 +978,8 @@ async fn follow_status(core: Weak<Inner>, mut changes: mpsc::UnboundedReceiver<S
         core.notify.status_changed(&session_id, status, live);
         // COORD-020: what a member does, for its coordinator.
         core.coordinator_status(&session_id, status);
+        // RAIL-062, RAIL-064: what a ticket's session does, for its rail.
+        core.rail_status(&session_id, status, live);
         if status == SessionStatus::Done {
             core.board.on_done(&session_id);
             // MODEL-011: a switch made mid-turn, now the turn is over.

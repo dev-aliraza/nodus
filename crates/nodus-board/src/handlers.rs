@@ -101,6 +101,9 @@ impl Board {
                     if archived && !node.archived {
                         effects.stop.push(node.session_id.clone());
                         node.archived_at = Some(now);
+                        // RAIL-142: an ordinary card in the archive.
+                        node.set_rail(None);
+                        node.set_ticket(None);
                     }
                     node.archived = archived;
                 }
@@ -356,17 +359,39 @@ impl Board {
     }
 
     /// `board:save-links`: new or changed links, each checked; one whose
-    /// ends aren't on the board is left out.
+    /// ends aren't on the board is left out. When settling the rails'
+    /// arrows gives one a transfer other than the window sent (RAIL-101),
+    /// the board has changed for it.
     pub fn save_links(&self, project_id: &str, links: &[BoardLink]) {
         let now = self.now();
-        self.store
-            .update(|state| crate::shapes::save_links(state.board_mut(project_id), links, now));
+        let settled = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let mut had = crate::rails::outputs::transfers(board);
+            had.extend(links.iter().map(|l| (l.id.clone(), l.transfer)));
+            crate::shapes::save_links(board, links, now);
+            crate::rails::outputs::transfers_settled(board, &had)
+        });
+        if settled {
+            self.events.emit(Event::BoardChanged {
+                project_id: project_id.to_owned(),
+            });
+        }
     }
 
-    /// `board:remove-links`.
+    /// `board:remove-links`; as `board:save-links`, the board has changed
+    /// when the arrows left settle to other transfers.
     pub fn remove_links(&self, project_id: &str, ids: &[String]) {
-        self.store
-            .update(|state| crate::shapes::remove_links(state.board_mut(project_id), ids));
+        let settled = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let had = crate::rails::outputs::transfers(board);
+            crate::shapes::remove_links(board, ids);
+            crate::rails::outputs::transfers_settled(board, &had)
+        });
+        if settled {
+            self.events.emit(Event::BoardChanged {
+                project_id: project_id.to_owned(),
+            });
+        }
     }
 
     /// `board:save-groups` (GROUP-030): new or changed groups, each checked.
@@ -482,7 +507,7 @@ impl Board {
                 n.kind != Some(SessionKind::Terminal)
                     && !set(n.run_of.as_deref())
                     && !set(n.view_of.as_deref())
-                    && !n.inside()
+                    && !n.off_board()
             })
             .map(|n| {
                 // SRV-125: a server card's transcripts are in its worktree.

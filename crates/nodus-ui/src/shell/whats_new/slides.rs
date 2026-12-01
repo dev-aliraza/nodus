@@ -45,6 +45,13 @@ pub const SLIDES: &[Slide] = &[
         dark: shot!("1.0.38-ring-dark"),
     },
     Slide {
+        version: "1.0.38",
+        title: "Rails run your tickets",
+        text: "A rail is a work queue: each ticket gets its own session and pull request, in the order it needs.",
+        light: shot!("1.0.38-rails-light"),
+        dark: shot!("1.0.38-rails-dark"),
+    },
+    Slide {
         version: "1.0.35",
         title: "Calmer shapes, tidy arrows",
         text: "Shapes have soft colours of their own, and new ones start plain.",

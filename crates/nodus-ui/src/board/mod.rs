@@ -33,11 +33,15 @@ pub mod nodes;
 pub mod overlays;
 mod pen;
 pub mod presence;
+pub(crate) mod rail_dialogs;
+mod rail_links;
+pub(crate) mod rails;
 mod render;
 pub mod scene;
 mod section;
 pub(crate) mod shapes;
 mod store;
+mod ticket_drag;
 mod tiles;
 pub mod units;
 pub mod viewport;
@@ -127,8 +131,8 @@ pub fn loading(spinning: bool, cx: &App) -> AnyElement {
 }
 
 /// BOARD-147: the title bar's `New` menu (spec 09 § Title-bar actions): a
-/// session, terminal or view, then an automation (SCHED-045) or a goal
-/// (GOAL-014), with the project's worktree switch on a board in the app
+/// session, terminal or view, then an automation (SCHED-045), a goal
+/// (GOAL-014) or a rail (RAIL-146), with the project's worktree switch on a board in the app
 /// (SESS-217), or Add from GitHub on a server's (SRV-120).
 pub fn new_button(
     board: &Entity<canvas::BoardCanvas>,
@@ -138,6 +142,7 @@ pub fn new_button(
 ) -> AnyElement {
     let (session, terminal, view) = (board.downgrade(), board.downgrade(), board.downgrade());
     let (automation, goal, coordinator) = (board.downgrade(), board.downgrade(), board.downgrade());
+    let rail = board.downgrade();
     // COORD-010: one coordinator a board; once it has one, this opens it.
     let has_coordinator = board.read(cx).coordinator_id().is_some();
     let on_server = board.read(cx).read_only() || board.read(cx).on_server(cx);
@@ -172,6 +177,15 @@ pub fn new_button(
             }
         }),
     ];
+    // RAIL-010, RAIL-146: `New rail` after `New goal…`, but not on a
+    // server's or read-only board.
+    if !on_server {
+        items.push(MenuItem::item("New rail", Icon::TrainTrack, move |_, cx| {
+            if let Some(b) = rail.upgrade() {
+                b.update(cx, |b, cx| b.new_rail(None, cx));
+            }
+        }));
+    }
     if has_coordinator {
         items.push(MenuItem::item("Open coordinator", Icon::Network, move |_, cx| {
             if let Some(b) = coordinator.upgrade() {

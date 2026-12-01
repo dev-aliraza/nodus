@@ -167,6 +167,7 @@ impl Fixture {
             events: Arc::clone(&events) as Arc<dyn EventSink>,
             projects: Arc::new(Adder(Arc::clone(&store))),
             coordinators: None,
+            rails: None,
             views: Arc::new(NoViews),
             clock: Arc::new(|| NOW),
             home: Some(home.path().to_owned()),
@@ -1062,6 +1063,7 @@ async fn lists_the_board_and_says_in_words_what_this_sessions_card_is_linked_to(
             color: InkColor::Red,
             label: String::new(),
             by: None,
+            transfer: None,
             created_at: 1.0,
             style: Default::default(),
             extra: Default::default(),
@@ -1996,4 +1998,228 @@ async fn looks_at_shapes_of_every_kind_and_style_and_links_with_their_heads_and_
     assert_eq!(named(&links[1]), Some(None));
     assert_eq!(named(&links[2]), Some(Some(json!("reads"))));
     assert!(named(&links[3]).is_some());
+}
+
+/// RAIL-135, RAIL-140: list_board lists the rails, with their links, and
+/// neither tool lists a session working for one.
+#[tokio::test]
+async fn lists_rails_and_leaves_their_sessions_out() {
+    use nodus_domain::{BoardRail, Transfer};
+    let f = Fixture::new();
+    f.furnish();
+    let mut worker = node("worker", 0.0);
+    worker.set_rail(Some("code"));
+    worker.set_ticket(Some("t1"));
+    f.add("p1", worker);
+    let code = BoardRail::new("code", "Code", 0.0, 1000.0, 1.0);
+    let review = BoardRail::new("review", "Review", 400.0, 1000.0, 2.0);
+    f.store.update(|s| {
+        let board = s.board_mut("p1");
+        board.rails.insert("code".into(), code);
+        board.rails.insert("review".into(), review);
+    });
+    let ticket = f
+        .board
+        .add_ticket(
+            "p1",
+            "code",
+            &nodus_board::rails::NewTicket::from_you("Add the CSV export"),
+        )
+        .unwrap();
+    assert_eq!(ticket.number, 1);
+    let drawn = f
+        .handlers
+        .draw_on_board(
+            "p1",
+            "s1",
+            &json!({ "links": [{ "from": "code", "to": "review" }, { "from": "code", "to": "n1" }] }),
+        )
+        .unwrap();
+    let links = ids(&drawn["links"]);
+    assert_eq!(f.link(&links[0]).unwrap().transfer, Some(Transfer::Move));
+    assert_eq!(f.link(&links[1]).unwrap().transfer, None);
+
+    let listed = f.handlers.list_board("p1", "s1").unwrap();
+    assert_eq!(
+        listed["rails"],
+        json!([
+            { "id": "code", "name": "Code", "x": 0.0, "y": 1000.0, "w": 286.0, "h": 470.0, "tickets": 1 },
+            { "id": "review", "name": "Review", "x": 400.0, "y": 1000.0, "w": 286.0, "h": 470.0, "tickets": 0 }
+        ])
+    );
+    assert_eq!(
+        listed["links"][0]["to"],
+        json!({ "id": "review", "kind": "rail", "name": "Review" })
+    );
+    let cards: Vec<&str> = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(!cards.contains(&"worker"), "{cards:?}");
+    let sessions = f.handlers.list_sessions("p1", "s1", true).unwrap();
+    assert!(sessions.as_array().unwrap().iter().all(|s| s["id"] != "worker"));
+    // A board without rails lists none.
+    assert!(f.handlers.list_board("p2", "d1").unwrap().get("rails").is_none());
+}
+
+/// A rail on p1, named after its id, made at `at`.
+fn put_rail(f: &Fixture, id: &str, name: &str, at: f64) {
+    let rail = nodus_domain::BoardRail::new(id, name, 0.0, 1000.0, at);
+    f.store.update(|s| {
+        s.board_mut("p1").rails.insert(id.into(), rail);
+    });
+}
+
+/// RAIL-131, RAIL-132: add_tickets puts tickets on a rail, needing ones on
+/// the board and earlier ones in the call; list_rails lists them.
+#[tokio::test]
+async fn adds_tickets_to_a_rail_and_lists_them() {
+    let f = Fixture::new();
+    // No rails yet.
+    let ticket = json!({ "title": "Export", "brief": "Add the export." });
+    assert_eq!(
+        err(f.handlers.add_tickets("p1", "s1", &json!({ "tickets": [ticket] }))),
+        "This board has no rails yet. The user can add one from New › New rail."
+    );
+    put_rail(&f, "code", "Code", 1.0);
+    // The only rail needs no naming.
+    let first = f
+        .handlers
+        .add_tickets("p1", "s1", &json!({ "tickets": [ticket] }))
+        .unwrap();
+    assert_eq!(first["rail"], "Code");
+    assert_eq!(first["tickets"][0]["number"], "T-1");
+    put_rail(&f, "review", "Review", 2.0);
+    put_rail(&f, "release", "Release", 3.0);
+    assert_eq!(
+        err(f.handlers.add_tickets("p1", "s1", &json!({ "tickets": [ticket] }))),
+        "Say which rail: Code, Review or Release"
+    );
+    assert_eq!(
+        err(f
+            .handlers
+            .add_tickets("p1", "s1", &json!({ "rail": "Ship", "tickets": [ticket] }))),
+        "There’s no rail called “Ship”. Its rails: Code, Review, Release."
+    );
+    // Needs: T-1 on the board, and a key earlier in the call.
+    let added = f
+        .handlers
+        .add_tickets(
+            "p1",
+            "s1",
+            &json!({ "rail": " review ", "tickets": [
+                { "key": "api", "title": "The API", "brief": "Add the API.", "done_when": ["cargo test passes"], "needs": ["T-1"] },
+                { "key": "ui", "title": "The UI", "brief": "Add the UI.", "needs": ["api"], "links": ["RAIL-061"] }
+            ] }),
+        )
+        .unwrap();
+    assert_eq!(added["rail"], "Review");
+    assert_eq!(added["tickets"][0]["key"], "api");
+    assert_eq!(added["tickets"][1]["number"], "T-3");
+    let api = added["tickets"][0]["id"].as_str().unwrap().to_owned();
+    let ui = f
+        .board
+        .ticket("p1", added["tickets"][1]["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(ui.needs, vec![api.clone()]);
+    assert_eq!(ui.source.kind, nodus_domain::TicketSourceKind::Session);
+    assert_eq!(ui.source.id.as_deref(), Some("s1"));
+    // The errors, with nothing added.
+    for (args, said) in [
+        (
+            json!({ "rail": "code", "tickets": [{ "title": "x" }] }),
+            "Each ticket needs a title and a brief",
+        ),
+        (
+            json!({ "rail": "code", "tickets": [{ "title": "x", "brief": "y", "needs": ["T-99"] }] }),
+            "There’s no ticket T-99 on this board",
+        ),
+        (
+            json!({ "rail": "code", "tickets": vec![ticket.clone(); 51] }),
+            "At most 50 tickets at once",
+        ),
+    ] {
+        assert_eq!(err(f.handlers.add_tickets("p1", "s1", &args)), said);
+    }
+    assert_eq!(f.board.rails_and_tickets("p1").1.len(), 3);
+
+    // RAIL-131: the rails oldest first, each with its tickets in its order.
+    let listed = f.handlers.list_rails("p1").unwrap();
+    let rails = listed["rails"].as_array().unwrap();
+    assert_eq!(rails.len(), 3);
+    assert_eq!(rails[1]["name"], "Review");
+    assert_eq!(rails[1]["mode"], "simple");
+    assert_eq!(rails[1]["processor"], "fresh");
+    assert_eq!(rails[1]["pace"], 2);
+    assert_eq!(
+        rails[1]["tickets"][0],
+        json!({ "id": api, "number": "T-2", "title": "The API", "status": "waiting", "needs": ["T-1"],
+                "brief": "Add the API.", "done_when": ["cargo test passes"] })
+    );
+    assert_eq!(rails[1]["tickets"][1]["links"], json!(["RAIL-061"]));
+}
+
+/// RAIL-133: finish_ticket keeps the report on the ticket the session works
+/// on, leaving out links that aren't pull requests.
+#[tokio::test]
+async fn finish_ticket_keeps_the_report_of_a_ticket_session() {
+    let f = Fixture::new();
+    put_rail(&f, "code", "Code", 1.0);
+    let ticket = f
+        .board
+        .add_ticket("p1", "code", &nodus_board::rails::NewTicket::from_you("Add the export"))
+        .unwrap();
+    assert!(!f.handlers.is_ticket_session("s1"));
+    assert_eq!(
+        err(f.handlers.finish_ticket("s1", &json!({ "done": true, "summary": "x" }))),
+        "finish_ticket is only for a session working on a ticket"
+    );
+    let mut worker = node("worker", 0.0);
+    worker.set_rail(Some("code"));
+    worker.set_ticket(Some(&ticket.id));
+    f.add("p1", worker);
+    f.store.update(|s| {
+        let t = s.board_mut("p1").tickets.get_mut(&ticket.id).unwrap();
+        t.status = nodus_domain::TicketStatus::Working;
+        t.sessions = vec!["worker".into()];
+    });
+    assert!(f.handlers.is_ticket_session("worker"));
+    assert_eq!(
+        err(f
+            .handlers
+            .finish_ticket("worker", &json!({ "done": true, "summary": "  " }))),
+        "Say what you did in summary"
+    );
+    let reply = f
+        .handlers
+        .finish_ticket(
+            "worker",
+            &json!({
+                "done": true,
+                "summary": "Added the export and its test.",
+                "pull_requests": ["https://github.com/o/shop/pull/93", "https://example.com/not-a-pr"],
+                "checks": [{ "check": "the export test passes", "passed": true }]
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply, json!({ "ok": true, "ticket": "T-1" }));
+    let report = f.board.ticket("p1", &ticket.id).unwrap().report.unwrap();
+    assert!(report.done);
+    assert_eq!(report.prs, vec!["https://github.com/o/shop/pull/93"]);
+    assert_eq!(report.checks.len(), 1);
+}
+
+/// RAIL-136: a server's board has no rails yet.
+#[tokio::test]
+async fn a_server_lists_no_rails_and_adds_no_tickets() {
+    let f = Fixture::on_a_server();
+    put_rail(&f, "code", "Code", 1.0);
+    assert_eq!(f.handlers.list_rails("p1").unwrap(), json!({ "rails": [] }));
+    let args = json!({ "tickets": [{ "title": "x", "brief": "y" }] });
+    assert_eq!(
+        err(f.handlers.add_tickets("p1", "s1", &args)),
+        "Rails aren’t on server boards yet"
+    );
 }

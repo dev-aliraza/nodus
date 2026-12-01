@@ -8,7 +8,9 @@
 use std::collections::{HashMap, HashSet};
 
 use nodus_board::geometry::{CARD_H, NOTE_H, NOTE_W, Point, Size, note_pad_rect, note_size, view_size};
-use nodus_domain::{BoardSnapshot, Rect, SessionStatus};
+use nodus_board::rails::diagram;
+use nodus_board::rails::order::Tickets;
+use nodus_domain::{BoardRail, BoardSnapshot, Rect, SessionStatus};
 
 use super::layout::{
     ARCHIVE_ID, NOTEPAD_ID, STACK_DEPTH, card_size, is_expanded, pad_sheet_spot, section_status, section_views,
@@ -63,6 +65,11 @@ pub enum NodeKind {
     },
     /// Index into the board's goals (GOAL-030).
     Goal {
+        index: usize,
+    },
+    /// Index into the board's rails (RAIL-020): an area under the cards,
+    /// drawn as tall as its diagram needs (RAIL-029).
+    Rail {
         index: usize,
     },
 }
@@ -121,6 +128,13 @@ impl FlowNode {
     pub fn shape_index(&self) -> Option<usize> {
         match self.kind {
             NodeKind::Shape { index } => Some(index),
+            _ => None,
+        }
+    }
+
+    pub fn rail_index(&self) -> Option<usize> {
+        match self.kind {
+            NodeKind::Rail { index } => Some(index),
             _ => None,
         }
     }
@@ -290,6 +304,40 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             dragging: dragging_of(&id),
             clip: None,
             id,
+        });
+    }
+
+    // RAIL-020, RAIL-029: rails, areas over the frames and under the cards,
+    // each as tall as its diagram needs at the width it's drawn (live while
+    // it's resized, RAIL-028).
+    let tickets = Tickets::new(&board.tickets);
+    for (index, rail) in board.rails.iter().enumerate() {
+        let p = prev_by_id.get(rail.id.as_str());
+        let live = held.get(&rail.id);
+        let held_here = p.is_some_and(|p| p.dragging || busy.contains(&rail.id));
+        let shown = live.map(|r| BoardRail {
+            w: r.w,
+            h: r.h,
+            ..rail.clone()
+        });
+        let shown = shown.as_ref().unwrap_or(rail);
+        let h = diagram::drawn_height(shown, &diagram::layout(shown, &tickets));
+        out.push(FlowNode {
+            id: rail.id.clone(),
+            kind: NodeKind::Rail { index },
+            position: match (live, p) {
+                (Some(r), _) => Point { x: r.x, y: r.y },
+                (None, Some(p)) if held_here => p.position,
+                _ => Point { x: rail.x, y: rail.y },
+            },
+            size: Size { w: shown.w, h },
+            hidden: false,
+            z: -1,
+            draggable: true,
+            selectable: false,
+            selected: false,
+            dragging: dragging_of(&rail.id),
+            clip: None,
         });
     }
 
@@ -674,6 +722,8 @@ mod tests {
             tiles: vec![],
             goals: vec![],
             coordinator: None,
+            rails: vec![],
+            tickets: vec![],
             viewport: None,
             offline: false,
         }

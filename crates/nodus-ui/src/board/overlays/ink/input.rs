@@ -80,8 +80,14 @@ impl BoardCanvas {
         let over_link = !over && self.overlays.ink.hitbox.as_ref().is_some_and(|h| h.is_hovered(window)) && {
             let p = self.ink_point(e.position);
             let measure = links::link_label_measure(window);
-            self.link_label_at(p, &measure).is_some()
-                || self.link_at(pt(p), shapes::LINK_HIT_PX / self.viewport.zoom).is_some()
+            // RAIL-102: a chip that can't be switched keeps the arrow cursor.
+            match self.transfer_chip_at(pt(p), window) {
+                Some((_, switchable)) => switchable,
+                None => {
+                    self.link_label_at(p, &measure).is_some()
+                        || self.link_at(pt(p), shapes::LINK_HIT_PX / self.viewport.zoom).is_some()
+                }
+            }
         };
         if over != self.overlays.ink.hover || over_link != self.overlays.ink.hover_link {
             self.overlays.ink.hover = over;
@@ -224,6 +230,7 @@ impl BoardCanvas {
                     end: p,
                     target: None,
                     zoom,
+                    into: false,
                 });
             }
             InkTool::Eraser => {
@@ -256,6 +263,37 @@ impl BoardCanvas {
         cx.notify();
     }
 
+    /// RAIL-024: a press on a rail's port draws a link as the Arrow tool
+    /// does: from the rail, or with `into` (its left port) into it.
+    pub(crate) fn ink_link_from_port(
+        &mut self,
+        rail: &str,
+        into: bool,
+        at: GPoint<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.read_only() || self.overlays.ink.tool != InkTool::Select {
+            return;
+        }
+        self.ink_take(window, cx);
+        self.close_menu(cx);
+        let p = self.ink_point(at);
+        self.overlays.ink.gesture = Some(InkGesture::Link {
+            from: LinkEnd {
+                node: Some(rail.to_owned()),
+                x: p[0],
+                y: p[1],
+            },
+            start: p,
+            end: p,
+            target: None,
+            zoom: self.viewport.zoom,
+            into,
+        });
+        cx.notify();
+    }
+
     /// LINK-012…LINK-014: a press with the pointer tool on the selected
     /// link's end (taking it elsewhere), or on a link or its label
     /// (selecting it; twice, writing its label). False when it missed.
@@ -272,6 +310,20 @@ impl BoardCanvas {
             });
             cx.notify();
             return true;
+        }
+        // RAIL-102: an arrow's transfer chip switches, and the arrow isn't
+        // selected.
+        if let Some((id, switchable)) = self.transfer_chip_at(pt(p), window) {
+            self.ink_take(window, cx);
+            if switchable && !self.read_only() {
+                self.switch_transfer(&id, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        // RAIL-024: a rail's port draws a link of its own.
+        if self.rail_port_at(pt(p)) {
+            return false;
         }
         let measure = links::link_label_measure(window);
         let label = self.link_label_at(p, &measure);
@@ -537,23 +589,28 @@ impl BoardCanvas {
                 end,
                 target,
                 zoom,
+                into,
             } => {
                 // LINK-011: a slip, unless it reached something to hold.
                 if target.is_none() && distance(start, end) * zoom < shapes::MIN_LINK_PX {
                     cx.notify();
                     return;
                 }
+                let loose = LinkEnd {
+                    node: target,
+                    x: end[0],
+                    y: end[1],
+                };
+                // RAIL-024: from a rail's left port, the link runs into it.
+                let (from, to) = if into { (loose, from) } else { (from, loose) };
                 let link = nodus_domain::BoardLink {
                     id: uuid::Uuid::new_v4().to_string(),
                     from,
-                    to: LinkEnd {
-                        node: target,
-                        x: end[0],
-                        y: end[1],
-                    },
+                    to,
                     color: self.overlays.ink.shape_color(),
                     label: String::new(),
                     by: None,
+                    transfer: None,
                     created_at: crate::parity::now_ms(cx),
                     style: Default::default(),
                     extra: serde_json::Map::new(),
@@ -652,6 +709,7 @@ impl BoardCanvas {
                         color: self.overlays.ink.shape_color(),
                         label: String::new(),
                         by: None,
+                        transfer: None,
                         created_at: crate::parity::now_ms(cx),
                         style: Default::default(),
                         extra: serde_json::Map::new(),

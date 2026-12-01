@@ -44,7 +44,8 @@ fn attachable(node: &FlowNode) -> bool {
         && match node.kind {
             NodeKind::Card { stack, .. } => stack.is_none(),
             NodeKind::Note { index } => index.is_some(),
-            NodeKind::View { .. } | NodeKind::Shape { .. } => true,
+            // RAIL-020: links hold a rail as a whole box.
+            NodeKind::View { .. } | NodeKind::Shape { .. } | NodeKind::Rail { .. } => true,
             NodeKind::Archive { .. }
             | NodeKind::Pad
             | NodeKind::Section { .. }
