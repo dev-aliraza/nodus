@@ -17,7 +17,7 @@ Sources:
 - `crates/nodus-core/src/coordinator.rs`: `window.api.coordinator`, events in from status and pull requests, the 5 s report loop, and the tools' work. Also `nodus.rs` (`spawn_session`, `follow_status`) and `drawer.rs`.
 - `crates/nodus-tools/src/schema.rs`, `server.rs`, `handlers.rs`: `start_session` and `message_session`, and `list_sessions` and `archive_sessions` for a coordinator.
 - `crates/nodus-capture/src/targets.rs`, `submit.rs`.
-- `crates/nodus-ui/src/board/coordinator.rs`, `coordinator_dialog.rs`, `cards/coordinator.rs`, `cards/install.rs`, `cards/session_card.rs`, `cards/expanded_card.rs`, `canvas.rs`, `menus.rs`, `mod.rs` (the `New` menu), `chat/entries.rs` (quiet rows).
+- `crates/nodus-ui/src/board/coordinator.rs`, `coordinator_dialog.rs`, `cards/coordinator.rs`, `cards/install.rs`, `cards/session_card.rs`, `cards/expanded_card.rs`, `canvas.rs`, `menus.rs`, `mod.rs` (the New grid), `chat/entries.rs` (quiet rows).
 
 ## Data
 
@@ -34,7 +34,7 @@ Sources:
 
 ## Starting one
 
-- **COORD-010** The title bar's `New` menu (09 BOARD-147) ends with `New coordinator…` (the `Network` icon, hint `Beta`), after `New goal…`. On a board that has a coordinator it's `Open coordinator` instead, which moves the board to its card (⌘K's jump). A server's or read-only board has neither.
+- **COORD-010** The board's New grid (09 BOARD-147) has a `Coordinator…` tile (the `Network` icon, hint `Beta`, `Runs other sessions for you`) in its Sessions group, after `Terminal`, which opens the New coordinator dialog. On a board that has a coordinator it's `Open coordinator` instead, which moves the board to its card (⌘K's jump). A server's or read-only board has neither. Changed after 1.0.39: it was `New coordinator…` at the end of the `New` menu, after `New rail`.
 - **COORD-011** The dialog:
   - Its title is `New coordinator` with a `Beta` tag, then `It looks after this board’s sessions: they report to it when they finish, and it can start sessions of its own. Tell it what to look after.`
   - A field, placeholder `For example: when a good batch of work has landed on main, cut a release.`
