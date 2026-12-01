@@ -23,6 +23,17 @@ pub(crate) use files::DocFiles;
 /// DOC-004.
 const GONE: &str = "That doc is gone";
 
+/// What `docs:save` did (DOC-052, DOC-054).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DocSave {
+    /// Written, the file modified at `mtime` (ms).
+    Saved { mtime: f64 },
+    /// The file wasn't what the edit started from (changed on disk, gone,
+    /// or no longer text): nothing was written, and `ev:doc-file` brings
+    /// what it is now.
+    Changed,
+}
+
 /// `window.api.docs`.
 pub struct DocsApi<'a> {
     pub(crate) nodus: &'a Nodus,
@@ -131,6 +142,62 @@ impl DocsApi<'_> {
             .ok_or_else(|| CommandError::new("docs:read", GONE))?;
         let folder = inner.board.doc_folder(project_id).on("docs:read")?;
         Ok(inner.docs.file(project_id, &folder, &doc))
+    }
+
+    /// `docs:save` (DOC-052): the editor's text written into the file in
+    /// the user's checkout, never committed, unless the file changed on
+    /// disk since `base`, the text the edit started from (DOC-054).
+    pub async fn save(&self, project_id: &str, doc_id: &str, text: &str, base: &str) -> CommandResult<DocSave> {
+        self.save_now(project_id, doc_id, text, base)
+    }
+
+    /// [`Self::save`], written before it returns: for the app quitting
+    /// (DOC-051), which can't wait on the core.
+    pub fn save_now(&self, project_id: &str, doc_id: &str, text: &str, base: &str) -> CommandResult<DocSave> {
+        const CHANNEL: &str = "docs:save";
+        self.local(project_id, CHANNEL)?;
+        let inner = &self.nodus.inner;
+        let doc = inner
+            .board
+            .doc(project_id, doc_id)
+            .ok_or_else(|| CommandError::new(CHANNEL, GONE))?;
+        let folder = inner.board.doc_folder(project_id).on(CHANNEL)?;
+        inner
+            .docs
+            .save(project_id, &folder, &doc, text, base)
+            .map_err(|why| CommandError::new(CHANNEL, why))
+    }
+
+    /// DOC-052: whether git lists the doc's file as changed or untracked,
+    /// for `Saved · not committed`. False when it's committed or ignored,
+    /// when the project isn't a repository, and when git can't say.
+    pub async fn uncommitted(&self, project_id: &str, doc_id: &str) -> bool {
+        if self.nodus.route_project(project_id).is_some() {
+            return false;
+        }
+        self.nodus
+            .on_core(async {
+                let inner = &self.nodus.inner;
+                let (Some(doc), Ok(folder)) = (inner.board.doc(project_id, doc_id), inner.board.doc_folder(project_id))
+                else {
+                    return false;
+                };
+                let env = self.nodus.env().await;
+                let args = [
+                    "status",
+                    "--porcelain",
+                    "-z",
+                    "--untracked-files=all",
+                    "--",
+                    doc.path.as_str(),
+                ];
+                inner
+                    .git(&env)
+                    .run(&folder, &args, 1 << 20)
+                    .await
+                    .is_ok_and(|res| res.code == 0 && !res.stdout.is_empty())
+            })
+            .await
     }
 
     /// `docs:change` (DOC-004): moved, opened or folded, resized.
