@@ -520,7 +520,7 @@ impl BoardCanvas {
                     let now = crate::parity::now_ms(cx);
                     let status = super::cards::doc::status_line(read.as_deref(), change, now, title);
                     let message = open
-                        .then(|| super::docs::change_message(&doc.path, change, now, title))
+                        .then(|| super::docs::doc_message(&s.docs, doc, now, title))
                         .flatten();
                     (read, status, message)
                 };
@@ -1364,8 +1364,10 @@ impl Render for BoardCanvas {
         // SRV-181, SRV-182: others' pointers, and whom this window follows.
         let cursors = self.render_cursors(window, cx);
         let following = self.render_following(cx);
-        // SHAPE-008: pictures dropped from Finder go up where they land,
-        // over the nodes too (which hide the board's own box from a drop).
+        // SHAPE-008, DOC-070: pictures and markdown files dropped from
+        // Finder go up where they land, over the nodes too (which hide the
+        // board's own box from a drop). DOC-072: and a file dragged out of
+        // the Changes window, which stays closed.
         let drop_layer = div()
             .id("board-drop")
             .absolute()
@@ -1375,8 +1377,16 @@ impl Render for BoardCanvas {
             .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                 let at = window.mouse_position();
                 let at = this.bounds.contains(&at).then(|| this.to_flow(at));
-                this.add_images(paths.paths().to_vec(), at, cx);
-            }));
+                this.drop_files(paths.paths().to_vec(), at, cx);
+            }))
+            .on_drop::<crate::git::diff_modal::DraggedFile>(cx.listener(
+                |this, file: &crate::git::diff_modal::DraggedFile, window, cx| {
+                    let at = window.mouse_position();
+                    let at = this.bounds.contains(&at).then(|| this.to_flow(at));
+                    crate::git::close_diff(&this.state, cx);
+                    this.add_docs(vec![file.abs.clone()], at, false, cx);
+                },
+            ));
         // TICKET-020: the card of the ticket the pointer rests on.
         let ticket_card = self.render_ticket_card(window, cx);
         // TICKET-026…TICKET-028: a ticket lifted off its rail, over the board.
@@ -1399,6 +1409,8 @@ impl Render for BoardCanvas {
         let mut views_layer = crate::views::board_layer(self, window, cx);
         // GOAL-010: and the New goal dialog.
         views_layer.extend(super::goal_dialog::render(self, window, cx));
+        // DOC-062: and the New doc dialog.
+        views_layer.extend(super::doc_dialog::render(self, window, cx));
         views_layer.extend(super::coordinator_dialog::render(self, window, cx));
         // Spec 23: rails' dialogs.
         views_layer.extend(super::rail_dialogs::render(self, window, cx));

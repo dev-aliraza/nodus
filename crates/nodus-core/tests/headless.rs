@@ -1574,6 +1574,79 @@ async fn turn(world: &World, events: &mut Events, session_id: &str, end: &str, p
 }
 
 /// A folder that isn't a git repository, as a project.
+/// DOC-062…DOC-064: New doc writes its file under docs/work and puts its
+/// card up where asked; the same name again steps past it. DOC-070,
+/// DOC-071: dropped files go up where they land, a file with a card gives
+/// that one, and a file outside the project is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_docs_are_written_and_dropped_files_go_up() {
+    use nodus_core::{DocCard, NewDocKind};
+
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let folder = world.root().join("shop");
+    let docs = nodus.docs();
+    let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
+
+    let intent = docs
+        .create(&project.id, NewDocKind::Intent, " Saved searches ", 1000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(intent.path, "docs/work/saved-searches/intent.md");
+    assert_eq!((intent.x, intent.y, intent.from.as_deref()), (1000.0, 600.0, None));
+    assert_eq!(
+        read(&intent.path),
+        "# Saved searches\n\n\n\n## Desired outcome\n\n\n\n## Success\n\n- \n\n## Out of scope\n\n"
+    );
+    let file = docs.read(&project.id, &intent.id).await.unwrap();
+    assert!(file.exists && file.text.starts_with("# Saved searches"));
+
+    let again = docs
+        .create(&project.id, NewDocKind::Intent, "Saved searches", 1000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(again.path, "docs/work/saved-searches-2/intent.md");
+    assert_ne!((again.x, again.y), (intent.x, intent.y), "moved clear of the first");
+    let blank = docs
+        .create(&project.id, NewDocKind::Blank, "Saved searches", 3000.0, 600.0)
+        .await
+        .unwrap();
+    assert_eq!(blank.path, "docs/work/saved-searches/notes.md");
+    assert_eq!(read(&blank.path), "# Saved searches\n\n");
+    let err = docs
+        .create(&project.id, NewDocKind::Blank, "  ", 0.0, 0.0)
+        .await
+        .unwrap_err();
+    assert_eq!((err.channel, err.message()), ("docs:create", "name is required"));
+
+    std::fs::write(folder.join("README.md"), "# Shop\n").unwrap();
+    let outside = world.root().join("elsewhere.md");
+    std::fs::write(&outside, "# Elsewhere\n").unwrap();
+    let paths: Vec<String> = [folder.join("README.md"), outside, folder.join(&intent.path)]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let added = docs.add(&project.id, &paths, 2000.0, 2000.0).await.unwrap();
+    let cards: Vec<(&str, DocCard)> = added.docs.iter().map(|p| (p.doc.path.as_str(), p.card)).collect();
+    assert_eq!(
+        cards,
+        [("README.md", DocCard::New), (intent.path.as_str(), DocCard::Existing)]
+    );
+    let readme = &added.docs[0].doc;
+    assert_eq!(
+        (readme.x, readme.y),
+        (2000.0 - 107.0, 2000.0 - 80.0),
+        "its middle where it landed"
+    );
+    assert_eq!(added.left_out.len(), 1);
+    assert_eq!(
+        nodus.docs().read(&project.id, &readme.id).await.unwrap().text,
+        "# Shop\n"
+    );
+    world.stop(nodus).await;
+}
+
 async fn plain_project(world: &World, nodus: &Nodus, name: &str) -> Project {
     let folder = world.root().join(name);
     std::fs::create_dir_all(&folder).unwrap();

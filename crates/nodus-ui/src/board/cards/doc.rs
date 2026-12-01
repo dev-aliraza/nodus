@@ -96,7 +96,8 @@ pub fn markdown_mark(color: gpui::Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// A doc card on the board: open in place (DOC-030) or closed.
+/// A doc card on the board: open in place (DOC-030) or closed, flashing
+/// from `flash` when the board just moved to it (DOC-071).
 pub fn render(
     env: &Rc<BoardEnv>,
     node: &DocNode<'_>,
@@ -411,7 +412,7 @@ pub fn unread_face(path: &str) -> DocFace {
 }
 
 /// A doc card, closed, flashing from `flash` when the board just moved to
-/// it (DOC-130, DOC-132).
+/// it (DOC-071, DOC-130, DOC-132).
 fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = theme::tokens(cx);
     let z = node.node.zoom;

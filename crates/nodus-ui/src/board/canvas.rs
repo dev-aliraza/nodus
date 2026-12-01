@@ -276,6 +276,8 @@ pub struct BoardCanvas {
     pub view_dialog: Option<Option<Point>>,
     /// GOAL-010: the New goal dialog, while it's up.
     pub goal_dialog: Option<super::goals::GoalAsk>,
+    /// DOC-062: the New doc dialog, while it's up.
+    pub doc_dialog: Option<super::docs::NewDocAsk>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
     /// Rails' fields, cards and dialogs (spec 23).
@@ -400,6 +402,7 @@ impl BoardCanvas {
             search_query: String::new(),
             view_dialog: None,
             goal_dialog: None,
+            doc_dialog: None,
             coordinator_dialog: false,
             rails: super::rails::RailsUi::default(),
             flash: None,
@@ -1159,6 +1162,7 @@ impl BoardCanvas {
             || self.merge.is_some()
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
+            || self.doc_dialog.is_some()
             || self.coordinator_dialog
             || self.rails.dialog_open()
             || self.search_open
