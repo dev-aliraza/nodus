@@ -18,6 +18,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 /// A boxed future, for trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// DOC-115: `reply_to_comment` from any session but a doc's Claude.
+pub const ONLY_FOR_DOC_CLAUDE: &str = "reply_to_comment is only for a doc’s Claude";
+
 /// Why a tool call failed: the message Claude reads (TOOL-024).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError(pub String);
@@ -108,6 +111,15 @@ pub trait BoardToolHandlers: Send + Sync {
         _args: &'a Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move { Err(nodus_board::rails::brain::only_for_brain(tool).into()) })
+    }
+    /// DOC-115: whether the session is a doc's Claude, which gets
+    /// `reply_to_comment`.
+    fn is_doc_claude(&self, _session_id: &str) -> bool {
+        false
+    }
+    /// DOC-115: `reply_to_comment`.
+    fn reply_to_comment(&self, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(ONLY_FOR_DOC_CLAUDE.into())
     }
     /// Every project, saying which one `own` is.
     fn list_projects(&self, own: &str) -> Result<Value, ToolError>;
@@ -204,6 +216,12 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
         args: &'a Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         (**self).brain_tool(self_id, tool, args)
+    }
+    fn is_doc_claude(&self, session_id: &str) -> bool {
+        (**self).is_doc_claude(session_id)
+    }
+    fn reply_to_comment(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).reply_to_comment(self_id, args)
     }
     fn list_projects(&self, own: &str) -> Result<Value, ToolError> {
         (**self).list_projects(own)
@@ -346,6 +364,13 @@ impl<H: BoardToolHandlers> McpServer<H> {
                     && !coordinator
                     && !brain
                     && self.handlers.as_ref().is_some_and(|h| h.is_ticket_session(session_id));
+                // DOC-115: a doc's Claude answers comments.
+                let doc_claude = !run
+                    && !goal
+                    && !coordinator
+                    && !brain
+                    && !ticket
+                    && self.handlers.as_ref().is_some_and(|h| h.is_doc_claude(session_id));
                 let tools = if run {
                     &self.tools.run
                 } else if goal {
@@ -356,6 +381,8 @@ impl<H: BoardToolHandlers> McpServer<H> {
                     &self.tools.brain
                 } else if ticket {
                     &self.tools.ticket
+                } else if doc_claude {
+                    &self.tools.doc_claude
                 } else {
                     &self.tools.session
                 };
@@ -491,6 +518,13 @@ impl<H: BoardToolHandlers> McpServer<H> {
                     return Err(nodus_board::rails::brain::only_for_brain(tool).into());
                 }
                 handlers.brain_tool(session_id, tool, args).await
+            }
+            // DOC-115
+            "reply_to_comment" => {
+                if !handlers.is_doc_claude(session_id) {
+                    return Err(ONLY_FOR_DOC_CLAUDE.into());
+                }
+                handlers.reply_to_comment(session_id, args)
             }
             // TOOLCHAT-001…003: what shows in the session's chat.
             "show_visual" => crate::chat::show_visual(args),

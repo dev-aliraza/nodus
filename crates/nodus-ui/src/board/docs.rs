@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui::{Context, Global, Task};
 use nodus_core::{CommandError, DocCard, DocPatch, PutDoc};
-use nodus_domain::{BoardDoc, DOC_BY_CLAUDE, DOC_BY_EDITOR, DOC_BY_NODUS, DocFace, DocFile, file_name, js};
+use nodus_domain::{BoardDoc, DOC_BY_CLAUDE, DOC_BY_EDITOR, DOC_BY_NODUS, DocComment, DocFace, DocFile, file_name, js};
 
 use super::canvas::BoardCanvas;
 use super::scene::NodeKind;
@@ -41,6 +41,26 @@ pub fn change_message(
             None => format!("{} changed in your editor · updated", file_name(path)),
         }),
     }
+}
+
+/// DOC-027: what removing docs asks, when any has comments: `(title,
+/// message)` from each doc's title and how many threads it has.
+pub fn remove_question(docs: &[(String, usize)]) -> Option<(String, String)> {
+    let comments: usize = docs.iter().map(|(_, n)| n).sum();
+    if comments == 0 {
+        return None;
+    }
+    let title = match docs {
+        [(title, _)] => format!("Remove “{title}” from the board?"),
+        _ => format!("Remove {} docs from the board?", docs.len()),
+    };
+    let message = match (docs.len(), comments) {
+        (1, 1) => "Its 1 comment goes with it. The file stays.".to_owned(),
+        (1, n) => format!("Its {n} comments go with it. The file stays."),
+        (_, 1) => "Their 1 comment goes with them. The files stay.".to_owned(),
+        (_, n) => format!("Their {n} comments go with them. The files stay."),
+    };
+    Some((title, message))
 }
 
 /// The docs whose open doc takes the keyboard when it's next drawn: opened
@@ -97,6 +117,8 @@ pub struct DocFiles {
     pub changes: HashMap<String, DocChange>,
     /// DOC-084: the docs whose Claude shows beside them, while the app runs.
     pub claude_shown: HashSet<String>,
+    /// DOC-111: the docs with a comment being written in their margin.
+    pub drafting: HashSet<String>,
 }
 
 impl DocFiles {
@@ -276,6 +298,57 @@ impl AppState {
         .detach();
     }
 
+    /// DOC-111: whether a doc's comment margin shows: it has a thread, or
+    /// one being written.
+    pub fn shows_doc_margin(&self, doc_id: &str) -> bool {
+        self.docs.drafting.contains(doc_id)
+            || self
+                .board
+                .as_ref()
+                .and_then(|b| b.docs.iter().find(|d| d.id == doc_id))
+                .is_some_and(|d| !d.comments.is_empty())
+    }
+
+    /// DOC-112: a comment begun in a doc's margin, or put away.
+    pub(crate) fn set_drafting(&mut self, doc_id: &str, drafting: bool, cx: &mut Context<'_, Self>) {
+        let changed = if drafting {
+            self.docs.drafting.insert(doc_id.to_owned())
+        } else {
+            self.docs.drafting.remove(doc_id)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// DOC-110…DOC-116: a thread as the core keeps it now, there at once;
+    /// `None` takes it off (resolved).
+    pub(crate) fn put_comment(
+        &mut self,
+        doc_id: &str,
+        comment_id: &str,
+        comment: Option<DocComment>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(doc) = self
+            .board
+            .as_mut()
+            .and_then(|b| b.docs.iter_mut().find(|d| d.id == doc_id))
+        else {
+            return;
+        };
+        let at = doc.comments.iter().position(|c| c.id == comment_id);
+        match (comment, at) {
+            (Some(comment), Some(at)) => doc.comments[at] = comment,
+            (Some(comment), None) => doc.comments.push(comment),
+            (None, Some(at)) => {
+                doc.comments.remove(at);
+            }
+            (None, None) => {}
+        }
+        cx.notify();
+    }
+
     /// A doc the core put on the board, there at once.
     pub(crate) fn upsert_doc(&mut self, doc: BoardDoc, cx: &mut Context<'_, Self>) {
         let Some(board) = self.board.as_mut() else { return };
@@ -364,6 +437,8 @@ impl AppState {
             self.docs.read.remove(id);
             self.docs.changes.remove(id);
             self.docs.claude_shown.remove(id);
+            self.docs.drafting.remove(id);
+            crate::doc_editor::comments::forget(id, cx);
             // Its pane closes with it, and the lists drop it (SPLIT-021).
             self.session_window.remove(&doc_pane(id));
         }
@@ -421,6 +496,36 @@ impl BoardCanvas {
         })
     }
 
+    /// DOC-027: `Remove from board` or ⌫: the cards go and their files stay.
+    /// Docs with comments ask first, as their comments go with them.
+    pub(crate) fn remove_docs_asking(&mut self, ids: Vec<String>, cx: &mut Context<'_, Self>) {
+        let docs: Vec<(String, usize)> = {
+            let s = self.state.read(cx);
+            ids.iter()
+                .filter_map(|id| self.doc(id))
+                .map(|d| {
+                    let title = s
+                        .docs
+                        .read
+                        .get(&d.id)
+                        .map_or_else(|| nodus_domain::file_stem(&d.path), |r| r.face.title.clone());
+                    (title, d.comment_count())
+                })
+                .collect()
+        };
+        let Some((title, message)) = remove_question(&docs) else {
+            self.state.update(cx, |s, cx| s.remove_docs(ids, cx));
+            return;
+        };
+        let ask = self.confirm(title, message, "Remove", true, cx);
+        cx.spawn(async move |this, cx| {
+            if ask.await.unwrap_or(false) {
+                let _ = this.update(cx, |c, cx| c.state.update(cx, |s, cx| s.remove_docs(ids, cx)));
+            }
+        })
+        .detach();
+    }
+
     /// The selected docs' ids.
     pub(crate) fn selected_docs(&self) -> Vec<String> {
         self.selected_ids(|k| matches!(k, NodeKind::Doc { .. }))
@@ -472,16 +577,26 @@ impl BoardCanvas {
     /// `h` as its text's size. The board takes the new box before letting
     /// go of the live one, or the doc would glide back to its old size.
     pub(crate) fn resize_doc(&mut self, doc_id: &str, rect: nodus_domain::Rect, cx: &mut Context<'_, Self>) {
-        // DOC-031: its Claude's column isn't its text's.
-        let claude = if self.state.read(cx).shows_doc_claude(doc_id) {
-            BoardDoc::CLAUDE_W
-        } else {
-            0.0
+        // DOC-031: its comment margin and its Claude's column aren't its
+        // text's.
+        let beside = {
+            let s = self.state.read(cx);
+            let margin = if s.shows_doc_margin(doc_id) {
+                nodus_domain::MARGIN_W
+            } else {
+                0.0
+            };
+            let claude = if s.shows_doc_claude(doc_id) {
+                BoardDoc::CLAUDE_W
+            } else {
+                0.0
+            };
+            margin + claude
         };
         let patch = DocPatch {
             x: Some(rect.x),
             y: Some(rect.y),
-            w: Some(rect.w - claude),
+            w: Some(rect.w - beside),
             h: Some(rect.h),
             expanded: None,
         };
@@ -588,5 +703,29 @@ mod tests {
         assert_eq!(message("editor", 6.0 * S), None, "a message stays 6 s (DOC-033)");
         assert_eq!(message("nodus", 0.0), None, "its own save says nothing (DOC-055)");
         assert_eq!(change_message("a.md", None, 0.0, |_| None), None);
+    }
+
+    #[test]
+    fn doc_027_a_doc_with_comments_asks_before_it_goes() {
+        let doc = |title: &str, n: usize| (title.to_owned(), n);
+        assert_eq!(remove_question(&[doc("Billing", 0)]), None, "no comments: no question");
+        assert_eq!(
+            remove_question(&[doc("Billing", 1)]),
+            Some((
+                "Remove “Billing” from the board?".to_owned(),
+                "Its 1 comment goes with it. The file stays.".to_owned()
+            ))
+        );
+        assert_eq!(
+            remove_question(&[doc("Billing", 3)]).unwrap().1,
+            "Its 3 comments go with it. The file stays."
+        );
+        assert_eq!(
+            remove_question(&[doc("Billing", 2), doc("Plan", 0)]),
+            Some((
+                "Remove 2 docs from the board?".to_owned(),
+                "Their 2 comments go with them. The files stay.".to_owned()
+            ))
+        );
     }
 }

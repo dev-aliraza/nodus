@@ -197,6 +197,8 @@ pub struct BuildInput<'a> {
     pub in_window: &'a [String],
     /// The docs whose Claude shows beside them, wider open (DOC-031).
     pub with_claude: &'a HashSet<String>,
+    /// The docs with a comment being written, whose margin shows (DOC-111).
+    pub drafting: &'a HashSet<String>,
 }
 
 /// `buildNodes` (BOARD-007): archive, pad, sections, cards, views, shapes
@@ -214,6 +216,7 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         draft_id,
         in_window,
         with_claude,
+        drafting,
     } = input;
     let prev_by_id: HashMap<&str, &FlowNode> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
     let archived_count = board.cards.iter().filter(|c| c.node.archived).count();
@@ -588,7 +591,14 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             } else {
                 0.0
             };
-            (w + claude, h)
+            // DOC-111: its comment margin, while it has a thread or one is
+            // being written.
+            let margin = if !doc.comments.is_empty() || drafting.contains(&doc.id) {
+                nodus_domain::MARGIN_W
+            } else {
+                0.0
+            };
+            (w + margin + claude, h)
         } else {
             (nodus_domain::BoardDoc::W, nodus_domain::BoardDoc::H)
         };
@@ -814,6 +824,7 @@ mod tests {
             draft_id: "draft",
             in_window: &[],
             with_claude: &HashSet::new(),
+            drafting: &HashSet::new(),
         })
     }
 
@@ -857,6 +868,7 @@ mod tests {
             h: None,
             session_id: None,
             from: None,
+            comments: Vec::new(),
             created_at: 1.0,
             extra: Map::new(),
         });
@@ -886,6 +898,7 @@ mod tests {
             h: None,
             session_id: None,
             from: None,
+            comments: Vec::new(),
             created_at: 1.0,
             extra: Map::new(),
         });
@@ -922,6 +935,7 @@ mod tests {
             draft_id: "draft",
             in_window: &[],
             with_claude: &HashSet::new(),
+            drafting: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.position.x, d.size.w, d.size.h), (880.0, 720.0, 500.0));
@@ -939,6 +953,7 @@ mod tests {
             draft_id: "draft",
             in_window: &in_window,
             with_claude: &HashSet::new(),
+            drafting: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.size, d.z), (Size { w: 214.0, h: 160.0 }, 0));
@@ -956,6 +971,7 @@ mod tests {
             draft_id: "draft",
             in_window: &[],
             with_claude: &with_claude,
+            drafting: &HashSet::new(),
         });
         assert_eq!(
             get(&nodes, "d").size,
@@ -964,6 +980,44 @@ mod tests {
                 h: 560.0
             }
         );
+        // DOC-031, DOC-111: 250 wider still while its comment margin shows:
+        // a comment being written, or a thread.
+        let drafting: HashSet<String> = ["d".to_owned()].into();
+        let build = |b: &BoardSnapshot, drafting: &HashSet<String>| {
+            build_nodes(BuildInput {
+                board: b,
+                prev: &[],
+                busy: &HashSet::new(),
+                archive_busy: false,
+                held: &HashMap::new(),
+                stack: &stack,
+                flights: &mut HashMap::new(),
+                now: 0.0,
+                draft_id: "draft",
+                in_window: &[],
+                with_claude: &with_claude,
+                drafting,
+            })
+        };
+        let wide = Size {
+            w: 700.0 + 250.0 + 300.0,
+            h: 560.0,
+        };
+        assert_eq!(get(&build(&b, &drafting), "d").size, wide);
+        let mut threaded = b.clone();
+        threaded.docs[0].comments = vec![nodus_domain::DocComment {
+            id: "c1".into(),
+            anchor: nodus_domain::DocAnchor {
+                text: "x".into(),
+                before: String::new(),
+                after: String::new(),
+                line: 1,
+            },
+            text: "y".into(),
+            at: 1.0,
+            replies: vec![],
+        }];
+        assert_eq!(get(&build(&threaded, &HashSet::new()), "d").size, wide);
     }
 
     #[test]

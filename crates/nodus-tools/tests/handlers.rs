@@ -2223,3 +2223,64 @@ async fn a_server_lists_no_rails_and_adds_no_tickets() {
         "Rails aren’t on server boards yet"
     );
 }
+
+/// DOC-115: reply_to_comment adds the doc's Claude's reply to one of its
+/// doc's threads, as docs:reply adds the user's, and nothing for anyone else.
+#[tokio::test]
+async fn reply_to_comment_answers_in_a_thread_of_its_own_doc() {
+    let f = Fixture::new();
+    let doc = f
+        .board
+        .put_doc(
+            "p1",
+            "docs/spec.md",
+            nodus_board::geometry::Point { x: 0.0, y: 0.0 },
+            None,
+        )
+        .unwrap()
+        .doc;
+    let anchor = nodus_domain::DocAnchor {
+        text: "seat".into(),
+        before: "by ".into(),
+        after: ".".into(),
+        line: 3,
+    };
+    let comment = f
+        .board
+        .add_comment("p1", &doc.id, &anchor, "@Claude per seat or per team?")
+        .unwrap();
+    let args = json!({ "comment_id": comment.id, "text": "Per seat, as the pricing page says." });
+    assert!(!f.handlers.is_doc_claude("s1"));
+    assert_eq!(
+        err(f.handlers.reply_to_comment("s1", &args)),
+        "reply_to_comment is only for a doc’s Claude"
+    );
+    f.store
+        .update(|s| nodus_board::docs::give_claude(s.board_mut("p1"), &doc.id, "claude-1", NOW));
+    assert!(f.handlers.is_doc_claude("claude-1"));
+    f.events.take();
+    assert_eq!(
+        f.handlers.reply_to_comment("claude-1", &args).unwrap(),
+        json!({ "ok": true })
+    );
+    let thread = f.board.doc("p1", &doc.id).unwrap().comments[0].clone();
+    assert_eq!(thread.replies.len(), 1);
+    assert_eq!(thread.replies[0].by, nodus_domain::DocBy::Claude);
+    assert_eq!(thread.replies[0].text, "Per seat, as the pricing page says.");
+    assert_eq!(f.events.take(), changed("p1"), "the window hears of it");
+    assert_eq!(
+        err(f
+            .handlers
+            .reply_to_comment("claude-1", &json!({ "comment_id": "nope", "text": "x" }))),
+        "There’s no comment nope on this doc"
+    );
+    assert_eq!(
+        err(f
+            .handlers
+            .reply_to_comment("claude-1", &json!({ "comment_id": comment.id, "text": "  " }))),
+        "Say something in text"
+    );
+    // A server's board has no docs (DOC-006).
+    let s = Fixture::on_a_server();
+    assert!(!s.handlers.is_doc_claude("claude-1"));
+}

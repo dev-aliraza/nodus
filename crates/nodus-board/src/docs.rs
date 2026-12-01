@@ -4,7 +4,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use nodus_domain::{BoardDoc, BoardNode, claude_title, is_markdown, js};
+use nodus_domain::{
+    BoardDoc, BoardNode, DocAnchor, DocBy, DocComment, DocReply, MAX_COMMENT, MAX_REPLIES, MAX_THREADS, anchor_line,
+    claude_title, cut_comment, is_markdown, js,
+};
 use nodus_store::BoardState;
 use serde::Deserialize;
 use serde_json::Map;
@@ -44,6 +47,18 @@ pub enum DocError {
     /// DOC-004.
     #[error("That doc is gone")]
     Gone,
+    /// DOC-004.
+    #[error("That comment is gone")]
+    CommentGone,
+    /// DOC-112, DOC-115: a comment or a reply of nothing.
+    #[error("Say something in text")]
+    NothingSaid,
+    /// DOC-110.
+    #[error("This doc already has 200 comments")]
+    TooManyComments,
+    /// DOC-110.
+    #[error("This thread already has 50 replies")]
+    TooManyReplies,
 }
 
 /// Whether a doc's card was put up just now, or was there already.
@@ -239,6 +254,7 @@ pub fn put_doc(
         h: None,
         session_id: None,
         from: from.filter(|f| !f.is_empty()).map(str::to_owned),
+        comments: Vec::new(),
         created_at: now,
         extra: Map::new(),
     };
@@ -347,6 +363,104 @@ pub fn claude_node<'a>(board: &'a BoardState, doc_id: &str) -> Option<&'a BoardN
     board.nodes.get(id).filter(|n| n.doc_of().as_deref() == Some(doc_id))
 }
 
+/// DOC-115: the doc whose Claude a session is, while it's that doc's.
+pub fn doc_of_claude<'a>(board: &'a BoardState, session_id: &str) -> Option<&'a BoardDoc> {
+    let doc = board.docs.get(&board.nodes.get(session_id)?.doc_of()?)?;
+    (doc.session_id.as_deref() == Some(session_id)).then_some(doc)
+}
+
+/// A comment or a reply as it's kept (DOC-110): trimmed, up to 4000 units,
+/// and not nothing.
+fn said(text: &str) -> Result<String, DocError> {
+    let text = js::trim(text);
+    if text.is_empty() {
+        return Err(DocError::NothingSaid);
+    }
+    Ok(cut_comment(text, MAX_COMMENT))
+}
+
+/// `docs:comment` on a board in hand (DOC-110, DOC-112): a new thread on
+/// the words `anchor` holds, after the others.
+pub fn add_comment(
+    board: &mut BoardState,
+    doc_id: &str,
+    anchor: &DocAnchor,
+    text: &str,
+    now: f64,
+) -> Result<DocComment, DocError> {
+    let doc = board.docs.get_mut(doc_id).ok_or(DocError::Gone)?;
+    let text = said(text)?;
+    let anchor = anchor.kept();
+    if anchor.text.is_empty() {
+        return Err(DocError::NothingSaid);
+    }
+    if doc.comments.len() >= MAX_THREADS {
+        return Err(DocError::TooManyComments);
+    }
+    let comment = DocComment {
+        id: uuid::Uuid::new_v4().to_string(),
+        anchor,
+        text,
+        at: now,
+        replies: Vec::new(),
+    };
+    doc.comments.push(comment.clone());
+    Ok(comment)
+}
+
+/// `docs:reply` on a board in hand (DOC-110, DOC-112, DOC-115): a reply
+/// at the end of a thread, the user's or its Claude's.
+pub fn reply_to_comment(
+    board: &mut BoardState,
+    doc_id: &str,
+    comment_id: &str,
+    by: DocBy,
+    text: &str,
+    now: f64,
+) -> Result<DocComment, DocError> {
+    let doc = board.docs.get_mut(doc_id).ok_or(DocError::Gone)?;
+    let comment = doc
+        .comments
+        .iter_mut()
+        .find(|c| c.id == comment_id)
+        .ok_or(DocError::CommentGone)?;
+    let text = said(text)?;
+    if comment.replies.len() >= MAX_REPLIES {
+        return Err(DocError::TooManyReplies);
+    }
+    comment.replies.push(DocReply { by, text, at: now });
+    Ok(comment.clone())
+}
+
+/// `docs:resolve` on a board in hand (DOC-116): the thread goes.
+pub fn resolve_comment(board: &mut BoardState, doc_id: &str, comment_id: &str) -> Result<(), DocError> {
+    let doc = board.docs.get_mut(doc_id).ok_or(DocError::Gone)?;
+    let before = doc.comments.len();
+    doc.comments.retain(|c| c.id != comment_id);
+    if doc.comments.len() == before {
+        return Err(DocError::CommentGone);
+    }
+    Ok(())
+}
+
+/// DOC-114: each thread's words found again in `text`, the doc's text as
+/// saved, and its `line` kept where they are now. Whether any moved.
+pub fn place_comments(board: &mut BoardState, doc_id: &str, text: &str) -> bool {
+    let Some(doc) = board.docs.get_mut(doc_id) else {
+        return false;
+    };
+    let mut moved = false;
+    for comment in &mut doc.comments {
+        if let Some(line) = anchor_line(text, &comment.anchor)
+            && line != comment.anchor.line
+        {
+            comment.anchor.line = line;
+            moved = true;
+        }
+    }
+    moved
+}
+
 impl Board {
     /// The project's folder, where its docs' paths start (SESS-119).
     pub fn doc_folder(&self, project_id: &str) -> Result<PathBuf, BoardError> {
@@ -376,6 +490,69 @@ impl Board {
     /// `docs:remove` (DOC-027): the cards go; the files stay.
     pub fn remove_docs(&self, project_id: &str, ids: &[String]) -> Vec<BoardDoc> {
         self.store.update(|state| remove_docs(state.board_mut(project_id), ids))
+    }
+
+    /// `docs:comment` (DOC-112): a new thread on the doc.
+    pub fn add_comment(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        anchor: &DocAnchor,
+        text: &str,
+    ) -> Result<DocComment, BoardError> {
+        self.project(project_id)?;
+        let now = self.now();
+        Ok(self
+            .store
+            .update(|state| add_comment(state.board_mut(project_id), doc_id, anchor, text, now))?)
+    }
+
+    /// `docs:reply` (DOC-112) and `reply_to_comment` (DOC-115).
+    pub fn reply_to_comment(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        comment_id: &str,
+        by: DocBy,
+        text: &str,
+    ) -> Result<DocComment, BoardError> {
+        self.project(project_id)?;
+        let now = self.now();
+        Ok(self
+            .store
+            .update(|state| reply_to_comment(state.board_mut(project_id), doc_id, comment_id, by, text, now))?)
+    }
+
+    /// `docs:resolve` (DOC-116).
+    pub fn resolve_comment(&self, project_id: &str, doc_id: &str, comment_id: &str) -> Result<(), BoardError> {
+        self.project(project_id)?;
+        Ok(self
+            .store
+            .update(|state| resolve_comment(state.board_mut(project_id), doc_id, comment_id))?)
+    }
+
+    /// DOC-114: the doc's threads' lines, as its text is saved.
+    pub fn place_comments(&self, project_id: &str, doc_id: &str, text: &str) {
+        let has = self.store.read(|state| {
+            state
+                .board(project_id)?
+                .docs
+                .get(doc_id)
+                .map(|d| !d.comments.is_empty())
+        });
+        if has == Some(true) {
+            self.store
+                .update(|state| place_comments(state.board_mut(project_id), doc_id, text));
+        }
+    }
+
+    /// DOC-115: the doc whose Claude a session is, and its project.
+    pub fn doc_of_claude(&self, session_id: &str) -> Option<(String, BoardDoc)> {
+        self.store.read(|state| {
+            let project_id = state.project_id_for_session(session_id)?;
+            let doc = doc_of_claude(state.board(project_id)?, session_id)?;
+            Some((project_id.to_owned(), doc.clone()))
+        })
     }
 
     /// A doc on the board, by id.
@@ -612,6 +789,124 @@ mod tests {
         assert_eq!(gone[0].session_id.as_deref(), Some("s1"));
         assert!(board.nodes.is_empty());
         assert_eq!(board.hidden, ["s1"], "its transcript isn't discovered as a card");
+    }
+
+    fn anchor(words: &str, line: usize) -> DocAnchor {
+        DocAnchor {
+            text: words.into(),
+            before: "Charge ".into(),
+            after: " by seat.".into(),
+            line,
+        }
+    }
+
+    #[test]
+    fn doc_110_doc_112_comments_are_kept_with_the_board() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "a.md", at(2000.0, 2000.0), None, 1.0).unwrap().doc;
+        let c = add_comment(&mut board, &doc.id, &anchor(" teams ", 5), "  Per seat?  ", 10.0).unwrap();
+        assert_eq!(
+            (c.text.as_str(), c.anchor.text.as_str(), c.at),
+            ("Per seat?", "teams", 10.0)
+        );
+        assert_eq!(c.id.len(), 36, "a v4 UUID");
+        assert_eq!(board.docs.get(&doc.id).unwrap().comments, std::slice::from_ref(&c));
+        // Kept in state.json with the doc, oldest first.
+        let raw = serde_json::to_value(board.docs.get(&doc.id).unwrap()).unwrap();
+        assert_eq!(raw["comments"][0]["anchor"]["line"], 5);
+        // Cut to its sizes; nothing said is no comment.
+        let long = add_comment(
+            &mut board,
+            &doc.id,
+            &anchor(&"w".repeat(400), 1),
+            &"x".repeat(5000),
+            11.0,
+        )
+        .unwrap();
+        assert_eq!((long.anchor.text.len(), long.text.len()), (300, 4000));
+        assert_eq!(
+            add_comment(&mut board, &doc.id, &anchor("teams", 5), " \n ", 12.0),
+            Err(DocError::NothingSaid)
+        );
+        assert_eq!(
+            add_comment(&mut board, "gone", &anchor("teams", 5), "x", 12.0),
+            Err(DocError::Gone)
+        );
+        // At most 200 threads.
+        board.docs.get_mut(&doc.id).unwrap().comments = vec![c.clone(); 200];
+        assert_eq!(
+            add_comment(&mut board, &doc.id, &anchor("teams", 5), "x", 12.0),
+            Err(DocError::TooManyComments)
+        );
+    }
+
+    #[test]
+    fn doc_112_doc_115_doc_116_replies_and_resolving() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "a.md", at(2000.0, 2000.0), None, 1.0).unwrap().doc;
+        let c = add_comment(&mut board, &doc.id, &anchor("teams", 5), "@Claude per seat?", 10.0).unwrap();
+        let t = reply_to_comment(&mut board, &doc.id, &c.id, DocBy::Claude, "Per seat.", 11.0).unwrap();
+        let t2 = reply_to_comment(&mut board, &doc.id, &c.id, DocBy::You, "Thanks", 12.0).unwrap();
+        assert_eq!(t.replies.len(), 1);
+        assert_eq!(
+            t2.replies.iter().map(|r| (r.by, r.text.as_str())).collect::<Vec<_>>(),
+            [(DocBy::Claude, "Per seat."), (DocBy::You, "Thanks")]
+        );
+        assert_eq!(
+            reply_to_comment(&mut board, &doc.id, "nope", DocBy::Claude, "x", 13.0),
+            Err(DocError::CommentGone)
+        );
+        assert_eq!(
+            reply_to_comment(&mut board, &doc.id, &c.id, DocBy::Claude, "", 13.0),
+            Err(DocError::NothingSaid)
+        );
+        assert_eq!(DocError::NothingSaid.to_string(), "Say something in text");
+        // At most 50 replies.
+        for i in 0..48 {
+            reply_to_comment(&mut board, &doc.id, &c.id, DocBy::You, &i.to_string(), 14.0).unwrap();
+        }
+        assert_eq!(
+            reply_to_comment(&mut board, &doc.id, &c.id, DocBy::You, "51st", 15.0),
+            Err(DocError::TooManyReplies)
+        );
+        // DOC-116: resolving removes the thread.
+        resolve_comment(&mut board, &doc.id, &c.id).unwrap();
+        assert!(board.docs.get(&doc.id).unwrap().comments.is_empty());
+        assert_eq!(resolve_comment(&mut board, &doc.id, &c.id), Err(DocError::CommentGone));
+        // DOC-027: the doc's comments go with it.
+        add_comment(&mut board, &doc.id, &anchor("teams", 5), "x", 16.0).unwrap();
+        let gone = remove_docs(&mut board, std::slice::from_ref(&doc.id));
+        assert_eq!(gone[0].comments.len(), 1);
+    }
+
+    #[test]
+    fn doc_114_a_threads_line_follows_its_words_when_saved() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "a.md", at(2000.0, 2000.0), None, 1.0).unwrap().doc;
+        add_comment(&mut board, &doc.id, &anchor("teams", 5), "x", 10.0).unwrap();
+        let gone = add_comment(&mut board, &doc.id, &anchor("refunds", 2), "y", 11.0).unwrap();
+        let text = "# A\n\nNew intro.\n\n\n\nCharge teams by seat.";
+        assert!(place_comments(&mut board, &doc.id, text));
+        let comments = &board.docs.get(&doc.id).unwrap().comments;
+        assert_eq!(comments[0].anchor.line, 7);
+        assert_eq!(comments[1].anchor.line, 2, "words gone: its line stays");
+        assert_eq!(comments[1].id, gone.id);
+        assert!(!place_comments(&mut board, &doc.id, text), "nothing moved");
+    }
+
+    #[test]
+    fn doc_115_a_claude_knows_its_doc() {
+        let mut board = BoardState::default();
+        let doc = put_doc(&mut board, "a.md", at(2000.0, 2000.0), None, 1.0).unwrap().doc;
+        assert!(doc_of_claude(&board, "s1").is_none());
+        give_claude(&mut board, &doc.id, "s1", 2.0);
+        assert_eq!(
+            doc_of_claude(&board, "s1").map(|d| d.id.as_str()),
+            Some(doc.id.as_str())
+        );
+        // A Claude the doc no longer has isn't its Claude.
+        board.docs.get_mut(&doc.id).unwrap().session_id = Some("s2".into());
+        assert!(doc_of_claude(&board, "s1").is_none());
     }
 
     #[test]

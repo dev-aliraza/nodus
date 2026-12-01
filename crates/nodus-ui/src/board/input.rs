@@ -1617,7 +1617,7 @@ impl BoardCanvas {
                         c.delete_views(&view_sel, cx);
                         // DOC-027: the cards go; their files stay.
                         if !doc_sel.is_empty() {
-                            c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
+                            c.remove_docs_asking(doc_sel, cx);
                         }
                     },
                     cx,

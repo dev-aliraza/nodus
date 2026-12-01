@@ -334,6 +334,12 @@ impl Render for DocPane {
                 cx,
             )
         });
+        // DOC-036, DOC-111: the comment margin, as on the board.
+        let margin = self
+            .state
+            .read(cx)
+            .shows_doc_margin(&self.doc_id)
+            .then(|| doc_editor::comments::margin(&self.doc_id, &project_id, &editor, &self.state, cx));
         let rounded = self.outer_corners(cx);
         let dim = self.unfocused(cx);
         let focus = self.focus.clone();
@@ -355,6 +361,7 @@ impl Render for DocPane {
                     .min_h_0()
                     .flex()
                     .child(div().flex_1().min_w_0().h_full().child(editor))
+                    .children(margin)
                     .children(column),
             )
             .child(doc_editor::message_line(message.as_ref(), Some(show_claude), 1.0, &t))
