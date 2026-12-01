@@ -8,11 +8,19 @@ use nodus_board::geometry::Point;
 use nodus_domain::{BoardLink, BoardShape, InkColor, LinkEnd, LinkLabel, Rect, ShapeKind};
 
 use super::canvas::BoardCanvas;
+use super::layout::{SECTION_HEADER_H, contains_point};
 use super::scene::{FlowNode, NodeKind};
 use gpui::Context;
 
-/// How close the pointer must come to a link to take it, in screen px.
+/// How close the pointer must come to a link to take it, in screen px, on
+/// or beside a node, which keeps the rest of a press there for itself
+/// (LINK-012). A selected link's ends take presses 1.5 times as far.
 pub const LINK_HIT_PX: f64 = 6.0;
+/// As close on the open board, where nothing else wants the press.
+pub const LINK_REACH_PX: f64 = 10.0;
+/// How far out of a node's box, in board units, its grab zones may reach
+/// (an expanded card's corners are 18 across): presses there are beside it.
+const NODE_ZONE: f64 = 9.0;
 /// How thick a link is drawn, and its arrowhead, in board units.
 pub const LINK_WIDTH: f64 = 1.75;
 pub const LINK_HEAD: f64 = 10.0;
@@ -52,6 +60,32 @@ fn attachable(node: &FlowNode) -> bool {
             | NodeKind::Tile { .. }
             | NodeKind::Goal { .. } => false,
         }
+}
+
+/// LINK-012: how near a link's line, in board units at `zoom`, a press at
+/// `p` must come to take it: [`LINK_REACH_PX`] on screen on the open board,
+/// [`LINK_HIT_PX`] on or beside a node (within its grab zones, or that
+/// many screen px), so the node keeps the presses it always had. Only a
+/// frame's header and edges are its own; inside it is the board.
+pub(crate) fn link_reach(nodes: &[FlowNode], p: Point, zoom: f64) -> f64 {
+    let m = (LINK_REACH_PX / zoom).max(NODE_ZONE);
+    let by_node = nodes.iter().filter(|n| !n.hidden).any(|n| {
+        let r = n.rect();
+        let grown = Rect {
+            x: r.x - m,
+            y: r.y - m,
+            w: r.w + 2.0 * m,
+            h: r.h + 2.0 * m,
+        };
+        let inside = Rect {
+            x: r.x + m,
+            y: r.y + SECTION_HEADER_H,
+            w: r.w - 2.0 * m,
+            h: r.h - SECTION_HEADER_H - m,
+        };
+        contains_point(grown, p) && !(matches!(n.kind, NodeKind::Section { .. }) && contains_point(inside, p))
+    });
+    (if by_node { LINK_HIT_PX } else { LINK_REACH_PX }) / zoom
 }
 
 /// A square-ish box from two corners; Shift keeps it square (a circle).
@@ -402,8 +436,9 @@ impl BoardCanvas {
         Some(route_as(link.route(), self.end(&link.from)?, self.end(&link.to)?))
     }
 
-    /// The top link within `tol` board units of a point.
-    pub(crate) fn link_at(&self, p: Point, tol: f64) -> Option<String> {
+    /// The top link a press at a board point takes (LINK-012).
+    pub(crate) fn link_at(&self, p: Point) -> Option<String> {
+        let tol = link_reach(&self.nodes, p, self.viewport.zoom);
         self.links()
             .iter()
             .rev()
@@ -415,6 +450,7 @@ impl BoardCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodus_domain::LinkRoute;
 
     #[test]
     fn boxes_from_corners_either_way() {
@@ -438,5 +474,122 @@ mod tests {
                 h: 30.0
             }
         );
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn pt(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    fn node(kind: NodeKind, r: Rect) -> FlowNode {
+        FlowNode {
+            id: "n".into(),
+            kind,
+            position: pt(r.x, r.y),
+            size: nodus_board::geometry::Size { w: r.w, h: r.h },
+            hidden: false,
+            z: 0,
+            draggable: true,
+            selectable: true,
+            selected: false,
+            dragging: false,
+            clip: None,
+        }
+    }
+
+    /// Whether a press at `p` takes the link drawn along `line`, as
+    /// `link_at` has it.
+    fn takes(nodes: &[FlowNode], line: &[Point], p: Point, zoom: f64) -> bool {
+        distance(line, p) <= link_reach(nodes, p, zoom)
+    }
+
+    #[test]
+    fn a_press_a_few_px_off_a_link_takes_it() {
+        // LINK-012: a link between two shapes in a row runs along y = 40,
+        // whichever way it's routed.
+        let (a, b) = (rect(0.0, 0.0, 120.0, 80.0), rect(520.0, 0.0, 120.0, 80.0));
+        let nodes = [
+            node(NodeKind::Shape { index: 0 }, a),
+            node(NodeKind::Shape { index: 1 }, b),
+        ];
+        let off = |dy: f64| pt(320.0, 40.0 + dy);
+        for how in [LinkRoute::Curved, LinkRoute::Elbow, LinkRoute::Straight] {
+            let line = route_as(how, End::Node(a), End::Node(b));
+            assert!(takes(&nodes, &line, off(0.0), 1.0));
+            // Off the line, past the 6px it once took, either side.
+            assert!(distance(&line, off(8.0)) > LINK_HIT_PX);
+            assert!(takes(&nodes, &line, off(8.0), 1.0));
+            assert!(takes(&nodes, &line, off(-9.5), 1.0));
+            assert!(!takes(&nodes, &line, off(10.5), 1.0));
+            // Screen px: zoomed in twice, half as many units; out, twice.
+            assert!(takes(&nodes, &line, off(4.5), 2.0));
+            assert!(!takes(&nodes, &line, off(5.5), 2.0));
+            assert!(takes(&nodes, &line, off(19.0), 0.5));
+            assert!(!takes(&nodes, &line, off(21.0), 0.5));
+        }
+    }
+
+    #[test]
+    fn a_node_keeps_the_presses_it_had_by_a_link() {
+        // A link across a note and along a rectangle's top edge, 10 above it.
+        let note = node(NodeKind::Note { index: Some(0) }, rect(200.0, 0.0, 160.0, 160.0));
+        let shape = node(NodeKind::Shape { index: 0 }, rect(500.0, 90.0, 100.0, 60.0));
+        let nodes = [note, shape];
+        let line = route_as(
+            LinkRoute::Straight,
+            End::Point(pt(0.0, 80.0)),
+            End::Point(pt(800.0, 80.0)),
+        );
+        // On the note: 5px off is the link's and 8px the note's, as before.
+        assert!(takes(&nodes, &line, pt(280.0, 85.0), 1.0));
+        assert!(!takes(&nodes, &line, pt(280.0, 88.0), 1.0));
+        // Just outside the rectangle, where its edge is grabbed, the same.
+        assert!(takes(&nodes, &line, pt(550.0, 85.0), 1.0));
+        assert!(!takes(&nodes, &line, pt(550.0, 88.0), 1.0));
+        // Clear of both, and between them, the link's.
+        assert!(takes(&nodes, &line, pt(100.0, 88.0), 1.0));
+        assert!(takes(&nodes, &line, pt(430.0, 72.0), 1.0));
+        // A node hidden isn't there.
+        let hidden = [FlowNode {
+            hidden: true,
+            ..nodes[0].clone()
+        }];
+        assert!(takes(&hidden, &line, pt(280.0, 88.0), 1.0));
+    }
+
+    #[test]
+    fn inside_a_frame_is_the_board() {
+        let frame = rect(0.0, 0.0, 600.0, 400.0);
+        let nodes = [node(
+            NodeKind::Section {
+                index: 0,
+                count: 0,
+                status: None,
+            },
+            frame,
+        )];
+        let across = route_as(
+            LinkRoute::Straight,
+            End::Point(pt(-100.0, 200.0)),
+            End::Point(pt(700.0, 200.0)),
+        );
+        assert!(takes(&nodes, &across, pt(300.0, 208.0), 1.0));
+        // Its header and its edges are the frame's.
+        let header = route_as(
+            LinkRoute::Straight,
+            End::Point(pt(-100.0, 10.0)),
+            End::Point(pt(700.0, 10.0)),
+        );
+        assert!(!takes(&nodes, &header, pt(300.0, 18.0), 1.0));
+        let edge = route_as(
+            LinkRoute::Straight,
+            End::Point(pt(592.0, -100.0)),
+            End::Point(pt(592.0, 500.0)),
+        );
+        assert!(!takes(&nodes, &edge, pt(600.0, 200.0), 1.0));
+        assert!(takes(&nodes, &edge, pt(584.0, 200.0), 1.0));
     }
 }

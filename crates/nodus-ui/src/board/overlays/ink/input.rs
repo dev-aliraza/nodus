@@ -83,10 +83,7 @@ impl BoardCanvas {
             // RAIL-102: a chip that can't be switched keeps the arrow cursor.
             match self.transfer_chip_at(pt(p), window) {
                 Some((_, switchable)) => switchable,
-                None => {
-                    self.link_label_at(p, &measure).is_some()
-                        || self.link_at(pt(p), shapes::LINK_HIT_PX / self.viewport.zoom).is_some()
-                }
+                None => self.link_label_at(p, &measure).is_some() || self.link_at(pt(p)).is_some(),
             }
         };
         if over != self.overlays.ink.hover || over_link != self.overlays.ink.hover_link {
@@ -298,9 +295,8 @@ impl BoardCanvas {
     /// link's end (taking it elsewhere), or on a link or its label
     /// (selecting it; twice, writing its label). False when it missed.
     fn link_press(&mut self, p: Pt, clicks: usize, window: &mut Window, cx: &mut Context<'_, Self>) -> bool {
-        let zoom = self.viewport.zoom;
-        let tol = shapes::LINK_HIT_PX / zoom;
-        if let Some((id, head)) = self.link_end_at(p, tol * 1.5) {
+        let tol = shapes::LINK_HIT_PX * 1.5 / self.viewport.zoom;
+        if let Some((id, head)) = self.link_end_at(p, tol) {
             self.ink_take(window, cx);
             self.overlays.ink.gesture = Some(InkGesture::Reattach {
                 id,
@@ -327,11 +323,7 @@ impl BoardCanvas {
         }
         let measure = links::link_label_measure(window);
         let label = self.link_label_at(p, &measure);
-        let Some(id) = label
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .or_else(|| self.link_at(pt(p), tol))
-        else {
+        let Some(id) = label.as_ref().map(|(id, _)| id.clone()).or_else(|| self.link_at(pt(p))) else {
             return false;
         };
         self.ink_take(window, cx);

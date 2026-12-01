@@ -283,9 +283,7 @@ impl BoardCanvas {
 
     /// LINK-022: a right-click on a link: its menu. False when none is there.
     pub(crate) fn link_menu(&mut self, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) -> bool {
-        let p = self.to_flow(at);
-        let tol = super::shapes::LINK_HIT_PX / self.viewport.zoom;
-        let Some(id) = self.link_at(p, tol) else {
+        let Some(id) = self.link_at(self.to_flow(at)) else {
             return false;
         };
         self.overlays.ink.link = Some(id.clone());
