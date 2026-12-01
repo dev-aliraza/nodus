@@ -402,6 +402,8 @@ pub enum Resized {
     Note(Box<BoardNote>),
     /// A shape, by id (SHAPE-011).
     Shape(String),
+    /// An open doc, by id (DOC-031).
+    Doc(String),
 }
 
 /// The board actions cards, notes and the archive use (`BoardActions` in

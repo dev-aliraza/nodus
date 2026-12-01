@@ -503,6 +503,14 @@ impl BoardCanvas {
             self.clear_selection(cx);
             return;
         }
+        // DOC-024: a click on a doc's card opens it; on an open doc's title
+        // bar, it takes the keyboard (as BOARD-042 has a card's terminal).
+        if let NodeKind::Doc { .. } = node.kind {
+            if !modifier {
+                self.open_doc(id, cx);
+            }
+            return;
+        }
         // BOARD-038.
         if node.is_draft() {
             if click_count == 1 {
@@ -1632,6 +1640,16 @@ impl BoardCanvas {
                     // SHAPE-012: Return writes in the one selected shape.
                     self.set_renaming(Some(one.clone()), cx);
                     true
+                } else if let [one] = doc_sel.as_slice()
+                    && sel.is_empty()
+                    && note_sel.is_empty()
+                    && shape_sel.is_empty()
+                    && view_sel.is_empty()
+                {
+                    // DOC-024: Return opens the one thing selected, a doc.
+                    let one = one.clone();
+                    self.open_doc(&one, cx);
+                    true
                 } else {
                     false
                 }
@@ -1701,7 +1719,8 @@ impl BoardCanvas {
                         })
                         .unwrap_or_default();
                     if active.is_empty() {
-                        return false;
+                        // DOC-024, DOC-034: or opens or folds the docs.
+                        return self.toggle_docs(&doc_sel, cx);
                     }
                     let expand = active.iter().any(|e| !e);
                     self.expand_cards(&sel, expand, cx);

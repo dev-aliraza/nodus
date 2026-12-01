@@ -41,6 +41,7 @@ pub mod hosted;
 pub mod js;
 pub mod json;
 pub mod markdown;
+pub mod merge;
 mod nullable;
 pub mod presence;
 pub mod project;

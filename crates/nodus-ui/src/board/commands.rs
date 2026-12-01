@@ -292,15 +292,22 @@ impl BoardCanvas {
                 c
             })
             .collect();
-        let spot = match as_closed.iter().find(|c| c.node.session_id == next_to) {
-            Some(card) => {
-                let size = card_size(card);
-                let anchor = nodus_domain::Rect {
-                    x: card.node.x,
-                    y: card.node.y,
-                    w: size.w,
-                    h: size.h,
-                };
+        // A doc's pane (DOC-035): beside the doc as it'll be, open, once
+        // its pane closes.
+        let doc = crate::terminal::panes::pane_doc(next_to)
+            .and_then(|id| self.board.as_ref()?.docs.iter().find(|d| d.id == id))
+            .map(nodus_domain::BoardDoc::open_rect);
+        let card = as_closed.iter().find(|c| c.node.session_id == next_to).map(|card| {
+            let size = card_size(card);
+            nodus_domain::Rect {
+                x: card.node.x,
+                y: card.node.y,
+                w: size.w,
+                h: size.h,
+            }
+        });
+        let spot = match card.or(doc) {
+            Some(anchor) => {
                 let mut obstacles = card_obstacles(&as_closed, &[]);
                 obstacles.extend(others);
                 find_spot_beside(
