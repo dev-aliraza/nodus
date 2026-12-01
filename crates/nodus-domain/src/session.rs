@@ -22,6 +22,8 @@ string_enum! {
     pub enum SessionKind {
         /// A Claude Code session (the default).
         Claude = "claude",
+        /// An OpenAI Codex CLI conversation.
+        Codex = "codex",
         /// A plain login shell in the project folder; never archived, no transcript.
         Terminal = "terminal",
     }
@@ -181,6 +183,9 @@ pub struct CreateSessionOptions {
     /// for the model when none. Claude sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Omitted inherits the settings. Explicit null uses the launch default for this card.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::nullable")]
+    pub permission: Option<Option<crate::SessionPermission>>,
     /// Starts it as a fork of another session's conversation, up to one of
     /// its messages (SESS-222). Claude sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,12 +253,20 @@ pub enum ModelSwitch {
     Model(Option<SessionModel>),
     /// None is the model's own default, Claude Code's `auto`.
     Effort(Option<SessionEffort>),
+    Permission(Option<crate::SessionPermission>),
 }
 
 impl ModelSwitch {
     /// The card's change, to save.
     pub fn patch(self, session_id: &str) -> crate::NodePatch {
         let (model, effort) = match self {
+            Self::Permission(p) => {
+                return crate::NodePatch {
+                    session_id: session_id.to_owned(),
+                    permission: Some(p),
+                    ..Default::default()
+                };
+            }
             Self::Model(model) => (Some(model.map(|m| m.as_str().to_owned())), None),
             Self::Effort(effort) => (None, Some(effort.map(|e| e.as_str().to_owned()))),
         };

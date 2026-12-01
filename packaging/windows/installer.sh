@@ -167,7 +167,7 @@ unpacked="$(find "$app" -type f -print0 | xargs -0 cat | wc -c | tr -d ' ')"
 installer="$root/dist/Nodus-Setup-$arch.exe"
 uninstaller="$root/dist/Nodus-Setup-$arch.__uninstaller.exe"
 icon="$here/icon.ico"
-description="A spatial board for managing Claude Code sessions per project"
+description="A spatial board for managing AI sessions per project"
 
 # NsisTarget.buildInstaller's defines, in its order. APP_GUID is UUIDv5 of
 # the app id in electron-builder's namespace, and must never change.

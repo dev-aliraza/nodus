@@ -19,12 +19,16 @@ pub fn open_external(url: &str) -> bool {
         };
         NSWorkspace::sharedWorkspace().openURL(&url)
     }
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    {
+        open::that_detached(url).is_ok()
+    }
     #[cfg(windows)]
     {
         let url = url.to_owned();
         windows::on_com_thread(move || windows::shell_open(&url)).unwrap_or(false)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", feature = "linux-desktop"))))]
     {
         let _ = url;
         false
@@ -41,12 +45,16 @@ pub fn show_item_in_folder(path: &Path) {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
     }
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    if let Some(folder) = path.parent() {
+        let _ = open::that_detached(folder);
+    }
     #[cfg(windows)]
     {
         let path = path.to_owned();
         let _ = windows::on_com_thread(move || windows::reveal(&path));
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", feature = "linux-desktop"))))]
     {
         let _ = path;
     }

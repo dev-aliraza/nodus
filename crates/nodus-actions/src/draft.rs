@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use nodus_domain::js::trim;
-use nodus_domain::{ActionDraft, ActionIcon};
+use nodus_domain::{ActionDraft, ActionIcon, SessionChoice, SessionProvider};
 use nodus_platform::env::EnvMap;
 use nodus_platform::process::{Signal, SpawnError};
 use nodus_platform::runner::{Program, RunRequest, Runner};
@@ -20,17 +20,17 @@ pub const DRAFT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// What the drafting session is told about Nodus and the answer it gives
 /// (`--append-system-prompt`, verbatim).
-pub const DRAFT_SYSTEM_PROMPT: &str = "You design action buttons for Nodus, a board of Claude Code sessions for one project. Pressing a button starts a fresh Claude Code session in the project's repository on the button's prompt. Nobody watches the session while it works, and it goes away when its turn ends, so the prompt has to stand on its own. It runs in auto mode: Claude Code approves routine steps by itself and blocks risky ones.
+pub const DRAFT_SYSTEM_PROMPT: &str = "You design action buttons for Nodus, a board of AI sessions for one project. Pressing a button starts a fresh AI session in the project's repository on the button's prompt. Nobody watches the session while it works, and it goes away when its turn ends, so the prompt has to stand on its own. It runs in auto mode: the session follows its configured permissions.
 
 Besides the usual tools (reading and editing files, running commands), a run has these board tools:
-- list_sessions: the board's sessions, with their status (working, waiting for the user, or done), whether they are archived, their section, Claude's last reply and when they were last active.
+- list_sessions: the board's sessions, with their status (working, waiting for the user, or done), whether they are archived, their section, the last reply and when they were last active.
 - archive_sessions: archives sessions by id. It skips ones that are working or waiting unless forced.
 - create_note, update_note and list_notes: write sticky notes on the board, change them, and read the notes there. A note is short plain text, which suits a report the user should find on the board. They take an optional project, from list_projects, to use another project's board.
 
 From the user's description, write:
 - name: 1 to 3 words in Title Case, for the button.
 - icon: the best fit from the list.
-- prompt: the run's instructions, addressed to the session (\"you\"). Say what to do, step by step: what to check first, when to stop without changing anything, and how to handle the likely failures. If the run may need the user to decide something, tell it to ask with AskUserQuestion. Don't add requirements the user didn't ask for.
+- prompt: the run's instructions, addressed to the session (\"you\"). Say what to do, step by step: what to check first, when to stop without changing anything, and how to handle the likely failures. If the run may need the user to decide something, tell it to ask the user. Don't add requirements the user didn't ask for.
 - when: if the user says the button should also run on its own at certain times (such as \"every weekday at 9\" or \"every 2 hours\"), those words, as short as you can make them; otherwise an empty string. Leave the timing out of the name and the prompt.
 
 You can read the repository to fit the prompt to it (for example, to find the real test command), but be quick about it.";
@@ -59,35 +59,41 @@ pub fn draft_prompt(description: &str, global: bool) -> String {
 
 /// ACT-021: `claude`'s arguments, each its own argv element.
 pub fn draft_args(description: &str, global: bool) -> Vec<String> {
+    claude_args(description, global, Some("sonnet"), Some("low"))
+}
+
+fn claude_args(description: &str, global: bool, model: Option<&str>, effort: Option<&str>) -> Vec<String> {
     let read_only = "Read,Glob,Grep";
-    [
-        "-p",
-        "--model",
-        "sonnet",
-        // At the default effort Sonnet can think for over a minute before
-        // answering, which runs into the timeout while the dialog says "Drafting…".
-        "--effort",
-        "low",
-        "--tools",
-        read_only,
-        "--allowedTools",
-        read_only,
-        "--permission-mode",
-        "dontAsk",
-        "--strict-mcp-config",
-        "--no-session-persistence",
-        "--json-schema",
-    ]
-    .iter()
-    .map(|&s| s.to_owned())
-    .chain([draft_schema_json()])
-    .chain(["--output-format", "json", "--append-system-prompt", DRAFT_SYSTEM_PROMPT].map(str::to_owned))
-    .chain([draft_prompt(description, global)])
-    .collect()
+    let mut args = vec!["-p".to_owned()];
+    if let Some(m) = model {
+        args.extend(["--model".to_owned(), m.to_owned()]);
+    }
+    if let Some(e) = effort.filter(|_| model != Some("haiku")) {
+        args.extend(["--effort".to_owned(), e.to_owned()]);
+    }
+    args.extend(
+        [
+            "--tools",
+            read_only,
+            "--allowedTools",
+            read_only,
+            "--permission-mode",
+            "dontAsk",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--json-schema",
+        ]
+        .iter()
+        .map(|&s| s.to_owned())
+        .chain([draft_schema_json()])
+        .chain(["--output-format", "json", "--append-system-prompt", DRAFT_SYSTEM_PROMPT].map(str::to_owned))
+        .chain([draft_prompt(description, global)]),
+    );
+    args
 }
 
 /// Why a draft failed. The text is what the action dialog shows after
-/// `Claude couldn’t draft it: `.
+/// `AI couldn’t draft it: `.
 #[derive(Debug, thiserror::Error)]
 pub enum DraftError {
     /// ACT-019.
@@ -118,6 +124,23 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+fn parse_draft(draft: &serde_json::Map<String, Value>) -> Option<ActionDraft> {
+    let prompt = clip(draft.get("prompt"), MAX_PROMPT_CHARS);
+    if !prompt.is_empty() {
+        let name = Some(clip(draft.get("name"), MAX_NAME_CHARS))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Action".to_owned());
+        return Some(ActionDraft {
+            name,
+            icon: icon_or_default(draft.get("icon")),
+            prompt,
+            // SCHED-008
+            when: clip(draft.get("when"), crate::schedule::MAX_WORDS),
+        });
+    }
+    None
+}
+
 /// ACT-026, ACT-027: what `claude -p --output-format json` printed, and how
 /// it ended (`code` is `None` when a signal stopped it).
 pub fn read_draft(stdout: &str, stderr: &str, code: Option<i32>) -> Result<ActionDraft, DraftError> {
@@ -128,20 +151,8 @@ pub fn read_draft(stdout: &str, stderr: &str, code: Option<i32>) -> Result<Actio
         .filter(|o| !truthy(o.get("is_error")))
         .and_then(|o| o.get("structured_output"))
         .and_then(Value::as_object);
-    if let Some(draft) = draft {
-        let prompt = clip(draft.get("prompt"), MAX_PROMPT_CHARS);
-        if !prompt.is_empty() {
-            let name = Some(clip(draft.get("name"), MAX_NAME_CHARS))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Action".to_owned());
-            return Ok(ActionDraft {
-                name,
-                icon: icon_or_default(draft.get("icon")),
-                prompt,
-                // SCHED-008
-                when: clip(draft.get("when"), crate::schedule::MAX_WORDS),
-            });
-        }
+    if let Some(draft) = draft.and_then(parse_draft) {
+        return Ok(draft);
     }
     let result = object
         .and_then(|o| o.get("result"))
@@ -181,6 +192,89 @@ pub async fn draft_action(
         global,
     )
     .await
+}
+
+/// Draft with the selected provider in its read-only configuration.
+pub async fn draft_action_with_choice(
+    runner: &dyn Runner,
+    env: &Env,
+    repo: &Path,
+    description: &str,
+    global: bool,
+    choice: &SessionChoice,
+) -> Result<ActionDraft, DraftError> {
+    let what = clip(Some(&Value::String(description.to_owned())), MAX_DESCRIPTION_CHARS);
+    if what.is_empty() {
+        return Err(DraftError::NoDescription);
+    }
+    let spawn_env = env.spawn_env();
+    let mut schema_file;
+    let request = match choice.provider {
+        SessionProvider::Claude => RunRequest::new(runner.claude(env)?).args(claude_args(
+            &what,
+            global,
+            choice.model.as_deref(),
+            choice.effort.as_deref(),
+        )),
+        SessionProvider::Codex => {
+            use std::io::Write as _;
+            let cli = nodus_platform::env::require_codex(&spawn_env).map_err(|e| DraftError::Failed(e.into()))?;
+            schema_file = tempfile::NamedTempFile::new().map_err(|e| DraftError::Failed(e.to_string()))?;
+            schema_file
+                .write_all(draft_schema_json().as_bytes())
+                .map_err(|e| DraftError::Failed(e.to_string()))?;
+            let mut request = RunRequest::new(cli.file)
+                .args(cli.args)
+                .args([
+                    "exec",
+                    "--sandbox",
+                    "read-only",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--output-schema",
+                ])
+                .arg(schema_file.path().to_string_lossy().into_owned());
+            if let Some(m) = &choice.model {
+                request = request.args(["--model", m]);
+            }
+            if let Some(e) = &choice.effort {
+                request = request
+                    .arg("-c")
+                    .arg(format!("model_reasoning_effort={}", serde_json::json!(e)));
+            }
+            request
+                .arg("-")
+                .stdin(format!("{DRAFT_SYSTEM_PROMPT}\n\n{}", draft_prompt(&what, global)))
+        }
+    };
+    let output = runner
+        .run(
+            request
+                .cwd(repo)
+                .env(spawn_env)
+                .timeout(DRAFT_TIMEOUT)
+                .kill_signal(Signal::KILL),
+        )
+        .await?;
+    if output.timed_out {
+        return Err(DraftError::TookTooLong);
+    }
+    if choice.provider == SessionProvider::Codex {
+        let result = serde_json::from_str::<Value>(&output.stdout_text()).ok();
+        if output.code() == Some(0) {
+            if let Some(draft) = result.as_ref().and_then(Value::as_object).and_then(parse_draft) {
+                return Ok(draft);
+            }
+        }
+        let stderr = output.stderr_text();
+        let reason = stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .next_back()
+            .unwrap_or("Codex returned no valid action draft");
+        return Err(DraftError::Failed(reason.into()));
+    }
+    read_draft(&output.stdout_text(), &output.stderr_text(), output.code())
 }
 
 /// [`draft_action`] with the `claude` program and `spawnEnv()` given, for

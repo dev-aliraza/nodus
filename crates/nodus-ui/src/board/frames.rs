@@ -433,7 +433,6 @@ impl BoardCanvas {
                     // No click handler: the zone follows the edge, so the
                     // release lands on it, and the board must see it to end
                     // the resize.
-                    .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
                     .into_any_element()
             })
             .collect()

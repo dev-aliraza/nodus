@@ -353,7 +353,7 @@ fn play(
     let env2 = env.clone();
     div()
         .id(anim::key(&id, "play"))
-        .aria_label("Start a Claude session on this note")
+        .aria_label("Start an AI session on this note")
         .absolute()
         .right(z.px(10.))
         .bottom(z.px(10.))
@@ -378,7 +378,7 @@ fn play(
         .opacity(opacity)
         .when(scale != 1.0, |d| d.scale(scale))
         .cursor(CursorStyle::Arrow)
-        .tooltip(native_tooltip("Start a Claude session on this note".into()))
+        .tooltip(native_tooltip("Start an AI session on this note".into()))
         .on_hover(move |h, window, cx| {
             h2.update(cx, |s, _| *s = *h);
             window.refresh();
@@ -532,13 +532,12 @@ fn editor(env: &Rc<BoardEnv>, note: &BoardNote, window: &mut Window, cx: &mut Ap
                 }
             }
         })
-        // NOTEUI-016: every key, press and wheel stays in the field. A key
+        // NOTEUI-016: keys and presses stay in the field. A key
         // is marked, not stopped: a stopped key counts as handled, and the
         // platform then never types its character into the field.
         .on_key_down(|_, window, _| window.prevent_default())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         // The field's own 4px side padding (its smallest) sits outside the
         // note's, and so do the 10px it keeps clear at the right of every
         // line (gpui-component's `RIGHT_MARGIN`): it wraps where the note's

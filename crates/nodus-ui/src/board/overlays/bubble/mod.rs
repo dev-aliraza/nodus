@@ -93,7 +93,7 @@ impl BoardCanvas {
                 .auto_grow(1, 5)
                 .context_menu(false)
                 .submit_on_enter(true)
-                .placeholder("Ask Claude, jot a note, or describe a view")
+                .placeholder("Ask AI, jot a note, or describe a view")
         });
         let subscriptions = vec![cx.subscribe(&field, |this, field, e: &InputEvent, cx| {
             if let InputEvent::Change = e

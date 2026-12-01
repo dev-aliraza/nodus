@@ -287,7 +287,7 @@ impl Merge {
         }
         let n = ok.len();
         let head = format!(
-            "I'm continuing work from {n} earlier Claude Code session{} in this repository. Here is {}",
+            "I'm continuing work from {n} earlier AI session{} in this repository. Here is {}",
             if n == 1 { "" } else { "s" },
             match &self.focus {
                 Some(focus) => format!("what {} did about \"{focus}\":", if n == 1 { "it" } else { "each" }),
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(m.items["b"].error.as_deref(), Some(EMPTY_SUMMARY));
         assert_eq!(
             m.context,
-            "I'm continuing work from 1 earlier Claude Code session in this repository. Here is a handoff \
+            "I'm continuing work from 1 earlier AI session in this repository. Here is a handoff \
              summary of it:\n\n## Session 1 — Cart store\nMoved it."
         );
         assert!(!m.can_start("go", false));
@@ -400,7 +400,7 @@ mod tests {
         m.begin(&ids, "r");
         m.results(&ids, Ok(vec![ok("a", "", "x"), ok("b", "", "y")]));
         assert!(m.context.starts_with(
-            "I'm continuing work from 2 earlier Claude Code sessions in this repository. Here is what each did \
+            "I'm continuing work from 2 earlier AI sessions in this repository. Here is what each did \
              about \"coupon codes\":"
         ));
         assert!(m.context.ends_with("## Session 2 — Coupons\ny"));

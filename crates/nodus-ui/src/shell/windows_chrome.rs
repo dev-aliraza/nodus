@@ -3,8 +3,6 @@
 //! (`titleBarOverlay`), and the whole application menu as a popup from the
 //! title bar's ☰ button.
 
-use std::time::{Duration, Instant};
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
@@ -96,9 +94,6 @@ pub struct AppMenu {
     at: Option<Point<Pixels>>,
     /// The top-level menu whose items show beside it.
     open_menu: Option<usize>,
-    /// When a press outside last closed it: that press on the ☰ button
-    /// closes it, rather than opening it again.
-    closed_at: Option<Instant>,
 }
 
 /// The window's [`AppMenu`].
@@ -115,7 +110,6 @@ impl AppMenu {
         let menu = cx.new(|_| AppMenu {
             at: None,
             open_menu: None,
-            closed_at: None,
         });
         cx.set_global(AppMenuSlot(menu.clone()));
         menu
@@ -125,10 +119,8 @@ impl AppMenu {
     pub fn toggle(at: Point<Pixels>, cx: &mut App) {
         let menu = Self::entity(cx);
         menu.update(cx, |m, cx| {
-            let just_closed = m.closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-            m.at = if m.at.is_some() || just_closed { None } else { Some(at) };
+            m.at = if m.at.is_some() { None } else { Some(at) };
             m.open_menu = None;
-            m.closed_at = None;
             cx.notify();
         });
     }
@@ -191,10 +183,11 @@ impl Render for AppMenu {
         let settings = crate::shell::window::main_shell(cx)
             .and_then(|shell| shell.read(cx).state.read(cx).settings.clone())
             .unwrap_or_default();
-        let menus = menus::app_menus(&settings, Platform::Windows);
+        let menus = menus::app_menus(&settings, Platform::CURRENT);
         let panel = |id: SharedString| {
             div()
                 .id(id)
+                .occlude()
                 .flex()
                 .flex_col()
                 .min_w(px(220.))
@@ -311,10 +304,11 @@ impl Render for AppMenu {
                     r.checked,
                 )
                 .when(r.disabled, |d| d.opacity(0.4))
-                .on_click(move |_, window, cx| {
-                    close.update(cx, AppMenu::close);
-                    // As the menu bar's item: to whatever has the keyboard.
-                    window.dispatch_action(action.boxed_clone(), cx);
+                .when(!r.disabled, |d| {
+                    d.on_click(move |_, window, cx| {
+                        close.update(cx, AppMenu::close);
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    })
                 })
                 .into_any_element()
             });
@@ -333,14 +327,12 @@ impl Render for AppMenu {
             div()
                 .id("app-menu-layer")
                 .absolute()
-                .left(at.x)
-                .top(at.y)
-                .on_mouse_down_out(move |_, _, cx| {
-                    close_out.update(cx, |m, cx| {
-                        m.close(cx);
-                        m.closed_at = Some(Instant::now());
-                    });
-                })
+                .inset_0()
+                // The submenu extends beyond the first panel. Both panels
+                // occlude this separate target for presses outside them.
+                .child(div().absolute().inset_0().occlude().on_any_mouse_down(move |_, _, cx| {
+                    close_out.update(cx, AppMenu::close);
+                }))
                 .on_key_down(move |e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         cx.stop_propagation();
@@ -348,8 +340,7 @@ impl Render for AppMenu {
                     }
                 })
                 .font_weight(FontWeight::NORMAL)
-                .child(top)
-                .children(sub),
+                .child(div().absolute().left(at.x).top(at.y).child(top).children(sub)),
         )
         .with_priority(1000)
         .into_any_element()

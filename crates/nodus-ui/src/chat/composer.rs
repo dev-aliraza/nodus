@@ -71,12 +71,15 @@ impl ChatView {
         let live = card.as_ref().is_some_and(|c| c.live);
         let status = card.as_ref().map(|c| c.status);
         let busy = live && matches!(status, Some(SessionStatus::Working | SessionStatus::Waiting));
+        let codex = card
+            .as_ref()
+            .is_some_and(|c| c.node.kind == Some(nodus_domain::SessionKind::Codex));
         let placeholder = if !live {
-            "Message Claude to resume this session…"
+            "Message AI to resume this session…"
         } else if busy {
-            "Queue a message for when Claude is done…"
+            "Queue a message for when AI is done…"
         } else {
-            "Message Claude…"
+            "Message AI…"
         };
         self.composer
             .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -88,7 +91,7 @@ impl ChatView {
             SendNow::Never
         } else if !busy {
             SendNow::First
-        } else if working && !self.dialog {
+        } else if working && !self.dialog && !codex {
             SendNow::Any
         } else {
             SendNow::Never
@@ -270,7 +273,7 @@ impl ChatView {
                                 .whitespace_nowrap()
                                 .px(self.px(5.))
                                 .text_color(t.text_tertiary)
-                                .child("Sent · at Claude’s next step"),
+                                .child("Sent · at AI’s next step"),
                         )
                     })
                     .into_any_element()
@@ -301,7 +304,7 @@ impl ChatView {
                         send_now == SendNow::Any || (n == 0 && send_now == SendNow::First),
                         |d| {
                             let tip = if busy {
-                                "Send it now: Claude reads it at its next step"
+                                "Send it now: AI reads it at its next step"
                             } else {
                                 "Send it now"
                             };
@@ -330,7 +333,7 @@ impl ChatView {
             })
             .collect();
         let (title, head) = if items.is_empty() {
-            ("Sent".to_owned(), "Claude reads it at its next step")
+            ("Sent".to_owned(), "AI reads it at its next step")
         } else if busy {
             (
                 format!("Queued · {}", items.len()),
@@ -339,7 +342,7 @@ impl ChatView {
         } else {
             (
                 format!("Queued · {}", items.len()),
-                "Claude stopped before its turn ended",
+                "The session stopped before its turn ended",
             )
         };
         Some(
@@ -468,7 +471,7 @@ impl ChatView {
             .bg(t.text_primary)
             .hover(|d| d.opacity(0.82))
             .child(div().size(self.px(10.)).rounded(self.px(2.5)).bg(square))
-            .tooltip(native_tooltip("Stop Claude (Esc)".into()))
+            .tooltip(native_tooltip("Stop this turn (Esc)".into()))
             .on_click(move |_, _, cx| {
                 let _ = me.update(cx, ChatView::interrupt);
             })
@@ -479,9 +482,17 @@ impl ChatView {
     /// and the menu it opens above it.
     fn model_picker(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let card = self.card(cx);
-        let choice = card.as_ref().map(crate::model_menu::choice_of).unwrap_or_default();
+        let codex = self.is_codex(cx);
+        let choice = if codex {
+            crate::model_menu::ModelChoice {
+                running: Some(crate::codex_menu::label(self.state.read(cx), Some(&self.session_id))),
+                ..Default::default()
+            }
+        } else {
+            card.as_ref().map(crate::model_menu::choice_of).unwrap_or_default()
+        };
         let tip = if card.as_ref().is_some_and(crate::model_menu::pending) {
-            "Model and effort · Claude switches when this turn ends"
+            "Model and effort · AI switches when this turn ends"
         } else {
             "Model and effort"
         };
@@ -500,6 +511,9 @@ impl ChatView {
                 move |_, _, cx| {
                     let _ = me.update(cx, |this, cx| {
                         this.model_open = !this.model_open;
+                        if codex && this.model_open {
+                            this.state.update(cx, crate::state::AppState::load_codex_models);
+                        }
                         cx.notify();
                     });
                 }
@@ -516,12 +530,29 @@ impl ChatView {
                     this.switch_model(nodus_domain::ModelSwitch::Effort(effort), cx);
                 });
             });
-            let body = crate::model_menu::menu(t, "chat-model-row", &choice, self.scale, &on_model, &on_effort);
+            let permission_me = me.clone();
+            let on_permission: crate::model_menu::OnPermission = std::rc::Rc::new(move |p, _, cx| {
+                let _ = permission_me.update(cx, |c, cx| c.switch_model(nodus_domain::ModelSwitch::Permission(p), cx));
+            });
+            let body = if codex {
+                crate::codex_menu::menu(&self.state, &self.project_id, Some(&self.session_id), t, self.scale, cx)
+            } else {
+                crate::model_menu::menu(
+                    t,
+                    "chat-model-row",
+                    &choice,
+                    self.scale,
+                    &on_model,
+                    &on_effort,
+                    &on_permission,
+                )
+            };
             let id = cx.entity_id();
             let rise = crate::components::tween::enter(window, cx, ("chat-model-in", id), DUR_FAST, motion::ease_out);
             div().absolute().right_0().bottom_full().pb(self.px(6.)).child(
                 div()
                     .id("chat-model-menu")
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .occlude()
                     .rounded(self.px(14.))
                     .border_1()
@@ -561,12 +592,15 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let codex = self.is_codex(cx);
         let text = match (live, status) {
             _ if menu_open => "↑↓ choose · ↩ runs · ⇥ completes · Esc closes",
-            _ if self.dialog => "Claude is asking something in the terminal below",
+            _ if self.dialog => "AI is asking something in the terminal below",
             (false, _) => "Not running · sending resumes it",
+            (true, Some(SessionStatus::Working)) if codex => "Working · ↩ queues · Esc stops",
+            (true, _) if codex => "↩ sends · ⇧↩ new line",
             (true, Some(SessionStatus::Working)) => "Working · ↩ queues · ⌘↩ sends now · Esc stops",
-            (true, Some(SessionStatus::Waiting)) => "Claude is asking something below · ↩ queues",
+            (true, Some(SessionStatus::Waiting)) => "AI is asking something below · ↩ queues",
             _ => "↩ sends · ⇧↩ new line · / for commands",
         };
         let open = self.dock.open;
@@ -602,7 +636,7 @@ impl ChatView {
                         .hover(|d| d.bg(t.bg_hover).text_color(t.text_secondary))
                         .child(icon(Icon::SquareTerminal, 12. * self.scale, 1.8, t.text_tertiary))
                         .child("Terminal")
-                        .tooltip(native_tooltip("Show Claude’s terminal under the chat".into()))
+                        .tooltip(native_tooltip("Show the session terminal under the chat".into()))
                         .on_click(move |_, _, cx| {
                             let _ = me.update(cx, |this, cx| this.set_dock(true, cx));
                         }),

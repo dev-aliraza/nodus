@@ -734,11 +734,11 @@ fn lens_card(card: &SessionCard, (w, h): (f32, f32), z: Z, repo: Option<&str>, n
 fn lens_chat_card(card: &SessionCard, rows: Vec<AnyElement>, (w, h): (f32, f32), z: Z, t: &Tokens) -> AnyElement {
     let busy = card.live && matches!(card.status, SessionStatus::Working | SessionStatus::Waiting);
     let placeholder = if !card.live {
-        "Message Claude to resume this session…"
+        "Message AI to resume this session…"
     } else if busy {
-        "Queue a message for when Claude is done…"
+        "Queue a message for when AI is done…"
     } else {
-        "Message Claude…"
+        "Message AI…"
     };
     div()
         .absolute()

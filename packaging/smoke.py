@@ -4,8 +4,10 @@ clicked through yet: the window opens, a terminal card's shell runs in the
 session host, the host answers on its socket or pipe, the app quits cleanly,
 and each step is screenshotted in light and dark.
 
-    python3 packaging/smoke.py [--open] <Nodus.app/Contents/MacOS/Nodus or Nodus.exe> [screenshot folder]
+    python3 packaging/smoke.py [--open] [--views] <Nodus.app/Contents/MacOS/Nodus or Nodus.exe> [screenshot folder]
 
+--views loads the parity harness board and checks that an embedded page can save its state.
+On Linux it clicks the page with xdotool. Run it under Xvfb for an isolated display.
 --open (macOS) starts the bundle through LaunchServices with
 `open -n --env NODUS_USER_DATA=… <bundle>`, as 0.9.4's swap script reopens
 the app it put in place (UPD-063, REL-042), instead of running it directly.
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
 
@@ -256,9 +259,10 @@ def open_bundle(exe, env, log_path):
 def main():
     argv = sys.argv[1:]
     launch_services = "--open" in argv
-    argv = [a for a in argv if a != "--open"]
+    with_views = "--views" in argv
+    argv = [a for a in argv if a not in ("--open", "--views")]
     if not argv:
-        sys.exit("usage: python3 packaging/smoke.py [--open] <app executable> [screenshot folder]")
+        sys.exit("usage: python3 packaging/smoke.py [--open] [--views] <app executable> [screenshot folder]")
     exe = os.path.abspath(argv[0])
     out = os.path.abspath(argv[1] if len(argv) > 1 else "smoke")
     os.makedirs(out, exist_ok=True)
@@ -275,6 +279,23 @@ def main():
 
     step(f"Starting {exe}")
     env = {**os.environ, "NODUS_USER_DATA": user_data, "NODUS_AUTOMATION": driver_path}
+    if with_views:
+        parity = Path(__file__).resolve().parents[1] / "crates/nodus-ui/parity"
+        subprocess.run(["node", parity / "seed.mjs", parity / "harness", root, "light"], check=True)
+        env["HOME"] = os.path.join(root, "home")
+        env["PATH"] = os.path.join(root, "bin") + os.pathsep + env["PATH"]
+        env["PARITY_RESPONSES"] = os.path.join(root, "responses.json")
+        state = json.loads((Path(user_data) / "state.json").read_text())
+        docs = next(project for project in state["projects"] if project["name"] == "docs-site")
+        views = state["boards"][docs["id"]]["views"].values()
+        view_dirs = [Path(user_data) / "views" / view["id"] for view in views if view["version"] > 0]
+        assert view_dirs, "the fixture must contain a live view"
+        for directory in view_dirs:
+            (directory / "index.html").write_text(
+                '<!doctype html><button style="width:100vw;height:100vh" '
+                'onclick="nodus.setState({clicked:true})">Board view ready</button>'
+                f"<script>nodus.setState({{view: {json.dumps(directory.name)}}})</script>"
+            )
     log = open(os.path.join(out, "app.log"), "wb")
     if launch_services:
         app = open_bundle(exe, env, os.path.join(out, "app.log"))
@@ -375,6 +396,36 @@ def main():
             driver("idle")
             driver("screenshot", path=os.path.join(out, "3-board-dark.png"))
             driver.core("settings.update", {"theme": "light"})
+
+        if with_views:
+            step("Loading embedded board views")
+            driver("open", project=docs["name"])
+            for directory in view_dirs:
+                runtime = directory / "runtime.json"
+                until(
+                    "the embedded page to save its state",
+                    lambda: json.loads(runtime.read_text())["state"]["view"] == directory.name,
+                )
+            until("a WebKit page snapshot", lambda: any(frame["snapshot"] for frame in driver("views")))
+            driver("screenshot", path=os.path.join(out, "4-board-views.png"))
+            if sys.platform == "linux":
+                # xdotool addresses X11 pixels. A physical click exercises the
+                # conversion between the board's fractional scale and GTK's scale.
+                def live_frame():
+                    return next((f for f in driver("views") if f["loaded"] and f["live"] and not f["offscreen"]), None)
+
+                frame = until("a live page", live_frame)
+                scale = driver("window")["scale"]
+                x, y, width, height = frame["document"]
+                wid = subprocess.check_output(
+                    ["xdotool", "search", "--all", "--onlyvisible", "--pid", str(app.pid), "--name", "^Nodus$"],
+                    text=True,
+                ).splitlines()[0]
+                subprocess.run(["xdotool", "mousemove", "--window", wid,
+                                str(round((x + width / 2) * scale)), str(round((y + height / 2) * scale)),
+                                "click", "1"], check=True)
+                clicked = Path(user_data) / "views" / frame["view"] / "runtime.json"
+                until("the page button to receive the click", lambda: json.loads(clicked.read_text())["state"]["clicked"])
 
         step("Quitting")
         if driver is not None:

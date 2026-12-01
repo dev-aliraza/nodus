@@ -109,7 +109,7 @@ $expected = @{
   QuietUninstallString = "`"$dir\Uninstall Nodus.exe`" /currentuser /S"
   DisplayIcon = "$dir\Nodus.exe,0"
   Publisher = 'Saleem Hadad'
-  Comments = 'A spatial board for managing Claude Code sessions per project'
+  Comments = 'A spatial board for managing AI sessions per project'
   NoModify = 1
   NoRepair = 1
 }

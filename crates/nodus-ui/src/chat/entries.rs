@@ -124,11 +124,12 @@ impl ChatView {
             Some(ended) => self.summary_card(entry_index(row.kind), body, ended.max(born), &t, window, cx),
             None => body,
         };
-        let fork = (row.fork && self.turn_over(ix).is_some()).then(|| self.fork_button(entry_index(row.kind), &t, cx));
+        let fork = (row.fork && !self.is_codex(cx) && self.turn_over(ix).is_some())
+            .then(|| self.fork_button(entry_index(row.kind), &t, cx));
         let mut said = div().w_full().flex().flex_col().gap(self.px(8.));
         if row.header {
             let now = crate::parity::now_ms(cx);
-            said = said.child(self.author(at, now, &t));
+            said = said.child(self.author(at, now, &t, cx));
         }
         said = said.child(body).children(fork);
         let e = motion::ease_out(p);
@@ -204,7 +205,8 @@ impl ChatView {
     }
 
     /// CHAT-009, CHAT-035: Claude's mark and name, and when it spoke.
-    fn author(&self, at: f64, now: f64, t: &Tokens) -> AnyElement {
+    fn author(&self, at: f64, now: f64, t: &Tokens, cx: &gpui::App) -> AnyElement {
+        let codex = self.is_codex(cx);
         div()
             .flex()
             .items_center()
@@ -212,8 +214,8 @@ impl ChatView {
             .text_size(self.px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .whitespace_nowrap()
-            .child(look::avatar(22. * self.scale, t))
-            .child("Claude")
+            .when(!codex, |d| d.child(look::avatar(22. * self.scale, t)))
+            .child("AI")
             .when(at > 0., |d| {
                 d.child(
                     div()
@@ -332,6 +334,7 @@ impl ChatView {
     /// said, in a bubble on the right.
     fn render_user(&mut self, i: usize, t: &Tokens, cx: &mut Context<'_, Self>) -> AnyElement {
         let Some(ChatEntry::User {
+            id,
             text,
             queued,
             mid_turn,
@@ -354,9 +357,9 @@ impl ChatView {
             }
         }
         let how = if *queued {
-            Some("Queued while Claude worked")
+            Some("Queued while AI worked")
         } else if *mid_turn {
-            Some("Sent while Claude worked")
+            Some("Sent while AI worked")
         } else {
             None
         };
@@ -365,7 +368,10 @@ impl ChatView {
             None => div()
                 .text_size(self.px(13.5))
                 .line_height(self.px(20.))
-                .child(SharedString::from(text.clone()))
+                .child(gpui::base::SelectableText::new(
+                    SharedString::from(format!("chat-prompt-{id}")),
+                    text.clone(),
+                ))
                 .into_any_element(),
         };
         div()
@@ -552,6 +558,7 @@ impl ChatView {
                 id,
                 name,
                 detail,
+                error,
                 failed,
                 done,
                 changes,
@@ -621,7 +628,13 @@ impl ChatView {
                         .font_family(fonts::mono())
                         .text_size(self.px(11.5))
                         .text_color(t.text_tertiary)
-                        .child(SharedString::from(detail.clone())),
+                        .child(SharedString::from(error.as_ref().unwrap_or(detail).clone()))
+                        .id(SharedString::from(format!("chat-tool-detail-{id}")))
+                        .when_some(error.as_ref(), |d, reason| {
+                            d.tooltip(crate::components::tooltip::native_tooltip(
+                                format!("{detail}\n{reason}").into(),
+                            ))
+                        }),
                 )
                 // CHAT-047: what an edit or a write changed, `+12 −3`.
                 .when_some(changes.filter(|c| c.added + c.removed > 0), |d, c| {
@@ -864,8 +877,8 @@ impl ChatView {
             return None;
         }
         Some(match crate::views::card::brain_status(view, cx).0 {
-            SessionStatus::Working => "Claude is building it beside this session…",
-            SessionStatus::Waiting => "Claude needs you to carry on with it",
+            SessionStatus::Working => "AI is building it beside this session…",
+            SessionStatus::Waiting => "AI needs you to carry on with it",
             _ => "No page yet",
         })
     }
@@ -1009,7 +1022,7 @@ impl ChatView {
                             .child(waiting_dot(t, self.scale)),
                     )
                     // Bare text in a row of the list shrinks to its widest word.
-                    .child(div().whitespace_nowrap().child("Claude needs you below"))
+                    .child(div().whitespace_nowrap().child("AI needs you below"))
                     .into_any_element(),
             ),
             _ => {

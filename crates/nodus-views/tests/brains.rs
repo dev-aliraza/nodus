@@ -71,6 +71,56 @@ async fn starts_a_brain_on_the_first_ask() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn codex_view_uses_its_saved_choice_for_refresh_and_multiline_input() {
+    use nodus_domain::{SessionChoice, SessionKind, SessionProvider};
+    let f = Fixture::paused(NOW);
+    let choice = SessionChoice {
+        provider: SessionProvider::Codex,
+        permission: Some(nodus_domain::SessionPermission::Ask),
+        model: Some("fixture-model".into()),
+        effort: Some("high".into()),
+    };
+    let view = f
+        .views
+        .create(
+            P,
+            &CreateViewOptions {
+                ai: Some(choice.clone()),
+                description: "Tickets".into(),
+                x: 0.,
+                y: 0.,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.ai.as_ref(), Some(&choice));
+    let id = view.session_id.unwrap();
+    f.views
+        .ask_brain(P, &view.id, "Refresh", AskOrigin::Schedule)
+        .await
+        .unwrap();
+    let spawns = f.brains.spawns();
+    assert_eq!(spawns.len(), 2);
+    for spawn in spawns {
+        assert_eq!(spawn.kind, Some(SessionKind::Codex));
+        assert_eq!(spawn.model, choice.model);
+        assert_eq!(spawn.effort, choice.effort);
+        assert_eq!(spawn.permission, choice.permission);
+    }
+    f.sessions.set(&id, true, SessionStatus::Done);
+    let text = "Two lines\nwith details";
+    f.views.ask_brain(P, &view.id, text, AskOrigin::User).await.unwrap();
+    let writes = f.brains.writes();
+    let [(session, input)] = writes.as_slice() else {
+        panic!("expected a single Codex input")
+    };
+    assert_eq!(session, &id);
+    let token = input.trim().strip_prefix("/nodus-input ").unwrap().parse().unwrap();
+    let dir = f.board.codex_directory(&id).unwrap();
+    assert_eq!(nodus_store::codex_input::take(&dir, token).unwrap(), text);
+}
+
+#[tokio::test(start_paused = true)]
 async fn takes_a_brain_off_again_when_it_cant_start() {
     let f = Fixture::paused(NOW);
     let id = view(&f, json!({ "title": "A", "html": HTML })).await;
@@ -96,6 +146,7 @@ async fn starts_an_idle_brain_only_when_there_is_none() {
 async fn creates_a_view_from_the_board_and_has_its_brain_build_it() {
     let f = Fixture::paused(NOW);
     let opts = |description: &str, x: f64| CreateViewOptions {
+        ai: None,
         description: description.into(),
         x,
         y: 20.6,
@@ -366,6 +417,7 @@ async fn a_view_from_a_session_not_in_auto_mode_has_a_brain_not_in_auto_mode() {
         .create(
             P,
             &CreateViewOptions {
+                ai: None,
                 description: "Deploys".into(),
                 x: 0.0,
                 y: 0.0,

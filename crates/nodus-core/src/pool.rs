@@ -181,7 +181,7 @@ impl Nodus {
             .timeout(CHECK_TIMEOUT);
         let out = inner.runner.run(request).await.map_err(|err| err.to_string())?;
         if out.timed_out {
-            return Err("Claude didn't answer with that token in time".to_owned());
+            return Err("The provider timed out while checking that token".to_owned());
         }
         let reply: Option<Value> = nodus_domain::json::from_str(out.stdout_text().trim()).ok();
         let is_error = reply.as_ref().and_then(|r| r.get("is_error")).and_then(Value::as_bool);
@@ -206,8 +206,8 @@ impl Nodus {
             });
         let said = said.map(|said| said.replace(token, "…"));
         Err(match said {
-            Some(said) => format!("Claude turned that token down: {said}"),
-            None => "Claude turned that token down".to_owned(),
+            Some(said) => format!("The provider rejected that token: {said}"),
+            None => "The provider rejected that token".to_owned(),
         })
     }
 

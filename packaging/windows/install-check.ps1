@@ -46,7 +46,7 @@ $folder = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $start
 foreach ($link in $startLink, $desktopLink) {
   if (-not (Test-Path $link)) { Fail "No $link" }
   $shortcut = $shell.CreateShortcut($link)
-  if ($shortcut.TargetPath -ne $exe -or $shortcut.Description -ne 'A spatial board for managing Claude Code sessions per project') { Fail "$link is wrong" }
+  if ($shortcut.TargetPath -ne $exe -or $shortcut.Description -ne 'A spatial board for managing AI sessions per project') { Fail "$link is wrong" }
 }
 $aumid = $folder.ParseName('Nodus.lnk').ExtendedProperty('System.AppUserModel.ID')
 if ($aumid -ne 'dev.saleem.nodus') { Fail "The Start menu shortcut's AppUserModelID is '$aumid'" }

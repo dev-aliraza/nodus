@@ -10,18 +10,15 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, CursorStyle, DispatchPhase, FontWeight, Global, HitboxBehavior, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Rgba, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, TouchPhase, Window,
-    canvas, div, px, radians, svg,
+    MouseButton, ParentElement, Rgba, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    radians, svg,
 };
 use nodus_domain::{AgentInfo, SessionUsage};
 use nodus_git::labels;
 
 use super::agent_deck::{self, DeckHandles};
 use super::icons::{CardIcon, GRIP_PATH, card_icon};
-use super::present::{
-    self, EXPANDED_MIN_H, EXPANDED_MIN_W, ExpandedStart, Phase, WakeEffect, WheelArbiter, WheelPhase, is_terminal,
-    running,
-};
+use super::present::{self, EXPANDED_MIN_H, EXPANDED_MIN_W, ExpandedStart, Phase, WakeEffect, is_terminal, running};
 use super::resize::resize_zones;
 use super::session_card::{SessionNode, apply, changed_files, heading, surface};
 use super::{BoardEnv, anim, fade};
@@ -52,13 +49,6 @@ pub fn wake_card_terminal(session_id: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// The board's wheel gestures (XCARD-027): the one arbiter, which the card
-/// terminals ask through their wheel gate (install.rs).
-#[derive(Default)]
-pub struct Wheel(pub WheelArbiter);
-
-impl Global for Wheel {}
-
 struct XState {
     start: ExpandedStart,
     seen: u64,
@@ -84,16 +74,16 @@ pub fn body(
     let host = env.terminals.clone();
     let needs_open = host.as_ref().is_none_or(|h| h.needs_open(&id));
 
+    let wake_requested = cx.default_global::<Wakes>().pending.remove(&id);
     // XCARD-019…XCARD-026
     let state = window.use_keyed_state(anim::key(&id, "xstate"), cx, {
         let id = id.clone();
         let live = card.live;
         move |_, cx| {
             let wakes = cx.default_global::<Wakes>();
-            let pending = wakes.pending.remove(&id);
             let seen = wakes.requested.get(&id).copied().unwrap_or(0);
             XState {
-                start: ExpandedStart::new(live, needs_open, pending, now),
+                start: ExpandedStart::new(live, needs_open, wake_requested, now),
                 seen,
                 focused_wake: 0,
             }
@@ -110,9 +100,6 @@ pub fn body(
             None
         }
     });
-    if effect.is_some() {
-        cx.default_global::<Wakes>().pending.remove(&id);
-    }
     let in_modal = env.terminal_modal.iter().any(|m| m == &id);
     let enabled = state.read(cx).start.enabled(in_modal, !env.project_id.is_empty());
     if let Some(host) = &host {
@@ -185,16 +172,27 @@ pub fn body(
             cx,
         ));
     }
+    let chat = !shell && env.chat;
+    let resumable = resumable || (chat && !started && !card.live);
     head = head.child(tools(env, node, agents, handles, resumable, window, cx));
 
     // The body (XCARD-018…XCARD-024). CHAT-029: a Claude card's body is its
     // chat, there whatever the terminal is doing; the terminal docks in it.
-    let chat = !shell && env.chat;
     let term = if enabled || chat {
         host.as_ref().and_then(|h| h.element(&id, window, cx))
     } else {
         None
     };
+    // A stopped chat has no offscreen terminal. Mount it on an explicit wake
+    // so layout can attach and resume the process, including on first expand.
+    if chat
+        && enabled
+        && wake_requested
+        && !card.live
+        && let Some(chat) = crate::terminal::card::card_chat(&id, cx)
+    {
+        chat.update(cx, |c, cx| c.set_dock_visible(true, cx));
+    }
     let overlay = if chat {
         None
     } else if !started {
@@ -239,60 +237,40 @@ pub fn body(
         // Not a chat's: the window's text selection ends a drag on its
         // release, and a selection never ended goes on following the pointer.
         .when(!chat, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
-        // XCARD-027, XCARD-028: a gesture that began over a terminal scrolls
-        // it, not the board (the terminal asks the same in its own content
-        // box, through its wheel gate); a disabled one never claims.
-        .on_scroll(move |e: &ScrollEvent, _, cx| {
-            if (enabled || chat)
-                && cx
-                    .default_global::<Wheel>()
-                    .0
-                    .claims(Instant::now(), e.modifiers.control)
-            {
-                cx.stop_propagation();
-            }
-        })
         .when_some(term, |d, el| d.child(div().size_full().child(el)))
         .when_some(overlay, ParentElement::child)
-        .when(enabled || chat, |d| {
-            // The window sees every wheel event before anything under the
-            // pointer does, and marks where gestures begin. Painted over the
-            // body, this hears its wheel before anything in it does: the
-            // board's gesture crossing the card pans on, and the chat under
-            // it never scrolls (it doesn't ask the arbiter). XCARD-034: nor
-            // does a chat that's run out of room, the board taking over; a
-            // mouse's notches, which zoom the board (BOARD-179), don't spill.
+        .when(chat, |d| {
+            // The list scrolls in bubble. Keep vertical input local even at its ends.
             let actions = env.actions.clone();
-            let (chats, chat_id) = (host.clone().filter(|_| chat), id.clone());
-            d.child(
+            let chat_id = id.clone();
+            let chats = host.clone();
+            let list_took_scroll = Rc::new(std::cell::Cell::new(false));
+            let took = list_took_scroll.clone();
+            d.on_scroll(move |_, _, cx| {
+                if took.get() {
+                    cx.stop_propagation();
+                }
+            })
+            .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
                     move |_, hitbox, window, _| {
                         window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
-                            let now = Instant::now();
-                            if phase == DispatchPhase::Capture {
-                                let phase = match e.touch_phase {
-                                    TouchPhase::Started => WheelPhase::Began,
-                                    TouchPhase::Ended => WheelPhase::Ended,
-                                    _ => WheelPhase::Moved,
-                                };
-                                cx.default_global::<Wheel>().0.saw(now, phase);
+                            if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            list_took_scroll.set(false);
                             if !hitbox.should_handle_scroll(window) {
                                 return;
                             }
-                            let claimed = cx.default_global::<Wheel>().0.claims(now, e.modifiers.control);
-                            let spills = claimed
-                                && matches!(e.delta, ScrollDelta::Pixels(_))
-                                && chats.as_ref().is_some_and(|h| {
-                                    let dy = e.delta.pixel_delta(px(1.)).y;
-                                    h.wheel_scrolls(&chat_id, dy.into(), window, cx) == Some(false)
-                                })
-                                && cx.default_global::<Wheel>().0.spills();
-                            if !claimed || spills {
-                                cx.stop_propagation();
-                                actions.wheel(e, cx);
+                            let delta = e.delta.pixel_delta(px(20.));
+                            match chats.as_ref().and_then(|h| h.messages_scrollable(&chat_id, window, cx)) {
+                                Some(true) if delta.y.abs() >= delta.x.abs() => list_took_scroll.set(true),
+                                Some(_) => {
+                                    actions.wheel(e, cx);
+                                    cx.stop_propagation();
+                                }
+                                None => {}
                             }
                         });
                     },
@@ -979,7 +957,7 @@ fn error_column(
                 .child(if shell {
                     "Couldn’t start the shell"
                 } else {
-                    "Couldn’t start Claude"
+                    "Couldn’t start the AI session"
                 }),
         )
         .when_some(error.filter(|e| !e.is_empty()), |d, e| {

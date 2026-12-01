@@ -46,9 +46,39 @@ pub fn quiet() -> bool {
     std::env::var_os("NODUS_AUTOMATION").is_some_and(|v| !v.is_empty())
 }
 
+/// Keep the desktop launcher, main window, and capture panel grouped together.
+pub(crate) fn app_window_options() -> WindowOptions {
+    WindowOptions {
+        app_id: Some(nodus_platform::app::APP_ID.into()),
+        #[cfg(target_os = "linux")]
+        icon: Some(Arc::clone(&LINUX_ICON)),
+        ..WindowOptions::default()
+    }
+}
+
+// X11 needs straight-alpha RGBA pixels, including when launched directly from Cargo.
+#[cfg(target_os = "linux")]
+static LINUX_ICON: std::sync::LazyLock<Arc<image::RgbaImage>> = std::sync::LazyLock::new(|| {
+    use resvg::{tiny_skia, usvg};
+    const SIZE: u32 = 192;
+    let tree = usvg::Tree::from_data(include_bytes!("../../../../build/icon.svg"), &usvg::Options::default())
+        .expect("valid Nodus app icon");
+    let mut raster = tiny_skia::Pixmap::new(SIZE, SIZE).expect("valid app icon dimensions");
+    let scale = SIZE as f32 / tree.size().width();
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut raster.as_mut(),
+    );
+    Arc::new(image::RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let pixel = raster.pixels()[(y * SIZE + x) as usize].demultiply();
+        image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
+    }))
+});
+
 /// `createWindow`: 1440×920 centred, at least 960×620, titled Nodus, with
 /// its own title bar under the traffic lights at (18, 18) (PLAT-014…PLAT-017).
-pub fn open_main_window(cx: &mut App) -> Option<WindowHandle<gpui::base::Root>> {
+pub fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<gpui::base::Root>> {
     let nodus = cx.global::<Core>().0.clone();
     let quiet = quiet();
     let options = WindowOptions {
@@ -63,34 +93,32 @@ pub fn open_main_window(cx: &mut App) -> Option<WindowHandle<gpui::base::Root>> 
             traffic_light_position: cfg!(target_os = "macos").then(|| point(px(18.), px(18.))),
         }),
         app_owns_titlebar_drag: true,
+        window_decorations: cfg!(target_os = "linux").then_some(gpui::WindowDecorations::Server),
         window_min_size: Some(size(px(960.), px(620.))),
         focus: !quiet,
         show: true,
         window_background: WindowBackgroundAppearance::Opaque,
         // Inactive windows keep drawing at the display's rate, as Chromium does.
         inactive_frame_interval: None,
-        app_id: Some("dev.saleem.nodus".into()),
-        ..WindowOptions::default()
+        ..app_window_options()
     };
     let flags = cx.try_global::<Flags>().map(|f| Arc::clone(&f.0));
     let mut shell = None;
-    let handle = cx
-        .open_window(options, |window, cx| {
-            let view = cx.new(|cx| Shell::new(nodus.clone(), window, cx));
-            shell = Some(view.clone());
-            cx.new(|cx| {
-                // Notifications only show while the app is in the background (HOST-205).
-                if let Some(flags) = flags.clone() {
+    let handle = cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| Shell::new(nodus.clone(), window, cx));
+        shell = Some(view.clone());
+        cx.new(|cx| {
+            // Notifications only show while the app is in the background (HOST-205).
+            if let Some(flags) = flags.clone() {
+                flags.set_focused(window.is_window_active());
+                cx.observe_window_activation(window, move |_, window, _| {
                     flags.set_focused(window.is_window_active());
-                    cx.observe_window_activation(window, move |_, window, _| {
-                        flags.set_focused(window.is_window_active());
-                    })
-                    .detach();
-                }
-                gpui::base::Root::new(view, window, cx)
-            })
+                })
+                .detach();
+            }
+            gpui::base::Root::new(view, window, cx)
         })
-        .ok()?;
+    })?;
     if let Some(flags) = cx.try_global::<Flags>() {
         flags.0.set_open(true);
     }
@@ -121,7 +149,7 @@ pub fn open_main_window(cx: &mut App) -> Option<WindowHandle<gpui::base::Root>> 
         handle: Some(handle),
         shell,
     });
-    Some(handle)
+    Ok(handle)
 }
 
 /// View › Actual Size, Zoom In and Zoom Out (PLAT-057): the level goes to
@@ -152,7 +180,9 @@ pub fn show_window(cx: &mut App) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
         None => {
-            open_main_window(cx);
+            if let Err(err) = open_main_window(cx) {
+                tracing::error!("Could not open the Nodus window: {err:#}");
+            }
         }
     }
 }

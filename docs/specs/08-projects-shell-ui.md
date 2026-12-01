@@ -289,7 +289,7 @@ CSS keyword easings used in this domain: `ease` = `cubic-bezier(0.25, 0.1, 0.25,
 - **UI-051 Stale board loads.** A board load whose project is no longer the open route when it returns is discarded.
 - **UI-052 Archived terminal closes.** If a loaded board has the session whose terminal modal is open as archived, the terminal modal closes.
 - **UI-053 Patch cards: guards.** Patching cards with no board open or with an empty patch list does nothing.
-- **UI-054 Patch cards: empty sessions leave.** A card archived by a patch that was not archived before, is not a terminal card and whose session is empty (no first prompt and no last reply) is removed from the board instead of archived; notes stuck to it fall off (UI-060), it leaves the selection and its terminal instance is disposed.
+- **UI-054 Patch cards.** Archiving a session keeps its card, transcript and attached notes available for restoration.
 - **UI-055 Patch cards: merge.** Each other patched card takes the patch's fields; a patch `sectionId` of `null` removes the card's section, `undefined` leaves it unchanged.
 - **UI-056 Patch cards: archiving.** A patch with `archived` true sets the card's status to `done`; when the card was not archived before it also sets `archivedAt` to now; any card archived after the patch loses its section and its expanded state.
 - **UI-057 Patch cards: persist.** All patches (including those of removed empty sessions) are saved to the core in one call after the local update.
@@ -1201,7 +1201,7 @@ Risks:
 - [x] UI-051 Stale board loads
 - [x] UI-052 Archived terminal closes
 - [x] UI-053 Patch cards: guards
-- [x] UI-054 Patch cards: empty sessions leave
+- [x] UI-054 Archiving keeps the session card
 - [x] UI-055 Patch cards: merge
 - [x] UI-056 Patch cards: archiving
 - [x] UI-057 Patch cards: persist

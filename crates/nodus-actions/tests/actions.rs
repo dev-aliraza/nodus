@@ -232,6 +232,52 @@ mod stand_in {
     }
 
     #[tokio::test]
+    async fn drafts_with_codex_without_a_claude_cli() {
+        use nodus_domain::{SessionChoice, SessionProvider};
+        let dir = TempDir::new().unwrap();
+        let cli = dir.path().join("codex");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > args
+/bin/cat > input
+echo '{"name":"Check","icon":"test-tube","prompt":"Run tests.","when":"every day"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = nodus_platform::Env::given([("PATH".into(), dir.path().display().to_string())].into(), None);
+        let choice = SessionChoice {
+            provider: SessionProvider::Codex,
+            permission: Some(nodus_domain::SessionPermission::Ask),
+            model: Some("fixture-model".into()),
+            effort: Some("high".into()),
+        };
+        let draft =
+            nodus_actions::draft_action_with_choice(&LocalRunner, &env, dir.path(), "test daily", false, &choice)
+                .await
+                .unwrap();
+        assert_eq!(
+            (draft.prompt.as_str(), draft.when.as_str()),
+            ("Run tests.", "every day")
+        );
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        for flags in [
+            "--sandbox\nread-only",
+            "--output-schema",
+            "--model\nfixture-model",
+            "-c\nmodel_reasoning_effort=\"high\"",
+        ] {
+            assert!(args.contains(flags), "{args}");
+        }
+        assert!(
+            std::fs::read_to_string(dir.path().join("input"))
+                .unwrap()
+                .contains("test daily")
+        );
+    }
+
+    #[tokio::test]
     async fn drafts_with_sonnet_reading_the_repository() {
         let dir = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();

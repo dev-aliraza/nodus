@@ -273,6 +273,7 @@ impl Maker<'_> {
                     from_view: None,
                     model: None,
                     effort: None,
+                    permission: None,
                     fork: None,
                 };
                 let session_id = self

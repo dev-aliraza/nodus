@@ -60,6 +60,12 @@ pub fn normalize_action(raw: &Value, existing: Option<&ProjectAction>, now: f64)
     let global = (field("global") == Some(&Value::Bool(true))).then_some(true);
     // ACT-012: the fields are written in this order, and nothing else is kept.
     Ok(ProjectAction {
+        ai: field("ai")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| ActionError::InvalidChoice)?
+            .or_else(|| existing.and_then(|a| a.ai.clone())),
         id,
         name,
         // ACT-008

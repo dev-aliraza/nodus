@@ -83,6 +83,7 @@ pub fn sync(board: &mut BoardState, project: &Project, now: f64, at: Option<(&st
                 y: spot.y,
                 handled: now,
                 last: None,
+                previous: Vec::new(),
                 created_at: now,
                 extra: Map::new(),
             },
@@ -167,7 +168,7 @@ impl Board {
             if let Some(due) = run.due {
                 tile.handled = tile.handled.max(due);
             }
-            tile.last = Some(run);
+            tile.start_run(run);
             true
         });
         if changed {
@@ -187,13 +188,16 @@ impl Board {
     }
 
     /// SCHED-036: the user looked at a tile's result.
-    pub fn see_tile(&self, project_id: &str, id: &str) {
+    pub fn see_tile_run(&self, project_id: &str, id: &str, run: Option<(String, f64)>) {
         let changed = self.store.update(|state| {
             let last = state
                 .board_mut(project_id)
                 .tiles
                 .get_mut(id)
-                .and_then(|t| t.last.as_mut())
+                .and_then(|t| match &run {
+                    Some((id, at)) => t.runs_mut().find(|r| r.session_id == *id && r.at == *at),
+                    None => t.last.as_mut(),
+                })
                 .filter(|l| l.seen.is_none() && l.done_at.is_some());
             last.map(|l| l.seen = Some(true)).is_some()
         });
@@ -255,6 +259,28 @@ mod tests {
             a["schedule"] = json!({ "days": [1, 2, 3, 4, 5], "at": "09:00" });
         }
         a
+    }
+
+    #[test]
+    fn a_legacy_tile_keeps_the_latest_five_across_reloads_and_retries() {
+        let mut tile: BoardTile = serde_json::from_value(json!({
+            "id":"a","x":0,"y":0,"createdAt":0,"handled":0,
+            "last":{"sessionId":"1","at":1,"doneAt":2,"message":"first"}
+        }))
+        .unwrap();
+        assert_eq!(tile.runs().count(), 1);
+        for at in [3, 2, 4, 5, 6] {
+            tile.start_run(serde_json::from_value(json!({"sessionId":at.to_string(),"at":at})).unwrap());
+        }
+        let second = tile.runs_mut().find(|r| r.session_id == "2").unwrap();
+        second.message = Some("late result".into());
+        second.done_at = Some(9.);
+        tile.start_run(serde_json::from_value(json!({"sessionId":"2","at":2,"due":1})).unwrap());
+        let saved: BoardTile = serde_json::from_value(serde_json::to_value(tile).unwrap()).unwrap();
+        let ids: Vec<_> = saved.runs().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(ids, ["6", "5", "4", "3", "2"]);
+        assert_eq!(saved.runs().last().unwrap().message.as_deref(), Some("late result"));
+        assert_eq!(saved.runs().last().unwrap().due, Some(1.));
     }
 
     #[test]

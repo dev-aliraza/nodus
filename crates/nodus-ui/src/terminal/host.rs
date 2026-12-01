@@ -328,7 +328,7 @@ impl TerminalHost {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.phase.phase == Phase::Loading
+        self.attached && self.phase.phase == Phase::Loading && !self.registry.is_exited(&self.session_id)
     }
 
     /// Gives the terminal keyboard focus (TERM-085): nothing while parked.
@@ -1028,7 +1028,12 @@ impl TerminalHost {
         let outcome = self
             .registry
             .with_terminal(&self.session_id, |t| {
-                t.wheel(delta, mods, false, f64::from(g.cell_h), col, row, px_x, px_y)
+                let outcome = t.wheel(delta, mods, false, f64::from(g.cell_h), col, row, px_x, px_y);
+                if self.config.card && matches!(outcome, WheelOutcome::Ignored) && t.history_size() > 0 {
+                    WheelOutcome::Consumed
+                } else {
+                    outcome
+                }
             })
             .unwrap_or(WheelOutcome::Ignored);
         match outcome {
@@ -1043,12 +1048,7 @@ impl TerminalHost {
                 cx.notify();
             }
             WheelOutcome::Consumed => cx.stop_propagation(),
-            WheelOutcome::Ignored => {
-                // A card's terminal keeps its gesture even with nothing left to scroll.
-                if self.config.card {
-                    cx.stop_propagation();
-                }
-            }
+            WheelOutcome::Ignored => {}
         }
     }
 

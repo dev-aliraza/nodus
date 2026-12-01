@@ -75,7 +75,7 @@ impl BoardCanvas {
             y: spot.y.round(),
             initial_prompt: Some(prompt.to_owned()),
             auto_mode: Some(true),
-            ..CreateSessionOptions::default()
+            ..crate::provider_picker::current(&self.state, cx).options()
         };
         let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
         let project_id = self.project_id.clone();

@@ -143,6 +143,12 @@ impl Views {
         );
         let now = self.now();
         let view = BoardView {
+            ai: self
+                .inner
+                .board
+                .read_node(project_id, self_id)
+                .as_ref()
+                .map(nodus_domain::SessionChoice::of_node),
             id: uuid::Uuid::new_v4().to_string(),
             description: if description.is_empty() {
                 title.clone()

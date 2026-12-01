@@ -47,7 +47,7 @@ pub fn ask_bar(
     let (field, sending) = match existing {
         Some(found) => found,
         None => {
-            let field = new_input("", "Tell Claude what to change…", false, window, cx);
+            let field = new_input("", "Tell AI what to change…", false, window, cx);
             let (ui2, p, v) = (ui.clone(), project.clone(), view.id.clone());
             let ui3 = ui.clone();
             let subs = vec![window.subscribe(&field, cx, move |_, e: &InputEvent, _, cx| match e {
@@ -125,8 +125,6 @@ pub fn ask_bar(
                 .font_family(fonts::UI)
                 .text_size(fu(13.))
                 .text_color(t.text_primary)
-                // `nowheel`: the field's wheel doesn't pan the board.
-                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(input(&field, px(18.0 * z), false)),
         )
         .child(card_btn(

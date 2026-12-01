@@ -25,8 +25,8 @@ mod run;
 pub mod schedule;
 
 pub use draft::{
-    DRAFT_SYSTEM_PROMPT, DRAFT_TIMEOUT, DraftError, draft_action, draft_args, draft_prompt, draft_schema_json,
-    draft_with, read_draft,
+    DRAFT_SYSTEM_PROMPT, DRAFT_TIMEOUT, DraftError, draft_action, draft_action_with_choice, draft_args, draft_prompt,
+    draft_schema_json, draft_with, read_draft,
 };
 pub use lists::{Actions, find_action, is_run};
 pub use normalize::{MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, clip, is_action_icon, normalize_action};
@@ -38,6 +38,8 @@ pub enum ActionError {
     /// ACT-005.
     #[error("An action needs a prompt")]
     NoPrompt,
+    #[error("Invalid AI provider or model settings")]
+    InvalidChoice,
     /// `Unknown project <id>` (ACT-014, ACT-015).
     #[error(transparent)]
     NotFound(#[from] nodus_store::NotFound),

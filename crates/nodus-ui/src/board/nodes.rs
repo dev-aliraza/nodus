@@ -301,9 +301,10 @@ impl BoardActions {
     }
 
     /// SCHED-036: opens a tile's last run.
-    pub fn open_tile(&self, tile_id: &str, cx: &mut App) {
+    pub fn open_tile(&self, tile_id: &str, session: &str, at: f64, cx: &mut App) {
         let id = tile_id.to_owned();
-        self.with(cx, move |c, cx| c.open_tile(&id, cx));
+        let session = session.to_owned();
+        self.with(cx, move |c, cx| c.open_tile_run(&id, &session, at, cx));
     }
 
     /// COORD-051: the coordinator's members menu, at a spot in the window.

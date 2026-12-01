@@ -930,18 +930,18 @@ fn describe(line: &AuditLine) -> String {
         ),
         // SRV-210: the pool's.
         "account.added" => format!(
-            "{} added the Claude account {}",
+            "{} added the AI account {}",
             someone(),
             detail("label").unwrap_or_default()
         ),
         "account.renamed" => format!(
-            "{} renamed the Claude account {} to {}",
+            "{} renamed the AI account {} to {}",
             someone(),
             detail("was").unwrap_or_default(),
             detail("label").unwrap_or_default()
         ),
         "account.removed" => format!(
-            "{} removed the Claude account {}",
+            "{} removed the AI account {}",
             someone(),
             detail("label").unwrap_or_default()
         ),
@@ -963,7 +963,7 @@ fn describe(line: &AuditLine) -> String {
             detail("error").unwrap_or_default()
         ),
         "account.failed" => format!(
-            "{}’s Claude account stopped working",
+            "{}’s AI account stopped working",
             detail("label").unwrap_or_else(|| "A".into())
         ),
         other => {
@@ -1066,7 +1066,7 @@ mod tests {
             ),
             (
                 line("account.added", Some("octo"), json!({ "label": "Team Max" })),
-                "@octo added the Claude account Team Max",
+                "@octo added the AI account Team Max",
             ),
             (
                 line(
@@ -1074,7 +1074,7 @@ mod tests {
                     None,
                     json!({ "label": "Team Max", "error": "billing_error" }),
                 ),
-                "Team Max’s Claude account stopped working",
+                "Team Max’s AI account stopped working",
             ),
         ];
         for (line, words) in cases {

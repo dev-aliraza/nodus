@@ -36,7 +36,7 @@ pub enum AskOrigin {
 /// The brain's system prompt, built from the view as it is now (Data & formats).
 pub fn brain_prompt(view: &BoardView) -> String {
     format!(
-        "You are the brain of a view on the user's Nodus board: a small live page right on the board, beside their Claude Code sessions. The view is \"{title}\" (id {id}). The user asked for:\n\n{description}\n\nYou build the page and keep it up to date with the mcp__nodus__* board tools. update_view sets its html, data, title, commands and refresh schedule. get_view shows it as it is now, with its commands' last output and any JavaScript errors it hit. Leave out view_id: both act on this view. If you're picking up a view that already has a page, read it with get_view before changing it.\n\n{VIEW_GUIDE}\n\nThe nodus:views skill has example pages that follow this guide: start a new page from the nearest one.\n\nNobody watches you while you work, so don't stop to chat. Work out where the data comes from by looking around the repository, the CLIs on the PATH and your MCP tools. If you need the user, for a missing API token or a choice only they can make, ask with AskUserQuestion, which shows on the view that you need them. End each turn with one short line on what you did.",
+        "You are the brain of a view on the user's Nodus board: a small live page right on the board, beside their AI sessions. The view is \"{title}\" (id {id}). The user asked for:\n\n{description}\n\nYou build the page and keep it up to date with the mcp__nodus__* board tools. update_view sets its html, data, title, commands and refresh schedule. get_view shows it as it is now, with its commands' last output and any JavaScript errors it hit. Leave out view_id: both act on this view. If you're picking up a view that already has a page, read it with get_view before changing it.\n\n{VIEW_GUIDE}\n\nThe nodus:views skill has example pages that follow this guide: start a new page from the nearest one.\n\nNobody watches you while you work, so don't stop to chat. Work out where the data comes from by looking around the repository, the CLIs on the PATH and your MCP tools. If you need the user, for a missing API token or a choice only they can make, ask with AskUserQuestion, which shows on the view that you need them. End each turn with one short line on what you did.",
         title = view.title,
         id = view.id,
         description = view.description,
@@ -69,36 +69,46 @@ impl Views {
         let project = self.project(project_id)?;
         let now = self.now();
         let session_id = uuid::Uuid::new_v4().to_string();
-        let (previous, extra_args, auto) = self.update_view(project_id, view_id, |board, id| {
-            let view = &board.views[id];
-            // VIEW-155
-            let auto = view.runs_in_auto_mode();
-            let node = BoardNode {
-                session_id: session_id.clone(),
-                kind: None,
-                x: view.x,
-                y: view.y,
-                archived: false,
-                title: Some(brain_title(&view.title)),
-                parents: None,
-                created_by_app: Some(true),
-                run_of: None,
-                expanded: None,
-                view_of: Some(id.to_owned()),
-                auto_mode: auto.then_some(true),
-                from_view: None,
-                created_at: now,
-                w: None,
-                h: None,
-                archived_at: None,
-                section_id: None,
-                extra: Map::new(),
-            };
-            let extra_args = brain_args(board, &node);
-            board.nodes.insert(session_id.clone(), node);
-            let previous = board.views[id].session_id.replace(session_id.clone());
-            Ok((previous, extra_args, auto))
-        })?;
+        let (previous, extra_args, auto, kind, model, effort, permission) =
+            self.update_view(project_id, view_id, |board, id| {
+                let view = &board.views[id];
+                // VIEW-155
+                let auto = view.runs_in_auto_mode();
+                let mut node = BoardNode {
+                    session_id: session_id.clone(),
+                    kind: None,
+                    x: view.x,
+                    y: view.y,
+                    archived: false,
+                    title: Some(brain_title(&view.title)),
+                    parents: None,
+                    created_by_app: Some(true),
+                    run_of: None,
+                    expanded: None,
+                    view_of: Some(id.to_owned()),
+                    auto_mode: auto.then_some(true),
+                    from_view: None,
+                    created_at: now,
+                    w: None,
+                    h: None,
+                    archived_at: None,
+                    section_id: None,
+                    extra: Map::new(),
+                };
+                if let Some(ai) = &view.ai {
+                    ai.apply(&mut node);
+                }
+                let permission = node.permission();
+                let (kind, model, effort) = (
+                    node.kind,
+                    node.model().map(str::to_owned),
+                    node.effort().map(str::to_owned),
+                );
+                let extra_args = brain_args(board, &node);
+                board.nodes.insert(session_id.clone(), node);
+                let previous = board.views[id].session_id.replace(session_id.clone());
+                Ok((previous, extra_args, auto, kind, model, effort, permission))
+            })?;
         let spawned = self
             .inner
             .brains
@@ -106,6 +116,10 @@ impl Views {
                 session_id: session_id.clone(),
                 project_id: project_id.to_owned(),
                 cwd: project.repo_path,
+                kind,
+                model,
+                effort,
+                permission,
                 resume: false,
                 initial_prompt: prompt,
                 permission_mode: auto.then_some(PermissionMode::Auto),
@@ -211,7 +225,7 @@ impl Views {
         let sessions = &self.inner.sessions;
         if sessions.is_live(&id) {
             if sessions.status(&id) == SessionStatus::Done {
-                self.type_into(&id, &text);
+                self.type_into(&id, &text, node.kind)?;
             } else if origin != AskOrigin::Schedule {
                 let mut state = self.lock();
                 let queued = match state.pending_asks.remove(&id) {
@@ -238,6 +252,10 @@ impl Views {
                 session_id: id,
                 project_id: project_id.to_owned(),
                 cwd: project.repo_path,
+                kind: node.kind,
+                model: node.model().map(str::to_owned),
+                permission: node.permission(),
+                effort: node.effort().map(str::to_owned),
                 resume,
                 initial_prompt: Some(text),
                 // VIEW-155
@@ -252,9 +270,24 @@ impl Views {
     /// Types a prompt at Claude's prompt as a paste, so lines don't send it
     /// early, then sends it (VIEW-095). The idle timer is cancelled but its
     /// entry kept, so the user's input still counts until the next status.
-    fn type_into(&self, session_id: &str, text: &str) {
+    fn type_into(
+        &self,
+        session_id: &str,
+        text: &str,
+        kind: Option<nodus_domain::SessionKind>,
+    ) -> Result<(), ViewError> {
         if let Some(Some(timer)) = self.lock().idle_timers.get_mut(session_id).map(Option::take) {
             timer.abort();
+        }
+        if kind == Some(nodus_domain::SessionKind::Codex) {
+            let dir = self
+                .inner
+                .board
+                .codex_directory(session_id)
+                .ok_or_else(|| ViewError::new("Invalid Codex session id"))?;
+            let input = nodus_store::codex_input::save(&dir, text).map_err(|e| ViewError::new(e.to_string()))?;
+            self.inner.brains.write(session_id, &format!("/nodus-input {input}\r"));
+            return Ok(());
         }
         self.inner.brains.write(session_id, &bracketed_paste(text));
         let brains = std::sync::Arc::clone(&self.inner.brains);
@@ -263,6 +296,7 @@ impl Views {
             tokio::time::sleep(RETURN_DELAY).await;
             brains.write(&id, "\r");
         });
+        Ok(())
     }
 
     /// A session's status changed. When a brain's turn ends it takes what was
@@ -270,14 +304,15 @@ impl Views {
     /// resumed when it's next needed, and nobody is looking at it in between
     /// (VIEW-096, VIEW-097). nodus-core calls it on every status change.
     pub fn brain_status(&self, session_id: &str, status: SessionStatus, live: bool) {
-        let is_brain = self.inner.store.read(|state| {
+        let kind = self.inner.store.read(|state| {
             let project_id = state.project_id_for_session(session_id)?;
             let node = state.board(project_id)?.nodes.get(session_id)?;
-            Some(node.view_of.as_deref().is_some_and(|v| !v.is_empty()))
+            node.view_of
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
+                .then_some(node.kind)
         });
-        if is_brain != Some(true) {
-            return;
-        }
+        let Some(kind) = kind else { return };
         let queued = {
             let mut state = self.lock();
             if let Some(Some(timer)) = state.idle_timers.remove(session_id) {
@@ -293,7 +328,9 @@ impl Views {
         if let Some(queued) = queued {
             self.spawn(async move {
                 tokio::time::sleep(QUEUED_DELAY).await;
-                views.type_into(&id, &queued);
+                if let Err(error) = views.type_into(&id, &queued, kind) {
+                    tracing::warn!(%error, session_id = %id, "Could not send queued view prompt");
+                }
             });
             return;
         }

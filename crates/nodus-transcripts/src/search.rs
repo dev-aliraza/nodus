@@ -296,12 +296,17 @@ impl SearchIndex {
                 &worktree_roots
             };
             // SESS-182
-            let mut files = vec![(transcript_path(home, folder, &target.session_id), false)];
-            files.extend(
-                list_agent_files(home, folder, &target.session_id)
-                    .into_iter()
-                    .map(|a| (a.file, true)),
-            );
+            let files = if let Some(transcript) = &target.transcript {
+                vec![(transcript.clone(), false)]
+            } else {
+                let mut files = vec![(transcript_path(home, folder, &target.session_id), false)];
+                files.extend(
+                    list_agent_files(home, folder, &target.session_id)
+                        .into_iter()
+                        .map(|a| (a.file, true)),
+                );
+                files
+            };
             // SESS-183: reading a transcript the first time takes a moment, so let other work in between.
             if files.iter().any(|(file, _)| self.stale(file)) {
                 tokio::task::yield_now().await;
@@ -457,6 +462,8 @@ pub struct SearchTarget {
     pub session_id: String,
     pub title: String,
     pub folder: Option<String>,
+    /// A board-owned Codex transcript. Claude sessions use their native files.
+    pub transcript: Option<PathBuf>,
 }
 
 /// The part of a match's text worth showing: a line around the first place

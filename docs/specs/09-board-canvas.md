@@ -283,7 +283,7 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 ### Archive, stop, restore, remove
 
 - **BOARD-110** Archiving ids takes the active non-terminal cards among them (none → nothing); if any is live and not `done` it asks first (archive-running confirm) and stops on Cancel; then every target is saved with `archived: true` and its position set to the stack top, and the moved cards are deselected.
-- **BOARD-111** The store turns an archive of a session with nothing said in it into removal from the board instead (on a server board it leaves that to the server, which reads the transcript, and the board loads again when it says so, SRV-186), sets archived cards to `done`, stamps `archivedAt`, drops them from sections and un-expands them (store, 03/10).
+- **BOARD-111** Archiving a session keeps its card in the archive stack for restoration, marks it done, stamps `archivedAt`, clears its section and folds it.
 - **BOARD-112** Stopping ids takes the live non-terminal non-run cards among them (none → nothing); asks with the stop confirm when any of them is not `done`; then kills each and waits for all.
 - **BOARD-113** `Restore to board` saves the card at a free card-sized spot to the right of the dock (dock right + 80, dock top), clear of every other card and of notes/views, with `archived: false`, and pans to show it (card-sized).
 - **BOARD-114** `Remove terminal` asks first only when the shell is live (`Remove terminal?`), then removes the card from the board.
@@ -314,8 +314,8 @@ Connections (`nodesConnectable={false}`), edge selection/focus, React Flow's del
 
 - **BOARD-131** The bar's "into" target is the single selected card when exactly one card is selected, no selected note has text, no view is selected, and that card is active and not a terminal; otherwise none.
 - **BOARD-132** The bar's context count = selected non-terminal cards + selected notes with non-blank text + selected views.
-- **BOARD-133** A `session` submission builds context from the selected non-terminal cards (title, git branch, last reply, transcript path), selected notes with text, and selected views (title, description); the session reserves 720×750 below the selected sessions (as for merge) or centred in view; it is created with the context-wrapped prompt, `parents` = those sessions (or none), `name` = the prompt's first line truncated to 64 when there is any context, `expanded: true`, `autoMode: true`; it joins the section there; the prompt is stuck to it as a yellow note; the selection is cleared when there was context; the board pans to it.
-- **BOARD-134** If that session can't start, the prompt is saved as a free yellow note at the reserved position, the board pans to it (note-sized) and toasts `Couldn't start a session, so your prompt is on a note: <message>`.
+- **BOARD-133** A `session` submission builds context from the selected non-terminal cards (title, git branch, last reply, transcript path), selected notes with text, and selected views (title, description); the session reserves 720×750 below the selected sessions (as for merge) or centred in view; it is created with the context-wrapped prompt, `parents` = those sessions (or none), `name` = the prompt's first line truncated to 64 when there is any context, `expanded: true`, `autoMode: true`; it joins the section there; the selection is cleared when there was context; the board pans to it.
+- **BOARD-134** If that session can't start, the prompt stays in the bar for retry and the board toasts `Couldn't start a session: <message>`.
 - **BOARD-135** An `into` submission: if the card is gone or archived toast `That session is no longer on the board.` (false); if it is waiting toast `“<title>” is waiting for your answer. Answer it, then send this.` and open it (false); else send the text; on failure toast `Couldn't send it: <message>` (false); on success pan to the card (true).
 - **BOARD-136** A `view` submission creates a view from the text in the middle of the view (true); failure toasts `Couldn't create the view: <message>` (false).
 - **BOARD-137** A `note` submission saves a note with the submitted colour at the nearest free 216×216 spot to the middle of the view and pans to it (true).
@@ -502,7 +502,7 @@ Toast strings (verbatim; `<m>` = the error's message, or `String(err)` for non-E
 - `Couldn't open its session: <m>`
 - `Couldn't refresh it: <m>`
 - `“<view title>” tried to start a session. Ask its brain if you want it to be able to.`
-- `Couldn't start a session, so your prompt is on a note: <m>`
+- `Couldn't start a session: <m>`
 - `That session is no longer on the board.`
 - `“<card title>” is waiting for your answer. Answer it, then send this.`
 - `Couldn't send it: <m>`
@@ -899,7 +899,7 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-108 Merging ("New session from context") starts the new session below its sources (average x of the sources, 96 below…
 - [x] BOARD-109 Starting a merge takes the non-terminal cards among the ids (in id order, with their titles); none → nothing; it…
 - [x] BOARD-110 Archiving ids takes the active non-terminal cards among them (none → nothing); if any is live and not `done` it asks…
-- [x] BOARD-111 The store turns an archive of a session with nothing said in it into removal from the board instead, sets archived…
+- [x] BOARD-111 Archiving keeps the session in the archive stack.
 - [x] BOARD-112 Stopping ids takes the live non-terminal non-run cards among them (none → nothing); asks with the stop confirm when…
 - [x] BOARD-113 `Restore to board` saves the card at a free card-sized spot to the right of the dock (dock right + 80, dock top)…
 - [x] BOARD-114 `Remove terminal` asks first only when the shell is live (`Remove terminal?`), then removes the card from the board.
@@ -922,7 +922,7 @@ New Rust tests to add in `nodus-board` (pure functions, ported from layout.ts/se
 - [x] BOARD-131 The bar's "into" target is the single selected card when exactly one card is selected, no selected note has text, no…
 - [x] BOARD-132 The bar's context count = selected non-terminal cards + selected notes with non-blank text + selected views.
 - [x] BOARD-133 A `session` submission builds context from the selected non-terminal cards (title, git branch, last reply…
-- [x] BOARD-134 If that session can't start, the prompt is saved as a free yellow note at the reserved position, the board pans to…
+- [x] BOARD-134 If the session fails to start, keep the draft in the bar for retry
 - [x] BOARD-135 An `into` submission: if the card is gone or archived toast `That session is no longer on the board.` (false); if it…
 - [x] BOARD-136 A `view` submission creates a view from the text in the middle of the view (true); failure toasts…
 - [x] BOARD-137 A `note` submission saves a note with the submitted colour at the nearest free 216×216 spot to the middle of the…

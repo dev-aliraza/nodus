@@ -21,11 +21,22 @@ impl GoalsApi<'_> {
     /// sessionId? }`. Starts its session (or resumes the one given) on the
     /// first check-in.
     pub async fn create(&self, project_id: &str, raw: &Value) -> CommandResult<BoardGoal> {
+        let choice = raw
+            .get("ai")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .on("goals:create")?
+            .unwrap_or_else(|| self.nodus.inner.store.read(|s| s.settings.session_choice()));
         if let Some(route) = self.nodus.route_project(project_id) {
-            let (project_id, goal) = (project_id.to_owned(), raw.clone());
+            let (project_id, mut goal) = (project_id.to_owned(), raw.clone());
+            if let Some(fields) = goal.as_object_mut() {
+                fields.insert("ai".into(), serde_json::json!(choice));
+            }
             return route.call(Request::GoalsCreate { project_id, goal }).await;
         }
         let new = NewGoal {
+            ai: Some(choice),
             mission: raw
                 .get("mission")
                 .and_then(Value::as_str)

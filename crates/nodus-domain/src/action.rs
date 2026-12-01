@@ -50,6 +50,8 @@ impl ActionIcon {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<crate::SessionChoice>,
     pub id: String,
     pub name: String,
     /// One of [`ActionIcon`]'s names. Kept as written, as the TypeScript does.

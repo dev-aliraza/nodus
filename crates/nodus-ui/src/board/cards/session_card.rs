@@ -402,7 +402,7 @@ pub fn heading(
                 .flex_none()
                 .flex()
                 .mt(top(3.))
-                .tooltip(native_tooltip("Claude process running".into()))
+                .tooltip(native_tooltip("AI process running".into()))
                 .child(card_icon(CardIcon::SquareTerminal, z.f(13.), 2.0, t.text_tertiary))
                 .into_any_element(),
         );
@@ -418,9 +418,9 @@ fn account_pill(z: Z, t: &Tokens, card: &SessionCard, id: &str, short: bool) -> 
     let (note, waiting) = present::account_note(card)?;
     let color = if waiting { t.status_waiting } else { t.accent };
     let tip = if waiting {
-        format!("{note}. Every Claude account on the server is at its limit; it carries on by itself once one is free.")
+        format!("{note}. The session resumes when a server AI account has capacity.")
     } else {
-        "Its turn hit its Claude account’s limit, so it carried on on another.".to_owned()
+        "The session reached its AI account limit and continued with another account.".to_owned()
     };
     let note = if waiting && short {
         "Waiting for an account".to_owned()
@@ -621,7 +621,11 @@ fn compact(
     let still = crate::parity::frozen(cx) || cx.reduce_motion();
     // MOTION-030: while Claude works, a light passes through what it said
     // last, on the ambient clock.
-    let thinking = card.status == SessionStatus::Working && !shell && !card.node.archived && !still;
+    let thinking = card.status == SessionStatus::Working
+        && !shell
+        && !card.node.archived
+        && !still
+        && pv.kind != PreviewKind::Prompt;
     let shimmer = thinking.then(|| anim::cycle(window, cx, anim::key(&id, "shimmer"), Duration::from_millis(1800)));
     // MOTION-014: a new preview rises in as the old one fades up and out.
     let (before, swap) = if still || card.node.archived {
@@ -629,10 +633,25 @@ fn compact(
     } else {
         preview_swap(&id, &pv, window, cx)
     };
-    let mut current = text(pv);
-    if let Some(phase) = shimmer {
-        current = current.shimmer(f64::from(phase), t.text_primary);
-    }
+    let current = if pv.kind == PreviewKind::Prompt {
+        div()
+            .italic()
+            .text_size(z.px(12.))
+            .line_height(z.px(17.4))
+            .text_color(t.text_secondary)
+            .line_clamp(lines)
+            .child(gpui::base::SelectableText::new(
+                anim::key(&id, "prompt-preview"),
+                pv.text,
+            ))
+            .into_any_element()
+    } else {
+        let mut paragraph = text(pv);
+        if let Some(phase) = shimmer {
+            paragraph = paragraph.shimmer(f64::from(phase), t.text_primary);
+        }
+        paragraph.into_any_element()
+    };
     let rise = motion::ease_out(swap);
     let preview_el = div()
         .flex_none()

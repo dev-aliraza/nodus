@@ -25,9 +25,11 @@ flowchart LR
 
 ## Sessions
 
-Sessions are ordinary Claude Code sessions. New cards run `claude --session-id <uuid>`, and resuming runs `claude --resume <id>`, so you can continue the same session from any terminal later. Your own settings, hooks and MCP servers still apply.
+Choose Claude Code or OpenAI Codex in **Settings → Board**, the prompt bar or a creation dialog on a local board. New sessions, views, automations, goals and coordinators start with the last selected provider and its remembered model and effort. Each card remembers its provider. Goal check-ins use their existing session, and sessions started by a coordinator inherit its choices. Claude cards are ordinary Claude Code sessions. New cards run `claude --session-id <uuid>`, and resuming runs `claude --resume <id>`, so you can continue the same session from any terminal later. Your own settings, hooks and MCP servers still apply.
 
-Type **/** in a session's chat for the commands and skills Claude Code offers there: its own, the project's and yours in `.claude`, your enabled plugins', and the skills Claude Code lists for the session. Keep typing to narrow the list, use ↑ and ↓ to choose, Return to run one, and Tab to put it in the field so you can add what it takes.
+A Codex card runs a small adapter inside the host’s terminal. It sends each turn to `codex exec --json` and resumes the thread ID reported by the CLI. Prompts go to the CLI over stdin. Nodus saves the thread ID and the board’s display transcript in `<userData>/codex/<card-id>/`. The picker reads the model catalog from the local Codex cache or the installed CLI. Model and reasoning effort selections apply to the next turn. The CLI manages authentication, sandboxing and its own thread history. The adapter reports turn starts and stops to the same session host that drives card status and queued messages.
+
+Type **/** in a Claude session's chat for the commands and skills Claude Code offers there: its own, the project's and yours in `.claude`, your enabled plugins', and the skills Claude Code lists for the session. Keep typing to narrow the list, use ↑ and ↓ to choose, Return to run one, and Tab to put it in the field so you can add what it takes.
 
 ## Sessions keep running after you quit
 
@@ -111,7 +113,7 @@ The server lives in the session host, next to the hook server, and passes each r
 
 ## The prompt bar
 
-The prompt bar floats at the bottom of the board, with the mic beside it. Type what you want and press Return: a Claude session starts on it in auto mode, where Claude Code approves routine steps by itself and blocks risky ones, and it stays in auto mode when it resumes. Its card lands expanded in a free spot in view, so you can watch it work there, with your words stuck on it. If the session can't start, your words are left on the board as a note. Shift+Return starts a new line, and **/** on the board jumps into the bar.
+Type a prompt in the bar at the bottom of the board and press Return. Your selected AI provider receives the prompt as the session’s first message. The card opens expanded in a free spot on the board. Claude sessions start in auto mode and keep it when resumed. If it can’t start, the prompt stays in the bar so you can edit it or try again. Shift+Return starts a new line, and **/** on the board focuses the bar.
 
 Type **/** to make something else: `/view` puts up a view and `/note` a note. The command becomes a token at the start of the bar, and the bar then makes that. A note's token has a swatch for its colour. Backspace in an empty bar, or the token's ×, goes back to a session.
 
@@ -137,7 +139,7 @@ Double-tap ⇧ in any app and a panel floats up over it, on the screen the point
 
 When you press Return, Claude works out what it is and where it goes, and the panel shows it working for the few seconds that takes. Nothing goes to Claude while you type. It decides on what you typed, your projects and their recent sessions, and the app in front. It's a short `claude -p` call to Haiku, with no tools. To decide yourself, press Tab (⇧Tab to go back) to move to the next kind, or click the header for a menu where you can pick the kind and the project, or for Into, the session. Then Claude isn't asked at all. What you pick sticks until you clear the text. Each capture Claude decides on is a small Claude request, so it counts toward your usage.
 
-What you send lands the way the prompt bar's does. A session starts in auto mode, as an expanded card in a free spot near where you last left the board, with your words stuck on it. A note or a view takes a free spot there. A session that's waiting on you isn't sent anything, since that would answer its question. Once sent, the panel shows what it made for a moment and goes; click it to open it on the board. The next time it opens, your last captures sit under it with their live status.
+When you send from the capture panel, a session starts in auto mode, as an expanded card in a free spot near where you last left the board, with your words stuck on it. A note or a view takes a free spot there. A session that's waiting on you isn't sent anything, since that would answer its question. Once sent, the panel shows what it made for a moment and goes; click it to open it on the board. The next time it opens, your last captures sit under it with their live status.
 
 What comes along:
 
@@ -160,15 +162,15 @@ When sessions message each other (with Claude Code's SendMessage, for example wh
 
 ## New session from context
 
-For each selected session the app runs `claude -p --resume <id> --fork-session --no-session-persistence`, at most three at a time. The fork writes a handoff summary and is then thrown away, so the original session is never touched. You review and edit the combined summaries, and they become the new session's first prompt.
+Each selected card uses its own provider to write a handoff summary. Claude Code summarizes a temporary fork of its session. Codex reads the card’s saved conversation in a read-only, ephemeral Codex session. Nodus gathers up to three summaries at a time, and each request counts toward the corresponding provider’s usage.
 
-This makes one Claude request per selected session, so it counts toward your Claude usage like any other prompt.
+You can review and edit the combined handoff before starting the new session. When the contributing cards share a provider, the new session uses it too. With both Claude and Codex in the handoff, the new session starts with your default provider. You can change its provider, model and effort during review.
 
 ## Actions
 
-A project's buttons live in a rail on the board's right edge. It hides like the project rail on the left: point at the window's right edge to slide it in. A project starts with none. The **+** button asks what a new one should do, with a few examples to start from. Claude (`claude -p`, Sonnet, able to read the repo but not change it) drafts a name, an icon and the prompt each press runs, and you review and edit them before saving. Right-click a button to run, edit or delete it.
+A project's buttons live in a rail on the board's right edge. It hides like the project rail on the left: point at the window's right edge to slide it in. A project starts with none. The **+** button asks what a new one should do, with a few examples to start from. The selected provider drafts a name, icon and prompt with read-only access to the repository. Review the draft and its provider, model and effort before saving. Manual and scheduled runs use the saved choices. Right-click a button to run, edit or delete it.
 
-Turn on **Use in every project** to make a button global: it shows in every project's rail, below that project's own buttons, with a globe on its tile. Claude then writes its prompt to work in any repository, finding commands at run time rather than assuming this one's. Turning the switch off moves the button into the project you're in. A project's buttons are stored with it in `state.json`, global ones at the top level of the same file, and never in the repo.
+Turn on **Use in every project** to make a button global: it shows in every project's rail, below that project's own buttons, with a globe on its tile. The provider then writes its prompt to work in any repository, finding commands at run time rather than assuming this one's. Turning the switch off moves the button into the project you're in. A project's buttons are stored with it in `state.json`, global ones at the top level of the same file, and never in the repo.
 
 Pressing a button starts a session on the action's prompt. It isn't drawn on the board. Its button turns orange, and while the rail is out the session fans out beside it with what it's doing, so you can click to open it. While the rail is hidden, a sliver on the right edge shows a run is going, and turns red when one needs you. The run gets:
 
@@ -341,11 +343,11 @@ docs/specs/           every behavior, one file per domain, with the IDs the code
 scripts/prepush.sh    checks new commits for secrets and personal paths before a push
 ```
 
-Built with Rust, [GPUI](https://www.gpui.rs) and [gpui-component](https://github.com/longbridge/gpui-component), [alacritty_terminal](https://github.com/alacritty/alacritty), [wry](https://github.com/tauri-apps/wry) (views' pages in WKWebView or WebView2), [tokio](https://tokio.rs) and [hyper](https://hyper.rs).
+Built with Rust, [GPUI](https://www.gpui.rs) and [gpui-component](https://github.com/longbridge/gpui-component), [alacritty_terminal](https://github.com/alacritty/alacritty), [wry](https://github.com/tauri-apps/wry) (views' pages in WKWebView, WebView2 or WebKitGTK), [tokio](https://tokio.rs) and [hyper](https://hyper.rs).
 
 ## Development
 
-You need macOS 13 or later, or Windows 10 or later, and [Rust](https://rustup.rs). rustup installs the version `rust-toolchain.toml` pins the first time you build. A Mac also needs Xcode's command line tools, and Windows needs Visual Studio's C++ build tools.
+You need macOS 13 or later, Windows 10 or later, or a [Linux desktop](../README.md#linux-desktop), and [Rust](https://rustup.rs). rustup installs the version `rust-toolchain.toml` pins the first time you build. A Mac also needs Xcode's command line tools, and Windows needs Visual Studio's C++ build tools.
 
 ```sh
 cargo run -p nodus      # build and run the app
@@ -354,7 +356,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
-On Linux only the core builds, which is every crate but the app's UI and binary: `cargo test --workspace --exclude nodus-ui --exclude nodus`. CI lints and tests it on Ubuntu.
+On Linux the desktop app uses X11 or XWayland. Install the [desktop build dependencies](../README.md#linux-desktop) to build the full workspace. For a headless server checkout, `cargo test --workspace --exclude nodus-ui --exclude nodus` exercises the core without GTK or a display. The desktop and server default to `$XDG_CONFIG_HOME/Nodus` or `~/.config/Nodus`. Set `NODUS_USER_DATA` to a separate directory for one process to run both at once.
 
 Before pushing, `sh scripts/prepush.sh` runs gitleaks on the new commits and refuses added lines with personal paths.
 

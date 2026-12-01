@@ -75,7 +75,7 @@ impl BoardCanvas {
         self.board.as_ref().map_or(&[], |b| b.cards.as_slice())
     }
 
-    fn card(&self, id: &str) -> Option<&SessionCard> {
+    pub(super) fn card(&self, id: &str) -> Option<&SessionCard> {
         self.cards().iter().find(|c| c.node.session_id == id)
     }
 
@@ -317,12 +317,34 @@ impl BoardCanvas {
     /// Starts a session at `pos` (BOARD-101) and opens it: in the window on
     /// its own, or `beside` the cards on show (SPLIT-005).
     fn start_session(&mut self, pos: Point, kind: SessionKind, beside: bool, cx: &mut Context<'_, Self>) {
+        if kind == SessionKind::Terminal {
+            self.launch_session(pos, kind, beside, cx);
+        } else {
+            self.new_session = Some((pos, beside));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_session(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some((pos, beside)) = self.new_session.take() {
+            let choice = crate::provider_picker::current(&self.state, cx);
+            self.launch_session(pos, choice.provider.kind(), beside, cx);
+            cx.notify();
+        }
+    }
+
+    fn launch_session(&mut self, pos: Point, kind: SessionKind, beside: bool, cx: &mut Context<'_, Self>) {
+        let base = if kind == SessionKind::Terminal {
+            CreateSessionOptions::default()
+        } else {
+            crate::provider_picker::current(&self.state, cx).options()
+        };
         let opts = CreateSessionOptions {
             x: pos.x,
             y: pos.y,
             kind: Some(kind),
             auto_mode: Some(true),
-            ..CreateSessionOptions::default()
+            ..base
         };
         let nodus = self.nodus(cx);
         let rt = crate::board::core_rt(cx);
@@ -446,14 +468,14 @@ impl BoardCanvas {
             (
                 "Archive a running session?".to_owned(),
                 format!(
-                    "“{}” is still {doing}. The Claude process will be stopped.",
+                    "“{}” is still {doing}. The AI process will be stopped.",
                     card_title(card)
                 ),
             )
         } else {
             (
                 format!("Archive {} running sessions?", running.len()),
-                "Some of these sessions are still working. Their Claude processes will be stopped.".to_owned(),
+                "Some of these sessions are still working. Their AI processes will be stopped.".to_owned(),
             )
         };
         self.confirm(title, message, "Stop & Archive", true, cx)
@@ -1126,6 +1148,7 @@ impl BoardCanvas {
         cx: &mut Context<'_, Self>,
     ) -> gpui::Task<Result<(), nodus_core::CommandError>> {
         let opts = nodus_domain::CreateViewOptions {
+            ai: Some(crate::provider_picker::current(&self.state, cx)),
             description,
             x: js::round(spot.x),
             y: js::round(spot.y),
@@ -1182,14 +1205,14 @@ impl BoardCanvas {
             (
                 "Delete view?".to_owned(),
                 format!(
-                    "“{}” and its page go, and the Claude session that keeps it up to date stops. Its transcript stays on disk.",
+                    "“{}” and its page go, and the AI session that keeps it up to date stops. Its transcript stays on disk.",
                     targets[0].title
                 ),
             )
         } else {
             (
                 format!("Delete {} views?", targets.len()),
-                "Their pages go, and the Claude sessions that keep them up to date stop. Their transcripts stay on disk."
+                "Their pages go, and the AI sessions that keep them up to date stop. Their transcripts stay on disk."
                     .to_owned(),
             )
         };

@@ -243,9 +243,14 @@ pub fn register_actions(nodus: &Nodus, cx: &mut App) {
     let s = send(MenuCommand::ToggleFocus);
     cx.on_action(move |_: &ToggleFocusMode, cx| s(cx));
 
-    cx.on_action(|_: &About, _| {
-        #[cfg(target_os = "macos")]
-        crate::mac::show_about_panel();
+    #[cfg(target_os = "macos")]
+    cx.on_action(|_: &About, _| crate::mac::show_about_panel());
+    #[cfg(not(target_os = "macos"))]
+    cx.on_action(|_: &About, cx| {
+        with_main(cx, |window, cx| {
+            let version = format!("Version {}", nodus_core::VERSION);
+            drop(window.prompt(gpui::PromptLevel::Info, "About Nodus", Some(&version), &["OK"], cx));
+        });
     });
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -265,11 +270,11 @@ pub fn register_actions(nodus: &Nodus, cx: &mut App) {
     // RPT-001: the report dialog, over the main window.
     let s = send(MenuCommand::ReportProblem);
     cx.on_action(move |_: &ReportProblem, cx| s(cx));
-    cx.on_action(|_: &ToggleFullScreen, cx| with_main(cx, |w| w.toggle_fullscreen()));
-    cx.on_action(|_: &Minimize, cx| with_main(cx, |w| w.minimize_window()));
-    cx.on_action(|_: &Zoom, cx| with_main(cx, |w| w.zoom_window()));
+    cx.on_action(|_: &ToggleFullScreen, cx| with_main(cx, |w, _| w.toggle_fullscreen()));
+    cx.on_action(|_: &Minimize, cx| with_main(cx, |w, _| w.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| with_main(cx, |w, _| w.zoom_window()));
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
-    cx.on_action(|_: &Reload, cx| crate::shell::window::reload(cx));
+    cx.on_action(|_: &Reload, cx| cx.defer(crate::shell::window::reload));
     // PLAT-057: page zoom scales the whole UI (plan: Decisions for the user).
     cx.on_action(|_: &ActualSize, cx| crate::shell::window::zoom(None, cx));
     cx.on_action(|_: &ZoomIn, cx| crate::shell::window::zoom(Some(nodus_core::zoom::STEP), cx));
@@ -342,9 +347,12 @@ fn focused_field_has_selection(window: &gpui::Window, cx: &App) -> bool {
     })
 }
 
-fn with_main(cx: &mut App, f: impl FnOnce(&mut gpui::Window)) {
+/// Menu clicks and shortcuts dispatch while their window is already borrowed.
+fn with_main(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App) + 'static) {
     if let Some(handle) = crate::shell::window::main_window(cx) {
-        let _ = handle.update(cx, |_, window, _| f(window));
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| f(window, cx));
+        });
     }
 }
 

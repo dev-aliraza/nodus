@@ -187,6 +187,7 @@ pub struct BoardCanvas {
     pub(crate) edges: Vec<Edge>,
 
     pub(crate) viewport: Viewport,
+    pub(crate) wheel_gesture: super::cards::present::WheelArbiter,
     pub(crate) anim: Option<ViewportAnim>,
     /// The canvas element, in window coordinates.
     pub(crate) bounds: Bounds<Pixels>,
@@ -237,6 +238,7 @@ pub struct BoardCanvas {
     /// The merge dialog's sources and the focus a search gave it (spec 11).
     pub merge: Option<Vec<super::bar::MergeSource>>,
     pub merge_focus: Option<String>,
+    pub(crate) merge_choice: Option<nodus_domain::SessionChoice>,
     /// ⌘K search is up, and its query, kept between openings (spec 11).
     pub search_open: bool,
     pub search_query: String,
@@ -245,6 +247,8 @@ pub struct BoardCanvas {
     pub view_dialog: Option<Option<Point>>,
     /// GOAL-010: the New goal dialog, while it's up.
     pub goal_dialog: Option<super::goals::GoalAsk>,
+    /// Where to launch the new session and whether to open it in a split.
+    pub(crate) new_session: Option<(Point, bool)>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
 
@@ -326,6 +330,7 @@ impl BoardCanvas {
             board: None,
             nodes: Vec::new(),
             edges: Vec::new(),
+            wheel_gesture: Default::default(),
             viewport: viewport::initial(None),
             anim: None,
             bounds: Bounds::default(),
@@ -360,11 +365,13 @@ impl BoardCanvas {
             moving_section: false,
             moving_archive: false,
             merge: None,
+            merge_choice: None,
             merge_focus: None,
             search_open: false,
             search_query: String::new(),
             view_dialog: None,
             goal_dialog: None,
+            new_session: None,
             coordinator_dialog: false,
             flash: None,
             flash_timer: None,
@@ -744,6 +751,27 @@ impl BoardCanvas {
         cx.notify();
     }
 
+    /// Retarget coarse wheel steps even when several arrive between display frames.
+    pub(crate) fn animate_wheel(&mut self, to: Viewport, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        let from = self
+            .anim
+            .as_ref()
+            .filter(|a| a.flight.wheel_target().is_some())
+            .map_or(self.viewport, |a| {
+                a.flight
+                    .at(now.duration_since(a.start).as_secs_f64() / a.duration.as_secs_f64())
+            });
+        self.stop_following(cx);
+        self.anim = Some(ViewportAnim {
+            flight: VpFlight::wheel(from, to),
+            start: now,
+            duration: Duration::from_millis(90),
+        });
+        self.move_started(cx);
+        cx.notify();
+    }
+
     /// LOUPE-007: zooms to `zoom` about the canvas point (`px`, `py`), which
     /// stays where it is the whole way.
     pub(crate) fn fly_about(&mut self, px: f64, py: f64, zoom: f64, duration_ms: u64, cx: &mut Context<'_, Self>) {
@@ -1100,6 +1128,7 @@ impl BoardCanvas {
             || self.merge.is_some()
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
+            || self.new_session.is_some()
             || self.coordinator_dialog
             || self.search_open
             // ACT-053: the actions rail's dialog, menu or delete confirmation.

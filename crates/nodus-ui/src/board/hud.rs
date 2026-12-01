@@ -64,6 +64,22 @@ fn control(
 }
 
 impl BoardCanvas {
+    /// On Linux a backdrop filter opens a full-window GPU layer. Use the
+    /// control's tint during movement and restore the blur when it settles.
+    pub(crate) fn control_surface<E: Styled>(&self, el: E, tint: gpui::Rgba, blur: f32, saturation: f32) -> E {
+        if cfg!(target_os = "linux")
+            && (self.moving
+                || matches!(
+                    self.gesture,
+                    super::canvas::Gesture::Drag(_) | super::canvas::Gesture::FrameResize { .. }
+                ))
+        {
+            el.bg(tint)
+        } else {
+            frosted(el, tint, blur, saturation)
+        }
+    }
+
     /// The zoom pill, 16px from the bottom-left (z 5).
     pub(crate) fn render_zoom_pill(&self, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let t = theme::tokens(cx);
@@ -140,7 +156,7 @@ impl BoardCanvas {
             .h(px(34.))
             .px(px(3.))
             .rounded(px(11.))
-            .map(|d| frosted(d, rgba_mix(t.bg_elevated, 0.86), 20., 1.6))
+            .map(|d| self.control_surface(d, rgba_mix(t.bg_elevated, 0.86), 20., 1.6))
             .shadow(t.md())
             .font_family(fonts::UI)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -245,8 +261,6 @@ impl BoardCanvas {
                     cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| pan(this, e, cx)),
                 )
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
-                .on_pinch(cx.listener(|this, e, _, cx| this.pinch(e, cx)))
                 .into_any_element(),
         )
     }
@@ -256,9 +270,8 @@ impl BoardCanvas {
         let t = theme::tokens(cx);
         let (w, h) = self.canvas_size();
         let vp = self.viewport;
-        let board = self.board.clone();
-        let nodes: Vec<FlowNode> = self.nodes.iter().filter(|n| !n.hidden).cloned().collect();
         let me = cx.entity();
+        let canvas_view = me.clone();
         let wheel = me.clone();
         div()
             .id("board-minimap")
@@ -284,8 +297,9 @@ impl BoardCanvas {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        paint_minimap(bounds, &nodes, board.as_ref(), vp, (w, h), &t, window);
+                    move |bounds, _, window, cx| {
+                        let canvas = canvas_view.read(cx);
+                        paint_minimap(bounds, &canvas.nodes, canvas.board.as_ref(), vp, (w, h), &t, window);
                     },
                 )
                 .size_full(),
@@ -336,7 +350,7 @@ impl BoardCanvas {
         let mut body: Vec<AnyElement> = Vec::new();
         body.extend(text("Type in the bar below, double-click anywhere or press"));
         body.push(kbd("N"));
-        body.extend(text(" to start a Claude session,"));
+        body.extend(text(" to start a session,"));
         body.push(kbd("V"));
         body.extend(text(" to speak one, or"));
         body.push(kbd("T"));
@@ -356,7 +370,7 @@ impl BoardCanvas {
                     .py(px(12.))
                     .px(px(18.))
                     .rounded(RADIUS_LG)
-                    .map(|d| frosted(d, rgba_mix(t.bg_elevated, 0.8), 20., 1.6))
+                    .map(|d| self.control_surface(d, rgba_mix(t.bg_elevated, 0.8), 20., 1.6))
                     .shadow(t.sm())
                     .opacity(rise)
                     .flex()
@@ -468,7 +482,8 @@ fn paint_minimap(
         w: canvas.0 / vp.zoom,
         h: canvas.1 / vp.zoom,
     };
-    let mut rects: Vec<Rect> = nodes.iter().map(FlowNode::rect).collect();
+    let visible = nodes.iter().filter(|n| !n.hidden);
+    let mut rects: Vec<Rect> = visible.clone().map(FlowNode::rect).collect();
     let bounding = if rects.is_empty() {
         view
     } else {
@@ -497,7 +512,7 @@ fn paint_minimap(
     };
     let quad = |r: Rect| Bounds::from_corners(map(r.x, r.y), map(r.x + r.w, r.y + r.h));
     let radius = px((6.0 * s) as f32);
-    for n in nodes {
+    for n in visible {
         let (fill_color, stroke): (gpui::Rgba, Option<gpui::Rgba>) = match &n.kind {
             NodeKind::Archive { .. } | NodeKind::Pad => (t.archive_bg, Some(t.archive_border)),
             NodeKind::Section { index, .. } => {

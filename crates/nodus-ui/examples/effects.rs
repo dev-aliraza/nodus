@@ -317,7 +317,7 @@ impl Render for Effects {
                     .w(px(360.))
                     .h(px(52.))
                     .rounded(px(26.))
-                    .child("Ask Claude…"),
+                    .child("Ask AI…"),
             );
 
         if self.stress {

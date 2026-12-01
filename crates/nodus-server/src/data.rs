@@ -108,7 +108,7 @@ pub(crate) fn strip_pool_token(env: &mut ServerEnv) -> bool {
 }
 
 /// What `serve` warns when the env file had a Claude token.
-pub(crate) const POOL_TOKEN_IGNORED: &str = "CLAUDE_CODE_OAUTH_TOKEN in the env file is ignored: sessions and background jobs use the server's Claude accounts (Settings → Servers)";
+pub(crate) const POOL_TOKEN_IGNORED: &str = "CLAUDE_CODE_OAUTH_TOKEN in the env file is ignored: sessions and background jobs use the server's AI accounts (Settings → Servers)";
 
 /// Holds `<data>/serve.lock` for as long as it's kept, so a second `serve`
 /// can't share the data folder: two cores writing one state.json would

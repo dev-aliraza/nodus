@@ -380,6 +380,7 @@ pub fn place_goal(board: &BoardState) -> Point {
 /// What starting a goal needs (GOAL-010…GOAL-013).
 #[derive(Debug, Clone, Default)]
 pub struct NewGoal {
+    pub ai: Option<nodus_domain::SessionChoice>,
     pub mission: String,
     /// Minutes; clamped to MIN_EVERY…a week.
     pub every: Option<f64>,
@@ -489,7 +490,11 @@ impl Board {
                     name: Some(goal.title.clone()),
                     initial_prompt: Some(prompt),
                     auto_mode: Some(true),
-                    ..CreateSessionOptions::default()
+                    ..new
+                        .ai
+                        .as_ref()
+                        .map(nodus_domain::SessionChoice::options)
+                        .unwrap_or_default()
                 };
                 let card = self.create_session(project_id, &opts, None, launcher).await?;
                 goal.session_id = card.node.session_id;

@@ -250,7 +250,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                                 .line_height(px(16.8))
                                 .text_color(t.text_secondary)
                                 .child(
-                                    "Say what it should show and where the data comes from. Claude builds it on the board and keeps it up to date.",
+                                    "Say what it should show and where the data comes from. AI builds it on the board and keeps it up to date.",
                                 ),
                         ),
                 ),
@@ -266,6 +266,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                 .py(px(16.))
                 .px(px(22.))
                 .overflow_y_scroll()
+                .child(crate::provider_picker::defaults(&canvas.state, cx))
                 .child(
                     // `.action-input.action-description`: 0.5px border, 8px
                     // corners, 10px 12px of padding (Size::Large's), five
@@ -332,7 +333,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                         .line_height(px(16.8))
                         .text_color(t.text_secondary)
                         .child(
-                            "Its page runs in a sandbox with no network. To fetch data it runs commands you allow on the card, or asks its own Claude session, which costs tokens each time.",
+                            "Its page runs in a sandbox with no network. To fetch data it runs commands you allow on the card, or asks its own AI session, which costs tokens each time.",
                         ),
                 ),
         )

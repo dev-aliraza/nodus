@@ -11,9 +11,9 @@ pub(crate) fn placeholder(target: Option<Target>, sends_into: bool, context_coun
         Some(Target::Note) => "Write a note…".into(),
         None if sends_into => "Reply to this session…".into(),
         None => match context_count {
-            0 => "Ask Claude to build, fix or explain…".into(),
-            1 => "Ask Claude about this…".into(),
-            n => format!("Ask Claude about these {n}…"),
+            0 => "Ask AI to build, fix or explain…".into(),
+            1 => "Ask AI about this…".into(),
+            n => format!("Ask AI about these {n}…"),
         },
     }
 }
@@ -49,9 +49,9 @@ mod tests {
         );
         assert_eq!(placeholder(Some(Target::Note), false, 0), "Write a note…");
         assert_eq!(placeholder(None, true, 1), "Reply to this session…");
-        assert_eq!(placeholder(None, false, 1), "Ask Claude about this…");
-        assert_eq!(placeholder(None, false, 4), "Ask Claude about these 4…");
-        assert_eq!(placeholder(None, false, 0), "Ask Claude to build, fix or explain…");
+        assert_eq!(placeholder(None, false, 1), "Ask AI about this…");
+        assert_eq!(placeholder(None, false, 4), "Ask AI about these 4…");
+        assert_eq!(placeholder(None, false, 0), "Ask AI to build, fix or explain…");
     }
 
     #[test]

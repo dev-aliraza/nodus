@@ -144,6 +144,7 @@ wry = { version = "=0.57.1", default-features = false }
 [patch.crates-io]
 gpui-pre = { path = "third_party/gpui/gpui-pre" }
 gpui-pre-apple = { path = "third_party/gpui/gpui-pre-apple" }
+gpui-pre-linux = { path = "third_party/gpui/gpui-pre-linux" }
 gpui-pre-macos = { path = "third_party/gpui/gpui-pre-macos" }
 gpui-pre-wgpu = { path = "third_party/gpui/gpui-pre-wgpu" }
 gpui-pre-windows = { path = "third_party/gpui/gpui-pre-windows" }

@@ -118,7 +118,7 @@ impl CapturePanel {
             TextareaState::new(window, cx)
                 // CAP-089, CAP-090: 3 rows, growing to 8, then scrolling.
                 .auto_grow(3, page::MAX_ROWS)
-                .placeholder("Ask Claude to do something, or jot a note")
+                .placeholder("Ask AI to do something, or jot a note")
                 .context_menu(false)
         });
         if !text.is_empty() {
@@ -220,7 +220,7 @@ impl CapturePanel {
             offer_done,
             history,
             history_at: -1,
-            placeholder: "Ask Claude to do something, or jot a note",
+            placeholder: "Ask AI to do something, or jot a note",
             setting_text: false,
             sent_height: Rc::new(Cell::new(0.0)),
             menu_bottom: Rc::new(Cell::new(None)),

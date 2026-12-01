@@ -133,8 +133,7 @@ pub fn archive_node(board: &mut BoardState, session_id: &str, now: f64, effects:
 }
 
 /// Nothing was said in the session: no prompt typed (slash commands aside),
-/// and no reply (SESS-052). Shared with the window, which takes such cards
-/// off the board straight away.
+/// and no reply (SESS-052). The archive_sessions tool uses this check.
 pub fn is_empty_session(meta: Option<&SessionMeta>) -> bool {
     let set = |s: Option<&String>| s.is_some_and(|s| !s.is_empty());
     !meta.is_some_and(|m| set(m.first_prompt.as_ref()) || set(m.last_assistant_text.as_ref()))

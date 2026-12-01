@@ -121,7 +121,7 @@ impl CapturePanel {
                 }
             }))
             .children(reason.map(|reason| {
-                let lead = "Claude's guess:";
+                let lead = "AI's guess:";
                 div()
                     .flex()
                     .items_start()

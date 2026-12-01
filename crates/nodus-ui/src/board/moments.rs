@@ -397,7 +397,7 @@ impl Moments {
                         .iter()
                         .find(|n| n.from.as_deref() == Some(session.as_str()))
                         .and_then(|n| n.from_title.clone())
-                        .unwrap_or_else(|| "Claude".to_owned())
+                        .unwrap_or_else(|| "AI".to_owned())
                 },
                 present::title,
             );

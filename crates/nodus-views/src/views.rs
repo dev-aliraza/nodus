@@ -388,6 +388,11 @@ impl Views {
         }
         let now = self.now();
         let view = BoardView {
+            ai: Some(
+                opts.ai
+                    .clone()
+                    .unwrap_or_else(|| self.inner.store.read(|s| s.settings.session_choice())),
+            ),
             id: uuid::Uuid::new_v4().to_string(),
             title: "New view".into(),
             description: description.clone(),
@@ -902,7 +907,7 @@ impl Views {
                 .unwrap_or(view.created_at);
             out.push(ViewSchedule {
                 key: ViewSchedule::REFRESH.to_owned(),
-                label: "Claude’s refresh".to_owned(),
+                label: "AI’s refresh".to_owned(),
                 every: refresh.every,
                 paused: refresh.paused == Some(true),
                 allowed: true,

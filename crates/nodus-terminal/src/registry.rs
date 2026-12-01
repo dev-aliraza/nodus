@@ -31,7 +31,9 @@ pub const LISTEN_LIMIT: Duration = Duration::from_millis(30_000);
 /// The line written when the process exits (TERM-015).
 pub fn exit_line(kind: SessionKind) -> &'static str {
     match kind {
-        SessionKind::Claude => "\r\n\x1b[2m[process exited · press Resume or reopen the card to continue]\x1b[0m\r\n",
+        SessionKind::Claude | SessionKind::Codex => {
+            "\r\n\x1b[2m[process exited · press Resume or reopen the card to continue]\x1b[0m\r\n"
+        }
         SessionKind::Terminal => {
             "\r\n\x1b[2m[shell exited · press Restart or reopen the card for a new shell]\x1b[0m\r\n"
         }

@@ -56,7 +56,7 @@ pub fn loading_label(shell: bool, started_live: bool) -> &'static str {
     if shell {
         "Starting shell…"
     } else if started_live {
-        "Starting Claude…"
+        "Starting AI session…"
     } else {
         "Resuming session…"
     }
@@ -335,8 +335,7 @@ impl SessionWindow {
         let status = card.map_or(SessionStatus::Done, |c| c.status);
         let label = status_label(card);
         let live = card.is_some_and(|c| c.live);
-        let phase = self.host.read(cx).phase.phase.clone();
-        let can_resume = !live && phase != Phase::Loading;
+        let can_resume = !live && !self.host.read(cx).is_loading();
         let can_stop = card.is_some_and(|c| !nodus_core::stoppable(std::slice::from_ref(c)).is_empty());
         let repo_path = self.state.read(cx).board.as_ref().map(|b| b.project.repo_path.clone());
         let branch = card.and_then(|c| c.meta.as_ref()).and_then(|m| m.git_branch.clone());
@@ -718,7 +717,7 @@ impl SessionWindow {
                 let title = if shell {
                     "Couldn’t start the shell"
                 } else {
-                    "Couldn’t start Claude"
+                    "Couldn’t start the AI session"
                 };
                 d.child(error_overlay(
                     "term-error",
@@ -784,7 +783,7 @@ mod tests {
     #[test]
     fn modal_009_modal_010_loading_labels() {
         assert_eq!(loading_label(true, true), "Starting shell…");
-        assert_eq!(loading_label(false, true), "Starting Claude…");
+        assert_eq!(loading_label(false, true), "Starting AI session…");
         assert_eq!(loading_label(false, false), "Resuming session…");
     }
 

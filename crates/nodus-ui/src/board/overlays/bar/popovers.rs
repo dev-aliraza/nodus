@@ -215,7 +215,82 @@ impl BoardCanvas {
                 });
             }
         });
-        crate::model_menu::menu(t, "bar-model-row", &choice, 1., &on_model, &on_effort)
+        let permission_me = cx.entity().downgrade();
+        let on_permission: crate::model_menu::OnPermission = Rc::new(move |p, window, cx| {
+            let _ = permission_me.update(cx, |c, cx| {
+                c.bar_pick_model(nodus_domain::ModelSwitch::Permission(p), window, cx)
+            });
+        });
+        let models = || crate::model_menu::menu(t, "bar-model-row", &choice, 1., &on_model, &on_effort, &on_permission);
+        if let Some(into) = self.bar_sends_into() {
+            return if self.bar_uses_codex(cx) {
+                crate::codex_menu::menu(&self.state, &self.project_id, Some(&into.session_id), t, 1., cx)
+            } else {
+                models()
+            };
+        }
+        let selected = self.state.read(cx).settings.as_ref().map_or(
+            nodus_domain::SessionProvider::Claude,
+            nodus_domain::AppSettings::session_provider,
+        );
+        let state = self.state.clone();
+        let providers = nodus_domain::SessionProvider::ALL
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, provider)| {
+                let state = state.clone();
+                div()
+                    .id(("session-provider", i))
+                    .flex_1()
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(TEXT_SM)
+                    .text_color(t.text_primary)
+                    .when(provider == selected, |d| d.bg(t.bg_elevated).shadow(t.sm()))
+                    .hover(|d| d.bg(t.bg_hover))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            if provider == nodus_domain::SessionProvider::Codex {
+                                s.load_codex_models(cx);
+                            }
+                            s.update_settings(
+                                nodus_domain::SettingsPatch {
+                                    session_provider: Some(provider),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        });
+                    })
+                    .child(provider.label())
+            });
+        div()
+            .flex()
+            .flex_col()
+            .w(px(296.))
+            .child(
+                div()
+                    .flex()
+                    .m(px(6.))
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(t.bg_sunken)
+                    .children(providers),
+            )
+            .child(if selected == nodus_domain::SessionProvider::Claude {
+                models()
+            } else {
+                crate::codex_menu::menu(&self.state, &self.project_id, None, t, 1., cx)
+            })
+            .into_any_element()
     }
 
     /// The eight swatches; a pick sets the colour, closes, refocuses the field.

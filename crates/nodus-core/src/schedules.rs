@@ -70,7 +70,11 @@ impl Nodus {
             self.env().await;
             let opts = CreateSessionOptions {
                 action_id: Some(s.action.id.clone()),
-                ..CreateSessionOptions::default()
+                ..s.action
+                    .ai
+                    .clone()
+                    .unwrap_or_else(|| self.inner.store.read(|s| s.settings.session_choice()))
+                    .options()
             };
             let launcher = CoreLauncher(std::sync::Arc::downgrade(&self.inner));
             let run = match board

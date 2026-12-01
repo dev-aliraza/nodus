@@ -88,7 +88,7 @@ impl Step {
 }
 
 /// The wizard's steps, as its header names them: SRV-061's five.
-const WIZARD: [&str; 5] = ["Name", "GitHub", "Members", "Claude", "Project"];
+const WIZARD: [&str; 5] = ["Name", "GitHub", "Members", "AI accounts", "Project"];
 
 impl ServersDialog {
     /// Goes to `step`: fields it shows get the keyboard, the error goes,
@@ -1392,9 +1392,9 @@ impl ServersDialog {
         div()
             .flex()
             .flex_col()
-            .child(heading_owned("Add Claude Accounts".into()))
+            .child(heading_owned("Add AI Accounts".into()))
             .child(intro_owned(
-                format!("Sessions on {name} run on Claude accounts members share. Each session takes the least used one, and moves to another when it hits its limit."),
+                format!("Sessions on {name} use shared Claude Code accounts. Each session takes the least used one, and moves to another when it hits its limit."),
                 t,
             ))
             .child(note(crate::settings::servers::TOKEN_HELP, t))
@@ -1431,7 +1431,7 @@ impl ServersDialog {
                         .text_size(TEXT_SM)
                         .line_height(px(16.8))
                         .text_color(t.status_working)
-                        .child("Sessions can’t start on this server until it has a Claude account. You can add one later in Settings → Servers."),
+                        .child("Sessions can’t start on this server until it has an AI account. You can add one later in Settings → Servers."),
                 )
             })
             .child(footer(
@@ -1526,7 +1526,7 @@ impl ServersDialog {
             )
             .child(heading_owned(format!("{name} Is Ready")))
             .child(intro(
-                "Members, devices, Claude accounts and its GitHub App are in Settings → Servers. Add more projects with Add from GitHub in the projects grid or a board’s New menu.",
+                "Members, devices, AI accounts and its GitHub App are in Settings → Servers. Add more projects with Add from GitHub in the projects grid or a board’s New menu.",
                 t,
             ))
             .child(footer(

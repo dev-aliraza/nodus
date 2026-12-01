@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nodus_board::archive::{archive_node, drop_node, is_empty};
+use nodus_board::archive::{archive_node, drop_node};
 use nodus_board::cards::session_list_items;
 use nodus_board::notes::{self, AwayAuthor, NotePatch};
 use nodus_board::{Board, BoardSessions, Clock, Effects, to_card};
@@ -453,7 +453,6 @@ impl BoardToolHandlers for StoreHandlers {
         force: bool,
     ) -> Result<Value, ToolError> {
         let project = self.project(project_id)?;
-        let transcripts = self.board.transcripts();
         let now = (self.clock)();
         let mut effects = Effects::default();
         let (archived, removed, skipped) = self.store.update(|state| {
@@ -488,10 +487,7 @@ impl BoardToolHandlers for StoreHandlers {
                 // Nothing was said in it, so there is nothing to keep. Its
                 // transcript is in its own folder (SESS-211), and one that
                 // couldn't be read isn't taken for empty (SESS-091).
-                let folder = node.worktree().map_or_else(|| project.repo_path.clone(), |w| w.path);
-                if let Ok(found) = transcripts.try_session(&folder, id)
-                    && is_empty(&node, found.map(|f| f.meta).as_ref())
-                {
+                if self.board.empty_for_archive(&project, &node) {
                     drop_node(board, id, &mut effects);
                     removed.push(id.clone());
                     continue;

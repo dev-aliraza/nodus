@@ -148,6 +148,7 @@ struct Stops {
     close: FocusHandle,
     tile: FocusHandle,
     pin: FocusHandle,
+    ai: [FocusHandle; 4],
     wheel: FocusHandle,
     focus: FocusHandle,
     capture: FocusHandle,
@@ -208,6 +209,7 @@ impl SettingsDialog {
             close: cx.focus_handle(),
             tile: cx.focus_handle(),
             pin: cx.focus_handle(),
+            ai: std::array::from_fn(|_| cx.focus_handle()),
             wheel: cx.focus_handle(),
             focus: cx.focus_handle(),
             capture: cx.focus_handle(),
@@ -323,7 +325,10 @@ impl SettingsDialog {
         let mut stops = vec![self.stops.nav.clone(), self.stops.close.clone()];
         match section {
             Section::Appearance if loaded => stops.extend([self.stops.tile.clone(), self.stops.pin.clone()]),
-            Section::Board if loaded => stops.extend([self.stops.wheel.clone(), self.stops.focus.clone()]),
+            Section::Board if loaded => {
+                stops.extend(self.stops.ai.clone());
+                stops.extend([self.stops.wheel.clone(), self.stops.focus.clone()]);
+            }
             Section::CaptureVoice => {
                 if loaded {
                     stops.push(self.stops.capture.clone());
@@ -435,7 +440,7 @@ impl Render for SettingsDialog {
 
         let body: Vec<AnyElement> = match section {
             Section::Appearance => self.appearance(&s, &ctx, window, cx),
-            Section::Board => self.board(&s, &ctx),
+            Section::Board => self.board(&s, &ctx, cx),
             Section::CaptureVoice => self.capture_voice(&s, &ctx, &key_value, key_blank, window, cx),
             Section::Notifications => self.notifications(&s, &ctx),
             Section::Updates => self.updates(&s, &ctx, update_status.as_ref(), cx),
@@ -764,7 +769,7 @@ impl SettingsDialog {
     }
 
     /// Board: the mouse wheel (UI-306, BOARD-179) and Focus (UI-130).
-    fn board(&self, s: &AppSettings, ctx: &Ctx) -> Vec<AnyElement> {
+    fn board(&self, s: &AppSettings, ctx: &Ctx, cx: &App) -> Vec<AnyElement> {
         let keys = if Platform::CURRENT.is_mac() {
             "⇧ or ⌘"
         } else {
@@ -774,6 +779,7 @@ impl SettingsDialog {
             group(
                 None,
                 vec![
+                    div().p(px(12.)).child(crate::provider_picker::controls(&self.state, &s.session_choice(), None, Some(&self.stops.ai), cx)).into_any_element(),
                     switch_row(
                         "wheel-zoom",
                         "Zoom with the mouse wheel",
@@ -827,7 +833,7 @@ impl SettingsDialog {
             switch_row(
                 "capture",
                 "Double-tap ⇧ in any app to capture",
-                Some("A panel floats up over what you’re doing. Type or say what you want, and Claude works out whether it’s a new session, a note, a view or a reply to a session.".into()),
+                Some("A panel floats up over what you’re doing. Type or say what you want, and AI works out whether it’s a new session, a note, a view or a reply to a session.".into()),
                 s.capture,
                 &self.stops.capture,
                 |v| SettingsPatch {

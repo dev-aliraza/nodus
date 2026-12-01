@@ -62,7 +62,7 @@ pub trait Launcher: Send + Sync {
     fn resume_with_prompt(&self, resume: Resume) -> BoxFuture<'_, Result<(), String>>;
     /// Types a prompt into a live session as a bracketed paste, then Return
     /// 200 ms later (SESS-144).
-    fn type_prompt(&self, session_id: &str, text: &str);
+    fn type_prompt(&self, node: &BoardNode, text: &str) -> Result<(), String>;
 }
 
 /// The node `session:create` adds, and the action it runs (SESS-115…117).
@@ -86,7 +86,7 @@ pub fn new_session(
     }
     // SESS-116
     let mut node = bare_node(session_id, opts.x, opts.y, false, now);
-    node.kind = terminal.then_some(SessionKind::Terminal);
+    node.kind = opts.kind.filter(|kind| *kind != SessionKind::Claude);
     node.title = opts
         .name
         .as_deref()
@@ -103,18 +103,19 @@ pub fn new_session(
         .from_view
         .clone()
         .filter(|v| !terminal && board.views.contains_key(v));
-    node.set_model(
-        opts.model
-            .as_deref()
-            .and_then(SessionModel::parse)
-            .filter(|_| !terminal),
-    );
-    node.set_effort(
-        opts.effort
-            .as_deref()
-            .and_then(SessionEffort::parse)
-            .filter(|_| !terminal),
-    );
+    if let Some(provider) = nodus_domain::SessionProvider::for_kind(opts.kind) {
+        let choice = action
+            .as_ref()
+            .and_then(|a| a.ai.as_ref())
+            .or_else(|| node.from_view.as_ref().and_then(|id| board.views.get(id)?.ai.as_ref()));
+        let requested = nodus_domain::SessionChoice {
+            provider,
+            model: opts.model.clone(),
+            effort: opts.effort.clone(),
+            permission: opts.permission.flatten(),
+        };
+        choice.unwrap_or(&requested).apply(&mut node);
+    }
     // SESS-117
     if let Some(action) = &action {
         node.title = Some(action.name.clone());
@@ -133,6 +134,9 @@ fn forked_node(node: &mut BoardNode, source: &BoardNode, opts: &CreateSessionOpt
     }
     if opts.effort.is_none() {
         node.set_effort(source.effort().and_then(SessionEffort::parse));
+    }
+    if opts.permission.is_none() {
+        node.set_permission(source.permission());
     }
     if opts.auto_mode.is_none() {
         node.auto_mode = source.auto_mode;
@@ -235,6 +239,9 @@ impl Board {
             .read_board(&project.id, |_, board| board.nodes.get(&from.session_id).cloned())
             .filter(|n| n.kind != Some(SessionKind::Terminal))
             .ok_or(BoardError::NotOnBoard)?;
+        if source.kind == Some(SessionKind::Codex) {
+            return Err(BoardError::Invalid("Message forks require Claude Code.".into()));
+        }
         let folder = self.session_folder(project, &from.session_id);
         let file = self.transcripts.transcript_path(&folder, session_id);
         nodus_transcripts::fork_transcript(
@@ -273,8 +280,8 @@ impl Board {
                 return Err(BoardError::Waiting);
             }
             // SESS-144
+            launcher.type_prompt(&node, text).map_err(BoardError::Start)?;
             self.claim_run(session_id);
-            launcher.type_prompt(session_id, text);
             return Ok(());
         }
         // SESS-145: not running, so it resumes with the prompt, the way it does when opened.

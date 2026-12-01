@@ -279,6 +279,11 @@ impl BoardCanvas {
     /// BOARD-076: a press anywhere on the board but the archive and its
     /// cards folds the open stack (capture phase).
     pub(crate) fn capture_mouse_down(&mut self, e: &MouseDownEvent, cx: &mut Context<'_, Self>) {
+        self.wheel_gesture = Default::default();
+        if self.anim.as_ref().and_then(|a| a.flight.wheel_target()).is_some() {
+            self.anim = None;
+            self.move_ends_in(0, cx);
+        }
         if !self.stack_open() || !self.bounds.contains(&e.position) {
             return;
         }
@@ -1003,7 +1008,7 @@ impl BoardCanvas {
             let Some(tile) = board.tiles.get(index) else { continue };
             let size = nodus_board::geometry::Size {
                 w: nodus_domain::BoardTile::W,
-                h: nodus_domain::BoardTile::H,
+                h: tile.rect().h,
             };
             if is_in_archive(n.position, zone, size) || is_on_pad(n.position, pad, size) {
                 bounced.push((n.id.clone(), Point { x: tile.x, y: tile.y }));
@@ -1162,20 +1167,57 @@ impl BoardCanvas {
             (
                 "Archive a running session?".to_owned(),
                 format!(
-                    "“{}” is still {doing}. The Claude process will be stopped.",
+                    "“{}” is still {doing}. The AI process will be stopped.",
                     super::layout::card_title(card)
                 ),
             )
         } else {
             (
                 format!("Archive {} running sessions?", running.len()),
-                "Some of these sessions are still working. Their Claude processes will be stopped.".to_owned(),
+                "Some of these sessions are still working. Their AI processes will be stopped.".to_owned(),
             )
         };
         self.confirm(title, message, "Stop & Archive", true, cx)
     }
 
     // ---- the wheel and pinch -------------------------------------------------------------
+
+    pub(crate) fn route_scroll(&mut self, e: &ScrollEvent, phase: gpui::DispatchPhase, cx: &mut Context<'_, Self>) {
+        use super::cards::present::WheelPhase;
+        if phase == gpui::DispatchPhase::Capture {
+            let (dx, dy) = dom_delta(e.delta);
+            // A tilt wheel can switch axes without a touch-start or a pause.
+            let vertical_notch = matches!(e.delta, ScrollDelta::Lines(_)) && dy != 0.0 && dy.abs() >= dx.abs();
+            let contact = match e.touch_phase {
+                gpui::TouchPhase::Started => WheelPhase::Began,
+                gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => WheelPhase::Ended,
+                gpui::TouchPhase::Moved if vertical_notch && self.wheel_gesture.horizontal_pan() => WheelPhase::Began,
+                gpui::TouchPhase::Moved => WheelPhase::Moved,
+            };
+            self.wheel_gesture.saw(std::time::Instant::now(), contact);
+            if !self.wheel_gesture.board_scrolls()
+                && !self.space
+                && !e.modifiers.control
+                && !e.modifiers.platform
+                && !e.modifiers.shift
+            {
+                if dx.abs() > dy.abs()
+                    && self.node_at(self.to_flow(e.position)).is_some_and(|n| {
+                        matches!(
+                            n.kind,
+                            NodeKind::Card { .. } | NodeKind::Archive { .. } | NodeKind::View { .. }
+                        )
+                    })
+                {
+                    self.wheel_gesture.start_horizontal_pan();
+                } else {
+                    return;
+                }
+            }
+        }
+        self.wheel(e, cx);
+        cx.stop_propagation();
+    }
 
     /// A wheel event over the board (the pane or a node that didn't take it).
     pub(crate) fn wheel(&mut self, e: &ScrollEvent, cx: &mut Context<'_, Self>) {
@@ -1188,6 +1230,12 @@ impl BoardCanvas {
     /// scroll the app saw was. A ctrl-wheel is a pinch there (a touchpad's
     /// arrives that way off a Mac), so it zooms as one.
     pub(crate) fn page_wheel(&mut self, e: &ScrollEvent, cx: &mut Context<'_, Self>) {
+        self.wheel_gesture
+            .saw(std::time::Instant::now(), super::cards::present::WheelPhase::Moved);
+        let (dx, dy) = dom_delta(e.delta);
+        if dx.abs() > dy.abs() && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.shift {
+            self.wheel_gesture.start_horizontal_pan();
+        }
         let notched = LAST_NOTCHED.load(Ordering::Relaxed) && !e.modifiers.control;
         self.scroll(e, notched, cx);
     }
@@ -1196,14 +1244,31 @@ impl BoardCanvas {
     /// Magic Mouse.
     fn scroll(&mut self, e: &ScrollEvent, notched: bool, cx: &mut Context<'_, Self>) {
         let platform = Platform::CURRENT;
-        let (dx, dy) = dom_delta(e.delta);
+        let (dx, mut dy) = dom_delta(e.delta);
+        let across =
+            self.wheel_gesture.horizontal_pan() && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.shift;
+        if across {
+            dy = 0.0;
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
         let m = e.modifiers;
         let (px, py) = self.local(e.position);
         // BOARD-077: the open panel's results scroll.
-        if self.stack_open() && !m.control {
+        if self.stack_open()
+            && !self.wheel_gesture.board_scrolls()
+            && !m.control
+            && !m.platform
+            && !m.shift
+            && !self.space
+        {
             let max = super::layout::stack_scroll_max(self.stack_results().len());
-            if max > 0.0 && contains_point(self.zone(), self.to_flow(e.position)) {
-                let next = (self.stack_scroll.min(max) + dy / self.viewport.zoom).clamp(0.0, max);
+            let next = (self.stack_scroll.min(max) + dy / self.viewport.zoom).clamp(0.0, max);
+            if max > 0.0 && dy.abs() >= dx.abs() && contains_point(self.zone(), self.to_flow(e.position)) {
+                if next == self.stack_scroll {
+                    return;
+                }
                 self.stack_scroll = next;
                 self.stack_scrolling = true;
                 self.stack_scroll_timer = Some(cx.spawn(async move |this, cx| {
@@ -1219,9 +1284,14 @@ impl BoardCanvas {
                 return;
             }
         }
+        if !self.wheel_gesture.claim_board() {
+            return;
+        }
         let zoom_key = if platform.is_mac() { m.platform } else { m.control };
         let wheel_zooms = notched && !self.space && self.state.read(cx).wheel_zoom();
-        let zoom = if wheel_zooms {
+        let zoom = if across || (dy == 0.0 && !m.control && !m.platform) {
+            None
+        } else if wheel_zooms {
             // A mouse's wheel zooms (BOARD-179); with Shift or the zoom key
             // it pans. A Mac's ctrl-wheel stays a pinch.
             (!zoom_key && !m.shift).then(|| {
@@ -1239,9 +1309,22 @@ impl BoardCanvas {
         } else {
             None
         };
-        if let Some(exp) = zoom {
-            let vp = viewport::zoom_about(self.viewport, self.viewport.zoom * 2f64.powf(exp), px, py);
-            self.set_viewport(vp, Some(300), cx);
+        // A Linux wheel notch is 100 DOM pixels. Keep fine scroll samples and pinches direct.
+        let smooth = cfg!(target_os = "linux")
+            && notched
+            && dx.abs().max(dy.abs()) >= 100.0
+            && !cx.reduce_motion()
+            && self.gesture == Gesture::Idle;
+        let base = if smooth {
+            self.anim
+                .as_ref()
+                .and_then(|a| a.flight.wheel_target())
+                .unwrap_or(self.viewport)
+        } else {
+            self.viewport
+        };
+        let vp = if let Some(exp) = zoom {
+            viewport::zoom_about(base, base.zoom * 2f64.powf(exp), px, py)
         } else {
             let (dx, dy) = if !platform.is_mac() && m.shift && dy == 0.0 {
                 // GPUI already turned Shift+wheel horizontal off a Mac.
@@ -1249,8 +1332,12 @@ impl BoardCanvas {
             } else {
                 (dx, dy)
             };
-            let vp = viewport::wheel_pan(self.viewport, dx, dy, 0, m.shift, platform.is_mac());
-            self.set_viewport(vp, Some(150), cx);
+            viewport::wheel_pan(base, dx, dy, 0, m.shift, platform.is_mac())
+        };
+        if smooth {
+            self.animate_wheel(vp, cx);
+        } else {
+            self.set_viewport(vp, Some(if zoom.is_some() { 300 } else { 150 }), cx);
         }
     }
 

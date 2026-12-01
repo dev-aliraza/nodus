@@ -59,6 +59,7 @@ pub struct SpawnOptions {
     pub initial_prompt: Option<String>,
     /// `acceptEdits` when none.
     pub permission_mode: Option<PermissionMode>,
+    pub permission: Option<nodus_domain::SessionPermission>,
     /// The card's model, a `SessionModel` alias; Claude Code's default when none.
     pub model: Option<String>,
     /// The card's effort, a `SessionEffort` level; Claude Code's default when none.
@@ -173,7 +174,13 @@ pub fn command_for(
     }
     // SESS-122
     let mode = opts.permission_mode.unwrap_or(PermissionMode::AcceptEdits);
-    args.extend(["--permission-mode".to_owned(), mode.as_str().to_owned()]);
+    args.extend([
+        "--permission-mode".to_owned(),
+        opts.permission
+            .filter(|p| p.provider() == nodus_domain::SessionProvider::Claude)
+            .map_or(mode.as_str(), nodus_domain::SessionPermission::as_str)
+            .to_owned(),
+    ]);
     // The model the card was started on, on every launch: a resume doesn't keep it.
     if let Some(model) = opts.model.as_deref().and_then(SessionModel::parse) {
         args.extend(["--model".to_owned(), model.as_str().to_owned()]);
@@ -280,6 +287,7 @@ pub fn for_create(
         name: if terminal { None } else { node.title.clone() },
         initial_prompt: if terminal { None } else { first_prompt },
         permission_mode: (action.is_some() || node.auto_mode == Some(true)).then_some(PermissionMode::Auto),
+        permission: node.permission(),
         model: node.model().map(str::to_owned),
         effort: node.effort().map(str::to_owned),
         extra_args: action.map(|a| a.args),
@@ -313,6 +321,7 @@ pub fn for_open(
         permission_mode: node
             .is_some_and(|n| n.auto_mode == Some(true))
             .then_some(PermissionMode::Auto),
+        permission: node.and_then(BoardNode::permission),
         model: node.and_then(BoardNode::model).map(str::to_owned),
         effort: node.and_then(BoardNode::effort).map(str::to_owned),
         extra_args: brain_args.filter(|_| node.is_some_and(is_brain)),
@@ -338,8 +347,10 @@ pub fn for_send(
         project_id: project_id.to_owned(),
         cwd: cwd.to_owned(),
         resume: has_transcript,
+        kind: node.kind,
         initial_prompt: Some(nodus_domain::js::trim(prompt).to_owned()),
         permission_mode: (node.auto_mode == Some(true)).then_some(PermissionMode::Auto),
+        permission: node.permission(),
         model: node.model().map(str::to_owned),
         effort: node.effort().map(str::to_owned),
         extra_args: brain_args.filter(|_| is_brain(node)),
@@ -543,6 +554,29 @@ mod tests {
         ]));
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
         assert_eq!(args[at..], expected);
+    }
+
+    #[test]
+    fn uses_the_explicit_claude_permission_on_create_resume_and_send() {
+        for mode in [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions",
+            "full-access",
+        ] {
+            let card = node(json!({"permission":mode, "autoMode":true}));
+            for opts in [
+                for_create("p", "/work", &card, None, None),
+                for_open("p", "/work", ID, Some(&card), true, None, (80., 24.)),
+                for_send("p", "/work", &card, true, "continue", None),
+            ] {
+                let args = argv(&opts, false);
+                let expected = if mode == "full-access" { "auto" } else { mode };
+                assert!(args.windows(2).any(|pair| pair == ["--permission-mode", expected]));
+            }
+        }
     }
 
     #[test]

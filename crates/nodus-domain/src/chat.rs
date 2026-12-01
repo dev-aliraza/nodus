@@ -174,6 +174,9 @@ pub enum ChatEntry {
         name: String,
         /// What it acted on, in a line: a command, a pattern, a path.
         detail: String,
+        /// A short diagnostic from a failed tool result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         failed: bool,
         /// Its result has come in.

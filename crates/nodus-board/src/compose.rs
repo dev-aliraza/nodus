@@ -25,7 +25,7 @@ pub const COMMANDS: [SlashCommand; 2] = [
     SlashCommand {
         target: Target::View,
         command: "/view",
-        description: "A live page Claude keeps up to date",
+        description: "A live page AI keeps up to date",
     },
     SlashCommand {
         target: Target::Note,

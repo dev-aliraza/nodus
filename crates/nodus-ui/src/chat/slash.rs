@@ -73,6 +73,9 @@ impl ChatView {
     /// CHAT-042: what follows the slash while the composer holds a single
     /// word that starts with one.
     fn slash_typed(&self, cx: &App) -> Option<String> {
+        if self.is_codex(cx) {
+            return None;
+        }
         let value = self.composer.read(cx).value();
         let word = value.strip_prefix('/')?;
         (!word.chars().any(char::is_whitespace)).then(|| word.to_owned())
@@ -323,6 +326,7 @@ impl ChatView {
             .children(rows);
         let card = div()
             .id("chat-slash")
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .occlude()
             .cursor(CursorStyle::Arrow)
             .rounded(self.px(14.))

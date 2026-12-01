@@ -246,6 +246,8 @@ pub(crate) struct Inner {
     pub(crate) shell: Arc<dyn AppShell>,
     /// The session host and the sessions in it (`pty.ts`).
     pub(crate) host: HostClient,
+    /// Resolve at startup so a running desktop can still start an adapter after a rebuild.
+    executable: PathBuf,
     /// What starts git, `claude -p` and views' commands (SRV-005).
     pub(crate) runner: Arc<dyn Runner>,
     /// Each session's status, agents and usage (`hooks.ts`).
@@ -432,11 +434,12 @@ impl Nodus {
             } else {
                 runner
             };
+            let executable = std::env::current_exe().unwrap_or_default();
             let updater = Updater::new(
                 Arc::new(CoreUpdaterApp(core.clone())),
                 config
                     .updates
-                    .unwrap_or_else(|| Arc::new(RealSystem::new(std::env::current_exe().unwrap_or_default()))),
+                    .unwrap_or_else(|| Arc::new(RealSystem::new(executable.clone()))),
                 sink,
             );
             Inner {
@@ -449,6 +452,7 @@ impl Nodus {
                 env,
                 runtime: config.runtime.clone(),
                 user_data: config.user_data.clone(),
+                executable,
                 shell,
                 host,
                 runner,
@@ -805,6 +809,17 @@ impl Inner {
     /// live session is left as it is, and starts of one session at once share
     /// the first (SESS-130). The error is shown as it is.
     pub(crate) async fn spawn_session(&self, mut opts: SpawnOptions) -> Result<(), String> {
+        if opts.kind == Some(nodus_domain::SessionKind::Codex) {
+            if self.hosted().is_some() {
+                return Err("OpenAI Codex sessions require a local project.".into());
+            }
+            if let Some(worktree) = self
+                .store
+                .read(|s| s.board(&opts.project_id)?.nodes.get(&opts.session_id)?.worktree())
+            {
+                opts.cwd = worktree.path;
+            }
+        }
         // SRV-123: a card whose worktree is being set up starts after.
         self.wait_for_setup(&opts.session_id).await;
         // On a server: the session's own token, git through the App, its
@@ -854,9 +869,21 @@ impl Inner {
         let endpoint = Arc::clone(&self.endpoint);
         let rules = self.board_tool_rules.clone();
         let plugin = self.claude_plugin.clone();
+        let codex = (opts.kind == Some(nodus_domain::SessionKind::Codex))
+            .then(|| (self.executable.clone(), self.board.codex_directory(&opts.session_id)));
         let spawned = self
             .host
             .spawn_session(&opts, move |opts, host| {
+                if let Some((executable, directory)) = codex {
+                    return crate::codex::command(
+                        executable,
+                        directory,
+                        opts,
+                        launch_env.spawn_env,
+                        endpoint.env(&opts.session_id),
+                        host.relays_mcp,
+                    );
+                }
                 let settings = endpoint.settings(powershell);
                 let settings: Arc<str> = if ask_rules {
                     nodus_board::coordinator::with_ask_rules(&settings).into()
@@ -965,6 +992,15 @@ async fn follow_status(core: Weak<Inner>, mut changes: mpsc::UnboundedReceiver<S
         core.coordinator_status(&session_id, status);
         if status == SessionStatus::Done {
             core.board.on_done(&session_id);
+            // Codex writes its transcript outside the watched Claude project directory.
+            let codex_project = core.store.read(|state| {
+                state.boards.iter().find_map(|(id, board)| {
+                    (board.nodes.get(&session_id)?.kind == Some(nodus_domain::SessionKind::Codex)).then(|| id.clone())
+                })
+            });
+            if let Some(project_id) = codex_project {
+                let _ = core.events.send(Event::BoardChanged { project_id });
+            }
             // MODEL-011: a switch made mid-turn, now the turn is over.
             if let Some(project_id) = core.take_model_restart(&session_id).filter(|_| live) {
                 let restarting = Arc::clone(&core);

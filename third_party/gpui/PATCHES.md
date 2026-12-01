@@ -10,9 +10,10 @@ Stock GPUI can't blur what is behind an element, can't rotate or scale an elemen
 | `gpui-pre-apple/` | `gpui-pre-apple 0.3.11` | `crates/gpui_apple` | Metal renderer and shaders |
 | `gpui-pre-macos/` | `gpui-pre-macos 0.3.11` | `crates/gpui_macos` | `render_to_image` in every build, a frame presented with native views |
 | `gpui-pre-windows/` | `gpui-pre-windows 0.3.11` | `crates/gpui_windows` | DirectX 11 renderer and HLSL |
+| `gpui-pre-linux/` | `gpui-pre-linux 0.3.11` | `crates/gpui_linux` | native cursor mappings, X11 window capture and XWayland display scaling |
 | `gpui-pre-wgpu/` | `gpui-pre-wgpu 0.3.11` | `crates/gpui_wgpu` | wgpu renderer and WGSL (Linux, web) |
 
-`gpui-pre 0.3.11` is the gpui-component maintainer's republish of `zed@f816e1f9263e3a8ef63c4baaa02e1441ce1c6038` (2026-11-01), with three small publish-time edits (marked "Modified for gpui-pre" at the top of the file). Each crate was first committed exactly as published (commit "Vendor the five gpui-pre 0.3.11 crates we patch, as published"), so `git diff <that commit> -- third_party/gpui` is the whole patch set. Every file we change says so in a comment ("Nodus patch").
+`gpui-pre 0.3.11` is the gpui-component maintainer's republish of `zed@f816e1f9263e3a8ef63c4baaa02e1441ce1c6038` (2026-11-01), with three small publish-time edits (marked "Modified for gpui-pre" at the top of the file). The original five crates were first committed exactly as published (commit "Vendor the five gpui-pre 0.3.11 crates we patch, as published"), so `git diff <that commit> -- third_party/gpui` is the whole patch set. Every file we change says so in a comment ("Nodus patch").
 
 The root `Cargo.toml` swaps them in with `[patch.crates-io]`, keeping their names and version, so `gpui-kit` and `gpui-component` resolve to them and the graph holds one GPUI (`cargo tree -d | grep gpui` is empty). They are excluded from the workspace (`exclude = ["third_party"]`), so `cargo fmt --all` and `cargo clippy --workspace` leave them alone; they keep upstream's own `[lints]`. `rustfmt.toml` here is Zed's, for formatting edits by hand (`rustfmt --edition 2024 <file>`). With our toolchain, clippy finds one pre-existing upstream error (`approx_constant` on `phi()` in `geometry.rs`); it only matters if someone lints the crates directly.
 
@@ -45,7 +46,7 @@ All of these are on `Styled`, so every `div()` has them, and map 1:1 to CSS:
 
 For custom elements: `Window::paint_effect_layer(bounds, corner_radii, &LayerEffects, |window| …)` in paint, and `Window::with_element_transform(bounds, Some(&transform), |window| …)` around the same subtree in prepaint (`div` does both).
 
-Window capture: `Window::render_to_image() -> anyhow::Result<image::RgbaImage>`, in every build (upstream gates it behind `test-support`). It draws the last frame's scene again into an offscreen texture of the drawable's size (device pixels: 2× on Retina) and reads it back; no Screen Recording permission, nothing to pay until it's called (10–30 ms when called, for a 1920×1200 frame). Metal and DirectX 11; wgpu returns an error. It holds only what GPUI draws: not the traffic lights, not a wry webview.
+Window capture: `Window::render_to_image() -> anyhow::Result<image::RgbaImage>`, in every build (upstream gates it behind `test-support`). It draws the last frame's scene again into an offscreen texture of the drawable's size (device pixels: 2× on Retina) and reads it back; no Screen Recording permission, nothing to pay until it's called (10–30 ms when called, for a 1920×1200 frame). Metal, DirectX 11 and X11/wgpu support capture. It holds only what GPUI draws: not the traffic lights, not a wry webview.
 
 ### Rules worth knowing
 
@@ -93,7 +94,7 @@ Fix: our port doesn't take #63793, so the fills the effect shaders call are this
 
 ### 5. Window capture (Nodus)
 
-`Window::render_to_image` and the `PlatformWindow::render_to_image` it calls existed upstream behind `test-support`; the patch removes the gates in gpui-pre, gpui-pre-apple, gpui-pre-macos and gpui-pre-windows and documents the method. The renderer's offscreen path goes through the same effect layers.
+`Window::render_to_image` and the `PlatformWindow::render_to_image` it calls existed upstream behind `test-support`; the patch removes the gates in gpui-pre, gpui-pre-apple, gpui-pre-macos and gpui-pre-windows and documents the method. The renderer's offscreen path goes through the same effect layers. The Linux X11 backend enables wgpu’s `window-capture` feature and reads the scene back through the same texture readback used for headless rendering.
 
 A capture that came back with a view's page blank (a menu over it, or the large window's panel) was not the capture's doing (track views-polish): in every such shot WebKit hadn't delivered a single snapshot of the board's pages yet (a busy machine starting its processes), so GPUI had nothing to draw there; images inside effect layers capture as they draw, over 50 runs. The test driver now waits for pages' pictures before a shot (`views::swap::pictures_ready`), and a snapshot WebKit fails to take is tried again.
 
@@ -147,7 +148,7 @@ GPUI's `CursorStyle` had no `move`, no `cell` and no image cursors, which the in
 - `ns_cursor` in `gpui-pre-macos/src/window.rs` is the old match in `reset_cursor_rects`, moved into a function so an image cursor can fall back to another style.
 - `gpui_macos.rs` re-exports `MetalHeadlessRenderer` only with the `bench-support`/`test-support` features, not under `cfg(test)`, so `cargo test -p gpui-pre-macos --lib cursor` builds (gpui-apple has the type only with those features).
 
-Linux and web (not vendored, not built for Nodus) match `CursorStyle` exhaustively and would need arms for the three new variants if they're ever built. Checked: `cargo test -p gpui-pre-macos --lib cursor` (the move and cell cursors exist and are 24×24 with the hotspot at 12,12; an image cursor keeps its size, hotspot and both bitmaps), nodus-ui's `ink::cursor` tests (the eraser's SVG at 1× and 2×), and `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc`.
+The Linux backend maps move and cell to their native cursor names and uses a crosshair for the custom drawing cursor. The web backend would also need mappings for these variants. Checked: `cargo test -p gpui-pre-macos --lib cursor` (the move and cell cursors exist and are 24×24 with the hotspot at 12,12; an image cursor keeps its size, hotspot and both bitmaps), nodus-ui's `ink::cursor` tests (the eraser's SVG at 1× and 2×), and `cargo check -p gpui-pre-windows --target x86_64-pc-windows-msvc`.
 
 ### 13. Highlights as CSS draws them: rounded marks, the underline's offset (Nodus, track gpui-polish)
 

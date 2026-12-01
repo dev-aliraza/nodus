@@ -479,7 +479,7 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             },
             size: Size {
                 w: nodus_domain::BoardTile::W,
-                h: nodus_domain::BoardTile::H,
+                h: tile.rect().h,
             },
             hidden: false,
             z: 0,

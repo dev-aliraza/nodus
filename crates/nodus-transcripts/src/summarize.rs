@@ -1,11 +1,10 @@
 //! Handoff summaries for "new session from context" (summarize.ts).
 //!
-//! Each session is resumed headlessly as a fork that is never written to
-//! disk, and asked to summarize itself. It has the full context, and the
-//! original session is left untouched.
+//! Claude summarizes a fork of the source session. Codex summarizes the
+//! board transcript in a separate ephemeral session.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -14,6 +13,10 @@ use std::time::Duration;
 
 use nodus_domain::js;
 use nodus_domain::{SummarizePhase, SummarizeProgress, SummaryResult};
+use nodus_platform::Env;
+use nodus_platform::env::{EnvMap, require_codex};
+use nodus_platform::process::Signal;
+use nodus_platform::runner::{RunRequest, Runner};
 
 use crate::claude::{self, ClaudeCall, RunError};
 
@@ -22,7 +25,7 @@ pub const CONCURRENCY: usize = 3;
 /// A fork is stopped after this long (SESS-171).
 pub const TIMEOUT: Duration = Duration::from_millis(5 * 60 * 1000);
 
-pub const SUMMARY_PROMPT: &str = "Write a handoff summary of this session so that a NEW Claude Code session, with no access to this conversation, can pick up the work.
+pub const SUMMARY_PROMPT: &str = "Write a handoff summary of this session so that a new AI session, with no access to this conversation, can pick up the work.
 
 Cover, under short markdown headings:
 - Goal: what the user is trying to achieve.
@@ -38,7 +41,7 @@ Answer from the conversation alone: do not call tools, run commands, or change f
 pub fn focused_summary_prompt(focus: &str) -> String {
     let topic = nodus_domain::json::to_string(&js::collapse_spaces(js::trim(focus))).expect("a string serializes");
     format!(
-        "Write a handoff summary of what this session did about {topic}, so that a NEW Claude Code session, with no access to this conversation, can pick up that work.
+        "Write a handoff summary of what this session did about {topic}, so that a new AI session, with no access to this conversation, can pick up that work.
 
 Cover only what relates to {topic}, under short markdown headings:
 - What was asked: what the user wanted done about it.
@@ -56,16 +59,21 @@ If the session only touched on it in passing, say so in a sentence or two instea
 pub struct SummarizeTarget {
     pub session_id: String,
     pub title: String,
+    pub cwd: PathBuf,
+    pub source: SummarySource,
 }
 
-/// Summarizes each session with `claude`, three at a time, in the project
-/// folder `cwd`, reporting each one's progress. Results come back in the
-/// order asked; a session that couldn't be summarized has its `error` set
-/// (SESS-167…173). The caller finds `claude` first, failing the whole call
-/// without it (SESS-174).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SummarySource {
+    Claude,
+    Codex { transcript: PathBuf },
+}
+
+/// Summarizes each source with its provider, three at a time. Results stay
+/// in selection order and a provider failure is reported on its own row.
 pub async fn summarize_sessions(
-    claude: ClaudeCall<'_>,
-    cwd: &str,
+    runner: &dyn Runner,
+    env: &Env,
     targets: &[SummarizeTarget],
     request_id: &str,
     on_progress: &(dyn Fn(SummarizeProgress) + Send + Sync),
@@ -101,6 +109,7 @@ pub async fn summarize_sessions(
     }
 
     // SESS-169: each worker takes the next session as it finishes one.
+    let spawn_env = env.spawn_env();
     let next = AtomicUsize::new(0);
     let worker = || async {
         loop {
@@ -109,7 +118,12 @@ pub async fn summarize_sessions(
                 return;
             };
             progress(&target.session_id, SummarizePhase::Running, None);
-            let outcome = summarize_one(claude, Path::new(cwd), &target.session_id, &prompt).await;
+            let outcome = match &target.source {
+                SummarySource::Claude => summarize_claude(runner, env, &spawn_env, target, &prompt).await,
+                SummarySource::Codex { transcript } => {
+                    summarize_codex(runner, &spawn_env, &target.cwd, transcript, &prompt).await
+                }
+            };
             let mut all = results.lock().unwrap_or_else(PoisonError::into_inner);
             match outcome {
                 Ok(summary) => {
@@ -131,11 +145,23 @@ pub async fn summarize_sessions(
 }
 
 /// One fork, asked for its summary (SESS-170…172).
-async fn summarize_one(claude: ClaudeCall<'_>, cwd: &Path, session_id: &str, prompt: &str) -> Result<String, String> {
+async fn summarize_claude(
+    runner: &dyn Runner,
+    env: &Env,
+    spawn_env: &EnvMap,
+    target: &SummarizeTarget,
+    prompt: &str,
+) -> Result<String, String> {
+    let program = runner.claude(env).map_err(|e| e.to_string())?;
+    let call = ClaudeCall {
+        runner,
+        program: &program,
+        env: spawn_env,
+    };
     let args: Vec<String> = [
         "-p",
         "--resume",
-        session_id,
+        &target.session_id,
         "--fork-session",
         "--no-session-persistence",
         "--output-format",
@@ -144,7 +170,7 @@ async fn summarize_one(claude: ClaudeCall<'_>, cwd: &Path, session_id: &str, pro
     ]
     .map(str::to_owned)
     .to_vec();
-    let finished = match claude::run(claude, &args, cwd, TIMEOUT).await {
+    let finished = match claude::run(call, &args, &target.cwd, TIMEOUT).await {
         Ok(finished) => finished,
         Err(RunError::TimedOut) => return Err("Timed out after 5 minutes".into()),
         Err(RunError::Spawn(message)) => return Err(message),
@@ -154,6 +180,54 @@ async fn summarize_one(claude: ClaudeCall<'_>, cwd: &Path, session_id: &str, pro
         Some(summary) if !summary.is_empty() => Ok(summary.to_owned()),
         _ => Err(claude::failure(parsed.as_ref(), &finished)),
     }
+}
+
+/// Use the board's saved conversation so stopped cards and cards whose
+/// original Codex thread has since been cleared can both contribute.
+async fn summarize_codex(
+    runner: &dyn Runner,
+    env: &EnvMap,
+    cwd: &Path,
+    transcript: &Path,
+    prompt: &str,
+) -> Result<String, String> {
+    let cli = require_codex(env)?;
+    let history =
+        std::fs::read_to_string(transcript).map_err(|err| format!("Could not read the Codex conversation: {err}"))?;
+    let request = RunRequest::new(cli.file)
+        .args(cli.args)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "-",
+        ])
+        .cwd(cwd)
+        .env(env.clone())
+        .stdin(format!("{prompt}\n\nSource conversation (JSONL):\n{history}"))
+        .timeout(TIMEOUT)
+        .kill_signal(Signal::KILL);
+    let output = runner.run(request).await.map_err(|err| err.to_string())?;
+    if output.timed_out {
+        return Err("Timed out after 5 minutes".into());
+    }
+    if !output.succeeded() {
+        let stderr = output.stderr_text();
+        return Err(stderr.trim().lines().last().map_or_else(
+            || match output.code() {
+                Some(code) => format!("Codex exited with code {code}"),
+                None => "Codex was interrupted".into(),
+            },
+            str::to_owned,
+        ));
+    }
+    let summary = output.stdout_text().trim().to_owned();
+    if summary.is_empty() {
+        return Err("Codex returned an empty summary".into());
+    }
+    Ok(summary)
 }
 
 /// Runs the workers together on this task, polling them in order, so they
@@ -192,8 +266,7 @@ mod tests {
     #[cfg(unix)]
     mod with_a_stand_in {
         use nodus_domain::SummarizePhase::{Done, Error, Queued, Running};
-        use nodus_platform::env::EnvMap;
-        use nodus_platform::runner::{LocalRunner, Program};
+        use nodus_platform::runner::LocalRunner;
 
         use super::*;
         use crate::claude::stand_in;
@@ -201,17 +274,15 @@ mod tests {
         /// [`summarize_sessions`] with this `claude`, run here.
         async fn summarize_with(
             claude: &Path,
-            cwd: &str,
             targets: &[SummarizeTarget],
             on_progress: &(dyn Fn(SummarizeProgress) + Send + Sync),
             focus: Option<&str>,
         ) -> Vec<SummaryResult> {
-            let call = ClaudeCall {
-                runner: &LocalRunner,
-                program: &Program::from(claude),
-                env: &EnvMap::new(),
-            };
-            summarize_sessions(call, cwd, targets, "r", on_progress, focus).await
+            let env = Env::given(
+                EnvMap::from([("PATH".into(), claude.parent().unwrap().display().to_string())]),
+                None,
+            );
+            summarize_sessions(&LocalRunner, &env, targets, "r", on_progress, focus).await
         }
 
         fn phases(events: &Mutex<Vec<SummarizeProgress>>) -> Vec<(String, SummarizePhase, Option<String>)> {
@@ -223,11 +294,13 @@ mod tests {
                 .collect()
         }
 
-        fn targets(ids: &[&str]) -> Vec<SummarizeTarget> {
+        fn targets(cwd: &str, ids: &[&str]) -> Vec<SummarizeTarget> {
             ids.iter()
                 .map(|id| SummarizeTarget {
                     session_id: (*id).into(),
                     title: format!("Title {id}"),
+                    cwd: cwd.into(),
+                    source: SummarySource::Claude,
                 })
                 .collect()
         }
@@ -244,7 +317,7 @@ printf '{"type":"result","is_error":false,"result":"  Summary of %s  "}' "$3""#,
             let events = Mutex::new(Vec::new());
             let record = |p: SummarizeProgress| events.lock().unwrap().push(p);
             let cwd = dir.path().to_str().unwrap();
-            let results = summarize_with(&claude, cwd, &targets(&["a", "bad", "c", "d"]), &record, None).await;
+            let results = summarize_with(&claude, &targets(cwd, &["a", "bad", "c", "d"]), &record, None).await;
             let summaries: Vec<(&str, &str, Option<&str>)> = results
                 .iter()
                 .map(|r| (r.session_id.as_str(), r.summary.as_str(), r.error.as_deref()))
@@ -301,8 +374,8 @@ printf '{"type":"result","is_error":false,"result":"  Summary of %s  "}' "$3""#,
             let claude = stand_in::write(dir.path(), r#"echo '{"result":"ok"}'"#);
             let cwd = dir.path().to_str().unwrap();
             let ignore = |_: SummarizeProgress| {};
-            summarize_with(&claude, cwd, &targets(&["a"]), &ignore, Some(" auth ")).await;
-            summarize_with(&claude, cwd, &targets(&["b"]), &ignore, Some("  ")).await;
+            summarize_with(&claude, &targets(cwd, &["a"]), &ignore, Some(" auth ")).await;
+            summarize_with(&claude, &targets(cwd, &["b"]), &ignore, Some("  ")).await;
             let calls = stand_in::calls(dir.path());
             let prompt_for = |id: &str| calls.iter().find(|c| c[2] == id).unwrap()[7].clone();
             assert_eq!(prompt_for("a"), focused_summary_prompt("auth"));
@@ -318,7 +391,7 @@ printf '{"type":"result","is_error":false,"result":"  Summary of %s  "}' "$3""#,
             );
             let ignore = |_: SummarizeProgress| {};
             let cwd = dir.path().to_str().unwrap();
-            let results = summarize_with(&claude, cwd, &targets(&["a", "b"]), &ignore, None).await;
+            let results = summarize_with(&claude, &targets(cwd, &["a", "b"]), &ignore, None).await;
             assert_eq!(results[0].error.as_deref(), Some("Credit balance is too low"));
             // A blank result is no summary, and is itself the reason given.
             assert_eq!(results[1].error.as_deref(), Some("   "));
@@ -330,16 +403,19 @@ printf '{"type":"result","is_error":false,"result":"  Summary of %s  "}' "$3""#,
             let claude = stand_in::write(dir.path(), "exit 0");
             let ignore = |_: SummarizeProgress| {};
             let cwd = dir.path().to_str().unwrap();
-            let results = summarize_with(&claude, cwd, &targets(&["a"]), &ignore, None).await;
+            let results = summarize_with(&claude, &targets(cwd, &["a"]), &ignore, None).await;
             assert_eq!(results[0].error.as_deref(), Some("claude exited with code 0"));
         }
 
         #[tokio::test]
         async fn fails_a_session_whose_claude_wont_start() {
             let ignore = |_: SummarizeProgress| {};
-            let missing = Path::new("/nowhere/claude");
-            let results = summarize_with(missing, "/", &targets(&["a"]), &ignore, None).await;
-            assert_eq!(results[0].error.as_deref(), Some("spawn /nowhere/claude ENOENT"));
+            let dir = tempfile::TempDir::new().unwrap();
+            let cli = stand_in::write(dir.path(), "exit 0");
+            let env = Env::given(EnvMap::from([("PATH".into(), dir.path().display().to_string())]), None);
+            std::fs::remove_file(&cli).unwrap();
+            let results = summarize_sessions(&LocalRunner, &env, &targets("/", &["a"]), "r", &ignore, None).await;
+            assert_eq!(results[0].error, Some(format!("spawn {} ENOENT", cli.display())));
         }
 
         #[tokio::test(start_paused = true)]
@@ -348,7 +424,7 @@ printf '{"type":"result","is_error":false,"result":"  Summary of %s  "}' "$3""#,
             let claude = stand_in::write(dir.path(), "sleep 600");
             let ignore = |_: SummarizeProgress| {};
             let cwd = dir.path().to_str().unwrap();
-            let results = summarize_with(&claude, cwd, &targets(&["a"]), &ignore, None).await;
+            let results = summarize_with(&claude, &targets(cwd, &["a"]), &ignore, None).await;
             assert_eq!(results[0].error.as_deref(), Some("Timed out after 5 minutes"));
         }
     }

@@ -53,6 +53,8 @@ pub fn card_title(card: Option<&SessionCard>) -> String {
     }
     if card.node.kind == Some(SessionKind::Terminal) {
         "Terminal".into()
+    } else if card.node.kind == Some(SessionKind::Codex) {
+        "New Codex session".into()
     } else {
         "New session".into()
     }

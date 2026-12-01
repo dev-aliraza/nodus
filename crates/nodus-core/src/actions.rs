@@ -89,11 +89,29 @@ impl ActionsApi<'_> {
     /// name, icon and prompt, in the project's folder, once the login
     /// shell's environment is in. A global one fits any repository.
     pub async fn draft(&self, project_id: &str, description: &str, global: bool) -> CommandResult<ActionDraft> {
+        let choice = self.nodus.settings().get().await.session_choice();
+        self.draft_with_choice(project_id, description, global, &choice).await
+    }
+
+    pub async fn draft_with_choice(
+        &self,
+        project_id: &str,
+        description: &str,
+        global: bool,
+        choice: &nodus_domain::SessionChoice,
+    ) -> CommandResult<ActionDraft> {
+        if choice.provider == nodus_domain::SessionProvider::Codex && self.nodus.inner.hosted().is_some() {
+            return Err(crate::CommandError::new(
+                "actions:draft",
+                "OpenAI Codex sessions require a local project.",
+            ));
+        }
         if let Some(route) = self.nodus.route_project(project_id) {
             return route
                 .call(Request::ActionsDraft {
                     project_id: project_id.to_owned(),
                     description: description.to_owned(),
+                    ai: Some(choice.clone()),
                     global,
                 })
                 .await;
@@ -108,9 +126,16 @@ impl ActionsApi<'_> {
                     .store
                     .read(|state| state.project(project_id).map(|p| PathBuf::from(&p.repo_path)))
                     .on(CHANNEL)?;
-                nodus_actions::draft_action(&*self.nodus.inner.runner, &env, &repo, description, global)
-                    .await
-                    .on(CHANNEL)
+                nodus_actions::draft_action_with_choice(
+                    &*self.nodus.inner.runner,
+                    &env,
+                    &repo,
+                    description,
+                    global,
+                    choice,
+                )
+                .await
+                .on(CHANNEL)
             })
             .await
     }

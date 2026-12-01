@@ -57,13 +57,13 @@ const RESET_AHEAD_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 const NEW_ACCOUNT_EVERY_MS: f64 = 30.0 * 60.0 * 1000.0;
 /// What a session's start fails with while it may only go back to the
 /// accounts it has run on and none of those is free (SRV-106).
-pub(crate) const NO_ACCOUNT_YET: &str = "This session moved to another Claude account less than 30 minutes ago, and the ones it has run on are at their limit. It can go on once one is free, or in half an hour.";
+pub(crate) const NO_ACCOUNT_YET: &str = "This session moved to another AI account less than 30 minutes ago, and the ones it has run on are at their limit. It can go on once one is free, or in half an hour.";
 /// The longest label.
 const LABEL_CHARS: usize = 64;
 /// The longest token taken: `claude setup-token`'s are about a hundred.
 const TOKEN_CHARS: usize = 4096;
 /// What a start fails with while the pool is empty (SRV-101).
-pub(crate) const NO_ACCOUNTS: &str = "No Claude accounts yet. Add one in Settings → Servers.";
+pub(crate) const NO_ACCOUNTS: &str = "No AI accounts yet. Add one in Settings → Servers.";
 /// The `error`s of a failed turn that mean the account itself stopped
 /// working (SRV-103).
 const FAILED_ERRORS: [&str; 3] = ["authentication_failed", "account_on_hold", "billing_error"];
@@ -550,7 +550,7 @@ impl Pool {
         );
         self.auth.notify(
             nodus_wire::ACCOUNT_FAILED,
-            format!("{label}'s Claude account stopped working."),
+            format!("{label}'s AI account stopped working."),
         );
         self.changed();
     }
@@ -609,8 +609,8 @@ impl Pool {
             },
         );
         let note = match self.next_reset() {
-            Some(at) => format!("Waiting for a Claude account until {}", reset_text(at, now_ms())),
-            None => "Waiting for a Claude account".to_owned(),
+            Some(at) => format!("Waiting for an AI account until {}", reset_text(at, now_ms())),
+            None => "Waiting for an AI account".to_owned(),
         };
         nodus.note_account(session_id, Some(&note));
     }
@@ -726,7 +726,7 @@ async fn sleep(wait: Option<Duration>) {
     }
 }
 
-const NO_SUCH_ACCOUNT: &str = "No such Claude account";
+const NO_SUCH_ACCOUNT: &str = "No such AI account";
 
 fn check_label(label: &str) -> Result<String, String> {
     let label = label.trim();
@@ -764,8 +764,8 @@ fn none_free(accounts: &[Stored], now: f64) -> String {
         .filter_map(|a| a.resets_at)
         .reduce(f64::min);
     match next {
-        Some(at) => format!("Every Claude account is at its limit until {}.", reset_text(at, now)),
-        None => "Every Claude account has stopped working. Add one in Settings → Servers.".to_owned(),
+        Some(at) => format!("Every AI account is at its limit until {}.", reset_text(at, now)),
+        None => "Every AI account has stopped working. Add one in Settings → Servers.".to_owned(),
     }
 }
 
@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Every Claude account is at its limit until {}.",
+                "Every AI account is at its limit until {}.",
                 reset_text(now + 3_600_000.0, now)
             )
         );
@@ -960,7 +960,7 @@ mod tests {
             failed
                 .pick(None)
                 .unwrap_err()
-                .starts_with("Every Claude account has stopped working")
+                .starts_with("Every AI account has stopped working")
         );
     }
 

@@ -24,7 +24,10 @@ impl Inner {
     /// repository, or one Claude Code doesn't trust yet: that card starts in
     /// the project's folder, where Claude Code asks about trust as it would.
     pub(crate) async fn claim_worktree(&self, project: &Project, node: &BoardNode, run: bool) -> Option<String> {
-        if self.hosted().is_some() || project.worktrees != Some(true) || run || node.kind == Some(SessionKind::Terminal)
+        if self.hosted().is_some()
+            || project.worktrees != Some(true)
+            || run
+            || matches!(node.kind, Some(SessionKind::Terminal | SessionKind::Codex))
         {
             return None;
         }
@@ -43,6 +46,31 @@ impl Inner {
             }
         });
         name
+    }
+
+    /// Codex exec runs in its working directory. Make the checkout before
+    /// launch and record it so all later turns use the same branch.
+    pub(crate) async fn codex_worktree(&self, project: &Project, node: &mut BoardNode) -> Result<(), String> {
+        if project.worktrees != Some(true) {
+            return Ok(());
+        }
+        let root = worktree::git_root(Path::new(&project.repo_path))
+            .ok_or("A Codex card worktree requires a Git repository.")?;
+        let made = worktree::for_card(&root, &node.session_id);
+        self.git_ok(
+            &self.env().await.spawn_env(),
+            &root,
+            &["worktree", "add", "-b", &made.branch, &made.path, "HEAD"],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        node.set_worktree(Some(&made));
+        self.store.update(|state| {
+            if let Some(card) = state.board_mut(&project.id).nodes.get_mut(&node.session_id) {
+                card.set_worktree(Some(&made));
+            }
+        });
+        Ok(())
     }
 
     /// SESS-220: a card that left the board takes the worktree Claude Code

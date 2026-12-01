@@ -54,7 +54,7 @@ pub const SLIDES: &[Slide] = &[
     Slide {
         version: "1.0.25",
         title: "Goals that check in",
-        text: "Give Claude a goal, like 4% signup conversion. It works on it for days and shows how far along.",
+        text: "Give AI a goal, like 4% signup conversion. It works on it for days and shows how far along.",
         light: shot!("1.0.25-goals-light"),
         dark: shot!("1.0.25-goals-dark"),
     },
@@ -103,21 +103,21 @@ pub const SLIDES: &[Slide] = &[
     Slide {
         version: "1.0.21",
         title: "Send it now",
-        text: "Queued something while Claude works? Send now hands it to Claude at its next step.",
+        text: "Queued something while AI works? Send now hands it to AI at its next step.",
         light: shot!("1.0.21-send-now-light"),
         dark: shot!("1.0.21-send-now-dark"),
     },
     Slide {
         version: "1.0.20",
         title: "Pick the model",
-        text: "Choose Claude’s model and how hard it thinks, from the chat or the prompt bar.",
+        text: "Choose the AI model and reasoning effort, from the chat or the prompt bar.",
         light: shot!("1.0.20-model-light"),
         dark: shot!("1.0.20-model-dark"),
     },
     Slide {
         version: "1.0.19",
-        title: "Claude sees the board",
-        text: "Claude looks at your pictures and sketches, then circles, marks and adds to them.",
+        title: "AI sees the board",
+        text: "AI looks at your pictures and sketches, then circles, marks and adds to them.",
         light: shot!("1.0.19-see-light"),
         dark: shot!("1.0.19-see-dark"),
     },
@@ -130,8 +130,8 @@ pub const SLIDES: &[Slide] = &[
     },
     Slide {
         version: "1.0.18",
-        title: "Watch Claude work",
-        text: "Dots wind while Claude works, the line names each step, and replies settle in word by word.",
+        title: "Watch AI work",
+        text: "Dots wind while AI works, the line names each step, and replies settle in word by word.",
         light: shot!("1.0.18-working-light"),
         dark: shot!("1.0.18-working-dark"),
     },
@@ -152,7 +152,7 @@ pub const SLIDES: &[Slide] = &[
     Slide {
         version: "1.0.16",
         title: "Frame your work",
-        text: "Select a few things and press {⌥⌘G}. Claude names the frame, and it all moves together.",
+        text: "Select a few things and press {⌥⌘G}. AI names the frame, and it all moves together.",
         light: shot!("1.0.16-frames-light"),
         dark: shot!("1.0.16-frames-dark"),
     },
@@ -165,7 +165,7 @@ pub const SLIDES: &[Slide] = &[
     },
     Slide {
         version: "1.0.16",
-        title: "Talk to Claude",
+        title: "Talk to AI",
         text: "The mic now sits in the chat box, right beside Send.",
         light: shot!("1.0.16-mic-light"),
         dark: shot!("1.0.16-mic-dark"),

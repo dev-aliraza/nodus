@@ -604,6 +604,21 @@ impl Render for ActionDialogView {
                     .px(px(22.))
                     .py(px(16.))
                     .overflow_y_scroll()
+                    .child(crate::provider_picker::controls(
+                        &self.state,
+                        &self.choice,
+                        Some(std::rc::Rc::new({
+                            let view = cx.weak_entity();
+                            move |choice, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.choice = choice;
+                                    cx.notify();
+                                });
+                            }
+                        })),
+                        None,
+                        cx,
+                    ))
                     .children(body),
             )
             .children(error)

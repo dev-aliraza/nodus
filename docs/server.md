@@ -16,7 +16,7 @@ A Nodus server runs your projects' boards and Claude Code sessions on a Linux ma
 - Root on it, through `sudo`.
 - [Tailscale](https://tailscale.com), recommended. The server listens only on its Tailscale address, or on `127.0.0.1` for an SSH tunnel. Without it, each preview of a dev server a session starts needs a tunnel of its own.
 - A GitHub account that can create a GitHub App for the account or organization that owns your repositories.
-- The Nodus app on each member's Mac or Windows PC. Keep the app and the server on the same version. Whoever adds a Claude account needs Claude Code on their own computer, for `claude setup-token`.
+- The Nodus app on each member's Mac, Windows PC or [Linux desktop](../README.md#linux-desktop). Keep the app and the server on the same version. Whoever adds a Claude account needs Claude Code on their own computer, for `claude setup-token`.
 
 ## Install
 

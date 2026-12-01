@@ -691,6 +691,7 @@ async fn a_view_starts_its_brain_and_a_relaunch_adopts_the_host() {
         .create(
             &project.id,
             &CreateViewOptions {
+                ai: None,
                 description: "Show the open issues".into(),
                 x: 100.4,
                 y: 200.0,
@@ -1001,7 +1002,7 @@ async fn a_model_switch_starts_claude_again_on_it() {
         .set_model(&project.id, &id, ModelSwitch::Model(Some(SessionModel::Haiku)))
         .await
         .unwrap_err();
-    assert_eq!(err.message(), "Claude is asking you something. Answer it, then switch.");
+    assert_eq!(err.message(), "AI is asking you something. Answer it, then switch.");
     assert_eq!(node().await.model(), None);
 
     world.stop(nodus).await;
@@ -1063,6 +1064,7 @@ async fn remote_control_starts_the_cards_but_not_a_brain() {
         .create(
             &project.id,
             &CreateViewOptions {
+                ai: None,
                 description: "Show the open issues".into(),
                 x: 0.0,
                 y: 400.0,

@@ -279,8 +279,7 @@ impl PanelSlot {
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
             inactive_frame_interval: None,
-            app_id: Some("dev.saleem.nodus".into()),
-            ..WindowOptions::default()
+            ..window::app_window_options()
         };
         let mut view = None;
         let Ok(handle) = cx.open_window(options, |window, cx| {

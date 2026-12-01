@@ -189,11 +189,11 @@ impl ActionDialog {
     pub fn subtitle(&self) -> &'static str {
         match (self.automation, self.step) {
             // SCHED-045
-            (true, Step::Describe) => "Say what it should do and when. Claude writes the prompt each run follows.",
+            (true, Step::Describe) => "Say what it should do and when. AI writes the prompt each run follows.",
             (true, Step::Review) => {
                 "Each time, a session runs this prompt in auto mode, beside its tile on the board. It goes when it’s done."
             }
-            (false, Step::Describe) => "Say what the button should do. Claude writes the prompt each press runs.",
+            (false, Step::Describe) => "Say what the button should do. AI writes the prompt each press runs.",
             (false, Step::Review) => {
                 "Each press runs a session on this prompt in auto mode, beside its button. It goes when it’s done."
             }
@@ -232,7 +232,7 @@ impl ActionDialog {
     /// ACT-071.
     pub fn scope_hint(&self) -> &'static str {
         if self.global {
-            "A global button, in the actions rail of all your projects. Claude writes its prompt to work in any repository."
+            "A global button, in the actions rail of all your projects. AI writes its prompt to work in any repository."
         } else {
             "Only this project has it."
         }
@@ -276,7 +276,7 @@ impl ActionDialog {
         ActionIcon::parse(&self.icon)
     }
 
-    /// ACT-072: `Draft with Claude`. Nothing without a description or while a
+    /// ACT-072: `Draft with AI`. Nothing without a description or while a
     /// draft is in flight.
     pub fn begin_draft(&mut self) -> Option<DraftRequest> {
         let what = trim(&self.description);
@@ -322,7 +322,7 @@ impl ActionDialog {
                     });
                 }
             }
-            Err(message) => self.error = Some(format!("Claude couldn’t draft it: {message}")),
+            Err(message) => self.error = Some(format!("AI couldn’t draft it: {message}")),
         }
         self.drafting = false;
     }
@@ -520,11 +520,7 @@ impl ActionDialog {
     pub fn primary_button(&self) -> Button {
         match self.step {
             Step::Describe => Button {
-                label: if self.drafting {
-                    "Drafting…"
-                } else {
-                    "Draft with Claude"
-                },
+                label: if self.drafting { "Drafting…" } else { "Draft with AI" },
                 enabled: !trim(&self.description).is_empty()
                     && !self.drafting
                     && !(self.automation && self.when_unclear),
@@ -573,7 +569,7 @@ mod tests {
         assert_eq!(new.title(), "New action");
         assert_eq!(
             new.subtitle(),
-            "Say what the button should do. Claude writes the prompt each press runs."
+            "Say what the button should do. AI writes the prompt each press runs."
         );
         assert_eq!(new.back_button(), None);
         let edit = ActionDialog::new(Some(existing()));
@@ -586,7 +582,7 @@ mod tests {
         assert_eq!(ActionDialog::new(Some(odd)).selected_icon(), None);
         assert_eq!(
             edit.scope_hint(),
-            "A global button, in the actions rail of all your projects. Claude writes its prompt to work in any repository."
+            "A global button, in the actions rail of all your projects. AI writes its prompt to work in any repository."
         );
         assert_eq!(
             edit.back_button(),
@@ -643,7 +639,7 @@ mod tests {
         assert_eq!(
             d.error.as_deref(),
             Some(
-                "Claude couldn’t draft it: Error invoking remote method 'actions:draft': Error: Drafting the button took too long"
+                "AI couldn’t draft it: Error invoking remote method 'actions:draft': Error: Drafting the button took too long"
             )
         );
         assert_eq!(

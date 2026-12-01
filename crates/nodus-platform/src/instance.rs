@@ -31,17 +31,24 @@ pub fn lock_name(user_data: &Path) -> String {
 
 /// Takes the folder's lock, or tells the app that has it (PLAT-007). On a
 /// Mac, always the first.
-pub fn acquire(user_data: &Path) -> Instance {
+pub fn acquire(user_data: &Path) -> std::io::Result<Instance> {
     #[cfg(windows)]
     {
-        windows::acquire(&lock_name(user_data))
+        Ok(windows::acquire(&lock_name(user_data)))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::acquire(user_data)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = user_data;
-        Instance::First(None)
+        Ok(Instance::First(None))
     }
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(windows)]
 mod windows {
@@ -103,10 +110,10 @@ mod tests {
         assert_ne!(a, lock_name(Path::new("/tmp/userData")));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn takes_no_lock_on_a_mac() {
-        assert!(matches!(acquire(Path::new("/tmp/userData")), Instance::First(None)));
-        assert!(matches!(acquire(Path::new("/tmp/userData")), Instance::First(None)));
+        assert!(matches!(acquire(Path::new("/tmp/userData")), Ok(Instance::First(None))));
+        assert!(matches!(acquire(Path::new("/tmp/userData")), Ok(Instance::First(None))));
     }
 }

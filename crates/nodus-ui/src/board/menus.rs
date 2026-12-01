@@ -631,7 +631,7 @@ impl BoardCanvas {
                 !can_refresh,
             ),
             disabled(
-                MenuItem::item("Ask Claude to change it…", Icon::Sparkles, move |_, cx| {
+                MenuItem::item("Ask AI to change it…", Icon::Sparkles, move |_, cx| {
                     crate::views::card::ask(&change, cx);
                 }),
                 self.project_id.is_empty(),

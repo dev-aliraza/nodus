@@ -147,13 +147,23 @@ fn script_json_writes_what_0_9_4_writes() {
 }
 
 #[test]
-fn builds_every_page_as_0_9_4_does() {
+fn preserves_legacy_page_markup_around_the_new_wheel_handler() {
+    fn around_wheel(page: &str) -> (&str, &str) {
+        let (before, handler) = page.split_once("  }, true);\n").unwrap();
+        let (_, after) = handler.split_once("  }, { passive: false });").unwrap();
+        (before, after)
+    }
+
     let fixtures = fixtures();
     let pages = fixtures["pages"].as_array().unwrap();
     assert!(pages.len() > 20);
     for case in pages {
         let html = case["html"].as_str().unwrap();
         let page = build_view_page(html, &boot_from(&case["boot"]));
-        assert_eq!(page, case["page"].as_str().unwrap(), "for {html:?}");
+        assert_eq!(
+            around_wheel(&page),
+            around_wheel(case["page"].as_str().unwrap()),
+            "for {html:?}"
+        );
     }
 }

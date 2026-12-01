@@ -15,6 +15,8 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<crate::SessionChoice>,
     pub id: String,
     pub title: String,
     /// What the user asked for, which its brain builds from.
@@ -219,6 +221,8 @@ pub struct ViewPatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateViewOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<crate::SessionChoice>,
     pub description: String,
     pub x: f64,
     pub y: f64,

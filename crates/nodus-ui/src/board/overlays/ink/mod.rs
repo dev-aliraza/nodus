@@ -65,8 +65,8 @@ pub enum InkTool {
 const TOOLS: [(InkTool, &str, Option<&str>); 9] = [
     (InkTool::Select, "Pointer", Some("Esc")),
     (InkTool::Loupe, "Loupe", Some("L")),
-    (InkTool::Bubble, "Ask Claude here", Some("B")),
-    (InkTool::Mic, "Speak to Claude here", Some("M")),
+    (InkTool::Bubble, "Ask AI here", Some("B")),
+    (InkTool::Mic, "Speak to AI here", Some("M")),
     (InkTool::Pen, "Pen", Some("P")),
     (InkTool::Shape, "Shape", Some("R")),
     (InkTool::Arrow, "Arrow", Some("A")),

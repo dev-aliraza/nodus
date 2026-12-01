@@ -22,6 +22,15 @@ fn action(id: &str, name: &str) -> ProjectAction {
     .unwrap()
 }
 
+fn codex_choice() -> nodus_domain::SessionChoice {
+    nodus_domain::SessionChoice {
+        provider: nodus_domain::SessionProvider::Codex,
+        permission: Some(nodus_domain::SessionPermission::Ask),
+        model: Some("fixture-model".into()),
+        effort: Some("high".into()),
+    }
+}
+
 fn board_changed() -> Event {
     Event::BoardChanged { project_id: "p".into() }
 }
@@ -195,6 +204,33 @@ async fn finishes_runs_that_ended_while_the_app_was_closed() {
 }
 
 #[tokio::test]
+async fn a_finished_automation_can_reopen_its_providers_transcript() {
+    let f = Fixture::new();
+    let dir = f.board.codex_directory(A).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = conversation("Check the build", "The build passed.", 1);
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(dir.join("chat.jsonl"), text).unwrap();
+    // The project's hidden list authorizes the lookup after finish_run removes its node.
+    assert!(f.board.transcript("p", A).unwrap().is_empty());
+    f.put(node(A, json!({"kind": "codex", "runOf": "build"})));
+    f.board.finish_run(A);
+    assert!(f.node(A).is_none());
+    assert_eq!(
+        f.board.transcript("p", A).unwrap().last().unwrap().text,
+        "The build passed."
+    );
+
+    f.put(node(B, json!({"runOf": "build"})));
+    f.talk(B, "Check the build", "Two tests failed.", 2);
+    f.board.finish_run(B);
+    assert_eq!(
+        f.board.transcript("p", B).unwrap().last().unwrap().text,
+        "Two tests failed."
+    );
+}
+
+#[tokio::test]
 async fn names_a_finished_run_by_its_title_when_the_action_is_gone() {
     let f = Fixture::new();
     f.put(node("r1", json!({ "runOf": "gone", "title": "Nightly" })));
@@ -339,45 +375,25 @@ async fn saves_node_patches() {
         )
         .unwrap();
     assert_eq!(f.node("term").map(|n| (n.archived, n.x)), Some((false, 7.0)));
-    // SESS-099: nothing dropped, nothing told.
-    assert!(f.events.take().is_empty());
+    assert_eq!(f.events.take(), [board_changed()]);
 }
 
 #[tokio::test]
-async fn drops_an_empty_session_instead_of_archiving_it() {
+async fn archiving_a_new_card_keeps_it_in_the_archive_until_restored() {
     let f = Fixture::new();
-    // A slash command only: nothing said.
-    f.write(
-        A,
-        &[json!({ "type": "user", "message": { "content": "<command-name>/init</command-name>" } })],
-    );
-    f.put(node(A, json!({ "x": 30, "y": 40 })));
-    // A brain with no conversation goes too: the empty check comes first.
-    f.put(node("brain", json!({ "viewOf": "v1" })));
-    f.store.update(|s| {
-        let note = json!({ "id": "n", "text": "", "color": "yellow", "x": 1, "y": 2, "sessionId": A, "createdAt": 3 });
-        s.board_mut("p")
-            .notes
-            .insert("n".into(), serde_json::from_value(note).unwrap());
-    });
-    let patches: Vec<NodePatch> = [A, "brain"]
-        .iter()
-        .map(|id| serde_json::from_value(json!({ "sessionId": id, "archived": true, "x": 999 })).unwrap())
-        .collect();
-    f.board.save_nodes("p", &patches).unwrap();
-    // SESS-091: dropped where it was, before it moved.
-    assert!(f.node(A).is_none() && f.node("brain").is_none());
-    let board = f.board_json();
+    f.put(node(A, json!({ "x": 800, "y": 900, "createdByApp": true })));
+    let archive = f.store.read(|s| s.board("p").unwrap().archive);
+    let patch = |archived| serde_json::from_value(json!({ "sessionId": A, "archived": archived })).unwrap();
+    f.board.save_nodes("p", &[patch(true)]).unwrap();
+    assert_eq!(f.sessions.log(), [format!("stop:{A}")]);
+    let card = f.board.load_board("p").unwrap().cards.remove(0);
+    assert!(card.node.archived);
     assert_eq!(
-        (board["notes"]["n"]["x"].as_f64(), board["notes"]["n"].get("sessionId")),
-        (Some(30.0), None)
+        (card.node.x, card.node.y),
+        nodus_board::archive::slot_position(archive, 0., 1.)
     );
-    assert_eq!(board["hidden"], json!([]));
-    assert_eq!(
-        f.sessions.log(),
-        [format!("stop+forget:{A}"), "stop+forget:brain".into()]
-    );
-    assert_eq!(f.events.take(), [board_changed()]);
+    f.board.save_nodes("p", &[patch(false)]).unwrap();
+    assert!(!f.node(A).unwrap().archived);
 }
 
 /// SESS-091: a transcript that's there but can't be read, as a server's
@@ -851,7 +867,9 @@ fn uuid_v4(id: &str) -> bool {
 async fn runs_an_action_by_its_name() {
     let f = Fixture::new();
     f.store.update(|s| {
-        s.projects[0].actions = Some(vec![action("a1", "Own")]);
+        let mut own = action("a1", "Own");
+        own.ai = Some(codex_choice());
+        s.projects[0].actions = Some(vec![own]);
         s.actions = Some(vec![action("a1", "Global twin"), action("g1", "Global")]);
     });
     let launcher = FakeLauncher::new(&f.store, None);
@@ -871,6 +889,9 @@ async fn runs_an_action_by_its_name() {
             (card.node.run_of.as_deref(), card.node.title.as_deref()),
             (Some(id), Some(name))
         );
+        if id == "a1" {
+            assert_eq!(nodus_domain::SessionChoice::of_node(&card.node), codex_choice());
+        }
         assert_eq!(
             launcher
                 .starts
@@ -1124,23 +1145,115 @@ async fn summarizes_only_sessions_with_a_conversation() {
     f.put(node("new", json!({ "title": "Fresh" })));
     let env = nodus_platform::Env::from_process();
     let ids = vec!["new".to_owned(), "missing".to_owned(), A.to_owned()];
-    // SESS-165, SESS-166, then SESS-174: no claude fails the whole call.
-    let err = f
+    let rows = f
         .board
         .summarize("p", &ids, "r1", None, &env, &LocalRunner)
         .await
-        .unwrap_err();
-    assert!(matches!(err, BoardError::NoClaude(_)));
-    let error = Some("This session has no conversation yet".to_owned());
-    let progress = |id: &str| {
-        Event::SummarizeProgress(SummarizeProgress {
+        .unwrap();
+    assert_eq!(rows[0].title, "Fresh");
+    assert_eq!(rows[1].title, "New session");
+    assert_eq!(rows[2].title, "Fix login");
+    let events = f.events.take();
+    for row in rows {
+        let reason = row.error.unwrap();
+        if row.session_id == A {
+            assert!(reason.contains("Claude Code CLI not found"));
+        } else {
+            assert_eq!(reason, "This session has no conversation yet");
+        }
+        assert!(events.contains(&Event::SummarizeProgress(SummarizeProgress {
             request_id: "r1".into(),
-            session_id: id.into(),
+            session_id: row.session_id,
             phase: SummarizePhase::Error,
-            error: error.clone(),
-        })
+            error: Some(reason),
+        })));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn context_handoffs_use_each_cards_provider_and_transcript() {
+    use nodus_platform::{Env, env::EnvMap};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let f = Fixture::new();
+    let bin = tempfile::tempdir().unwrap();
+    let install = |name: &str, body: &str| {
+        let path = bin.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     };
-    assert_eq!(f.events.take(), [progress("new"), progress("missing")]);
+    let env = || Env::given(EnvMap::from([("PATH".into(), bin.path().display().to_string())]), None);
+    for (id, reply) in [(A, "alpha decision"), (B, "beta decision")] {
+        f.put(node(id, json!({"kind":"codex"})));
+        let path = f.board.transcript_file("p", id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = conversation("What was decided?", reply, 1)
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(path, text).unwrap();
+    }
+    f.talk(C, "Legacy Claude card", "Claude answer", 1);
+    f.put(node(C, json!({})));
+    install(
+        "codex",
+        r#"
+[ "$*" = "exec --ephemeral --sandbox read-only --skip-git-repo-check -" ] || exit 3
+input=$(cat)
+case "$input" in
+    *'Cover only what relates to "decision"'*) ;;
+    *) exit 4 ;;
+esac
+case "$input" in
+    *"alpha decision"*"beta decision"*) exit 5 ;;
+    *"alpha decision"*) echo "Codex alpha" ;;
+    *"beta decision"*) echo "Codex beta" ;;
+    *) exit 6 ;;
+esac"#,
+    );
+    let ids = [B.to_owned(), A.to_owned()];
+    let rows = f
+        .board
+        .summarize("p", &ids, "codex-only", Some("decision"), &env(), &LocalRunner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].summary, "Codex beta");
+    assert_eq!(rows[1].summary, "Codex alpha");
+
+    install(
+        "claude",
+        &format!(
+            r#"
+[ "$2" = "--resume" ] && [ "$3" = "{C}" ] && [ "$4" = "--fork-session" ] || exit 7
+echo '{{"result":"Claude handoff"}}'"#
+        ),
+    );
+    let ids = [C.to_owned(), B.to_owned()];
+    let rows = f
+        .board
+        .summarize("p", &ids, "mixed", Some("decision"), &env(), &LocalRunner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].summary, "Claude handoff");
+    assert_eq!(rows[1].summary, "Codex beta");
+
+    install("codex", "echo 'Codex login required' >&2; exit 1");
+    let rows = f
+        .board
+        .summarize("p", &ids, "retry", None, &env(), &LocalRunner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].summary, "Claude handoff");
+    assert_eq!(rows[1].error.as_deref(), Some("Codex login required"));
+
+    fs::remove_file(bin.path().join("codex")).unwrap();
+    let rows = f
+        .board
+        .summarize("p", &[C.into()], "claude-only", None, &env(), &LocalRunner)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].summary, "Claude handoff");
 }
 
 #[tokio::test]
@@ -1176,6 +1289,7 @@ async fn a_goal_starts_its_session_reports_back_and_checks_in_when_due() {
     let launcher = FakeLauncher::new(&f.store, None);
     // GOAL-010, GOAL-011: its own session, in auto mode, on the first check-in.
     let new = NewGoal {
+        ai: Some(codex_choice()),
         mission: "Get signup conversion from 3.1% to 4%".into(),
         every: Some(10.0),
         at: Some((400.4, 100.0)),
@@ -1190,6 +1304,7 @@ async fn a_goal_starts_its_session_reports_back_and_checks_in_when_due() {
     assert_eq!((goal.status, goal.check_ins), (GoalStatus::Active, 1));
     let start = launcher.starts.lock().unwrap()[0].clone();
     assert_eq!(start.node.session_id, goal.session_id);
+    assert_eq!(nodus_domain::SessionChoice::of_node(&start.node), codex_choice());
     assert_eq!(start.node.auto_mode, Some(true));
     assert!(
         start
@@ -1255,6 +1370,7 @@ async fn a_session_becomes_a_goal_and_gets_its_first_check_in() {
     let launcher = FakeLauncher::new(&f.store, None);
     // GOAL-012: that session's, its tile beside it, the first check-in sent into it.
     let new = NewGoal {
+        ai: None,
         mission: "Move the migration to Postgres".into(),
         every: None,
         at: None,
@@ -1310,7 +1426,8 @@ async fn a_coordinator_hears_from_its_members_and_starts_sessions_inside() {
     // COORD-012: its own session, in auto mode, on what it should look after.
     let opts = CreateSessionOptions {
         initial_prompt: Some("Release in batches.".into()),
-        ..at(900.0)
+        x: 900.0,
+        ..codex_choice().options()
     };
     let card = f.board.create_coordinator("p", &opts, &launcher).await.unwrap();
     let c = card.node.session_id.clone();
@@ -1334,6 +1451,8 @@ async fn a_coordinator_hears_from_its_members_and_starts_sessions_inside() {
         .node
         .session_id;
     let node = f.node(&inside).unwrap();
+    assert_eq!(nodus_domain::SessionChoice::of_node(&card.node), codex_choice());
+    assert_eq!(nodus_domain::SessionChoice::of_node(&node), codex_choice());
     assert!(node.inside());
     assert_eq!(node.started_by().as_deref(), Some(c.as_str()));
     assert_eq!(
@@ -1392,4 +1511,28 @@ async fn a_coordinator_hears_from_its_members_and_starts_sessions_inside() {
     assert!(f.board.coordinator("p").is_none());
     assert!(!f.node(&inside).unwrap().inside());
     assert!(!f.board.reports_to_coordinator(&member));
+}
+
+#[tokio::test]
+async fn reads_and_searches_a_codex_cards_own_transcript() {
+    let fixture = Fixture::new();
+    fixture.put(node(A, json!({"kind":"codex","createdByApp":true})));
+    let dir = fixture.board.codex_directory(A).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let text: String = conversation("Review the catalog", "The catalog is searchable", 1)
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(dir.join("chat.jsonl"), text).unwrap();
+    assert_eq!(fixture.board.session_title("p", A).unwrap(), "Review the catalog");
+    assert_eq!(fixture.board.transcript("p", A).unwrap().len(), 2);
+    let found = fixture.board.search("p", "searchable").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, A);
+    let project = fixture.board.load_board("p").unwrap().project;
+    assert!(!fixture.board.empty_for_archive(&project, &fixture.node(A).unwrap()));
+    let archive = serde_json::from_value(json!({"sessionId":A,"archived":true})).unwrap();
+    fixture.board.save_nodes("p", &[archive]).unwrap();
+    assert!(fixture.board.load_board("p").unwrap().cards[0].node.archived);
+    assert_eq!(fixture.board.transcript("p", A).unwrap().len(), 2);
 }

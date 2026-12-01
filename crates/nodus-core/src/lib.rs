@@ -54,6 +54,7 @@ mod actions;
 mod app;
 mod board;
 mod capture;
+mod codex;
 mod coordinator;
 #[cfg(test)]
 mod core_tests;

@@ -309,6 +309,7 @@ impl CaptureHandlers for CoreCapture {
     fn create_view(&self, project_id: &str, description: &str, at: Point) -> BoxFuture<'_, Result<String, String>> {
         let project_id = project_id.to_owned();
         let opts = CreateViewOptions {
+            ai: None,
             description: description.to_owned(),
             x: at.x,
             y: at.y,

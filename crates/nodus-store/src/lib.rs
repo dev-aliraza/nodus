@@ -12,6 +12,7 @@
 //! doesn't know are kept rather than dropped, and a file it can't read is
 //! moved aside rather than written over.
 
+pub mod codex_input;
 mod paths;
 mod records;
 mod state;

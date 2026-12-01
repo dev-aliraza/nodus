@@ -102,6 +102,7 @@ pub fn shell_html(view_id: &str, version: u32, title: &str, background: &str) ->
 /// Once a scale is drawn (the webview at its new size, a frame painted at
 /// it), the shell says so with its number (`{"s": n}`).
 const SCRIPT: &str = r#"(function(){
+var post=window.__nodusPost||function(text){window.ipc.postMessage(text);};
 var f=document.getElementById('f');
 addEventListener('message',function(e){
 if(e.source!==f.contentWindow)return;
@@ -111,10 +112,10 @@ var ua=navigator.userActivation;
 var activated=document.activeElement===f&&!!(ua&&ua.isActive);
 var text;
 try{text=JSON.stringify({m:d,activated:activated});}catch(err){return;}
-window.ipc.postMessage(text);
+post(text);
 });
-f.addEventListener('mouseenter',function(){window.ipc.postMessage('{"h":true}');});
-f.addEventListener('mouseleave',function(){window.ipc.postMessage('{"h":false}');});
+f.addEventListener('mouseenter',function(){post('{"h":true}');});
+f.addEventListener('mouseleave',function(){post('{"h":false}');});
 window.__nodusDeliver=function(m){if(f.contentWindow)f.contentWindow.postMessage(m,'*');};
 window.__nodusScale=function(z,w,h,n){
 f.style.width=w+'px';f.style.height=h+'px';f.style.transformOrigin='0 0';
@@ -122,7 +123,7 @@ f.style.transform=z===1?'':'scale('+z+')';
 var tries=0;
 (function drawn(){requestAnimationFrame(function(){
 if(++tries<30&&(Math.abs(innerWidth-w*z)>1.5||Math.abs(innerHeight-h*z)>1.5))return drawn();
-requestAnimationFrame(function(){window.ipc.postMessage('{"s":'+n+'}');});
+requestAnimationFrame(function(){post('{"s":'+n+'}');});
 });})();
 };
 window.__nodusFrame=function(src,title,bg){

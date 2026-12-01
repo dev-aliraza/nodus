@@ -54,7 +54,7 @@ pub use paths::{
 };
 pub use preview::{ReadError, read_transcript};
 pub use search::{SearchIndex, SearchTarget, match_ranges, query_terms, terms_pattern};
-pub use summarize::{SummarizeTarget, summarize_sessions};
+pub use summarize::{SummarizeTarget, SummarySource, summarize_sessions};
 pub use watch::{OnChange, Watcher};
 
 /// What the app has read of the transcripts under one home folder.
@@ -127,10 +127,15 @@ impl Transcripts {
     /// nothing was said in (SESS-091).
     pub fn try_session(&self, repo_path: &str, session_id: &str) -> std::io::Result<Option<DiscoveredSession>> {
         let file = self.transcript_path(repo_path, session_id);
-        if let Some(found) = self.read_session(session_id, &file) {
+        self.try_read_session(session_id, &file)
+    }
+
+    /// Read metadata at a provider-specific transcript path, preserving I/O failures.
+    pub fn try_read_session(&self, session_id: &str, file: &Path) -> std::io::Result<Option<DiscoveredSession>> {
+        if let Some(found) = self.read_session(session_id, file) {
             return Ok(Some(found));
         }
-        match std::fs::metadata(&file) {
+        match std::fs::metadata(file) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
             Ok(_) => Err(std::io::Error::new(

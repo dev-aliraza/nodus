@@ -23,6 +23,8 @@
 //! In state.json the ciphertext is base64 ([`encode_base64`], and Node's
 //! lenient [`decode_base64`] to read it).
 
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+mod linux;
 pub mod mac;
 pub mod win;
 
@@ -91,7 +93,7 @@ impl std::fmt::Debug for SafeStorage {
 
 impl SafeStorage {
     /// The OS's own: the Keychain on macOS, `<user_data>/Local State` and
-    /// DPAPI on Windows. Nothing is read until it's first used.
+    /// DPAPI on Windows, and Secret Service on the Linux desktop. Nothing is read until it's first used.
     pub fn system(user_data: &Path) -> Self {
         #[cfg(target_os = "macos")]
         {
@@ -105,7 +107,11 @@ impl SafeStorage {
                 win::SystemDpapi,
             ))
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        {
+            Self::from_scheme(linux::DesktopKey::new(user_data))
+        }
+        #[cfg(not(any(target_os = "macos", windows, all(target_os = "linux", feature = "linux-desktop"))))]
         {
             let _ = user_data;
             Self::unavailable()

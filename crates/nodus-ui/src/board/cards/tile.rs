@@ -1,7 +1,6 @@
 //! A scheduled action's tile on the board (spec 20, SCHED-030…SCHED-036):
 //! the clock with the ring that fills toward the next run, the action's name
-//! and schedule, when it runs next, and below a hairline what its last run
-//! said, with a dot until the user has looked.
+//! and schedule, followed by its five most recent runs.
 
 use std::rc::Rc;
 
@@ -40,25 +39,30 @@ pub fn state_line(node: &TileNode<'_>, now: f64) -> String {
     schedule::next_label_ms(s, now).map_or_else(String::new, |next| format!("Next {next}"))
 }
 
-/// What the last run said and when it ran (SCHED-034): `9:00`, `yesterday
+/// What this run said and when it ran (SCHED-034): `9:00`, `yesterday
 /// 9:00 · late`, `Tue 9:00 · by hand`.
-pub fn last_line(node: &TileNode<'_>, now: f64) -> Option<(String, String)> {
-    let last = node.tile.last.as_ref()?;
-    if node.running.is_some() && last.done_at.is_none() {
-        return None;
-    }
+fn run_line(last: &nodus_domain::TileRun, running: bool, now: f64) -> (String, String) {
     let message = last
         .message
         .clone()
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| if last.done_at.is_some() { "Finished" } else { "Ran" }.to_owned());
+        .unwrap_or_else(|| {
+            if last.done_at.is_some() {
+                "Finished"
+            } else if running {
+                "Running"
+            } else {
+                "Started"
+            }
+            .to_owned()
+        });
     let mut when = schedule::when_label_ms(last.due.unwrap_or(last.at), now);
     if last.late == Some(true) {
         when.push_str(" · ran late, Nodus was closed");
     } else if last.due.is_none() {
         when.push_str(" · run by hand");
     }
-    Some((message, when))
+    (message, when)
 }
 
 /// A tile node.
@@ -77,11 +81,6 @@ pub fn render(env: &Rc<BoardEnv>, node: &TileNode<'_>, window: &mut Window, cx: 
         _ => 0.0,
     };
     let state = state_line(node, now);
-    let last = last_line(node, now);
-    let unread = tile
-        .last
-        .as_ref()
-        .is_some_and(|l| l.done_at.is_some() && l.seen.is_none());
 
     // The board's own dot, whose ring stays round (CARD-012).
     let dot = node.running.map(|status| {
@@ -143,70 +142,75 @@ pub fn render(env: &Rc<BoardEnv>, node: &TileNode<'_>, window: &mut Window, cx: 
                     .child(state),
             ),
     );
-    let foot = match last {
-        Some((message, when)) => {
-            let actions = env.actions.clone();
-            let id = tile.id.clone();
-            div()
-                .id(ElementId::Name(format!("tile-last-{}", tile.id).into()))
-                .flex()
-                .gap(fu(7.))
-                .mx(fu(-6.))
-                .px(fu(6.))
-                .py(fu(4.))
-                .rounded(fu(6.))
-                .hover(|d| d.bg(t.bg_hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    actions.open_tile(&id, cx);
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .mt(fu(5.))
-                        .size(fu(6.))
-                        .rounded_full()
-                        .when(unread, |d| d.bg(t.accent)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(fu(12.))
-                                .line_height(fu(16.))
-                                .text_color(t.text_primary)
-                                .when(!unread, |d| d.text_color(t.text_secondary))
-                                .truncate()
-                                .child(message),
-                        )
-                        .child(
-                            div()
-                                .text_size(fu(11.))
-                                .line_height(fu(14.))
-                                .text_color(t.text_tertiary)
-                                .truncate()
-                                .child(when),
-                        ),
-                )
-                .into_any_element()
-        }
-        None => div()
-            .text_size(fu(12.))
-            .line_height(fu(16.))
+    let rows = tile.runs().enumerate().map(|(index, run)| {
+        let (message, when) = run_line(run, index == 0 && node.running.is_some(), now);
+        let unread = run.done_at.is_some() && run.seen.is_none();
+        let at = run.at;
+        let session = run.session_id.clone();
+        let actions = env.actions.clone();
+        let id = tile.id.clone();
+        div()
+            .id(ElementId::Name(format!("tile-run-{}-{index}", tile.id).into()))
+            .flex()
+            .gap(fu(7.))
+            .mx(fu(-6.))
+            .px(fu(6.))
             .py(fu(4.))
-            .text_color(t.text_tertiary)
-            .child(if node.running.is_some() {
-                "Its run is beside it."
-            } else {
-                "No runs yet."
+            .rounded(fu(6.))
+            .hover(|d| d.bg(t.bg_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                actions.open_tile(&id, &session, at, cx);
             })
-            .into_any_element(),
-    };
+            .child(
+                div()
+                    .flex_none()
+                    .mt(fu(5.))
+                    .size(fu(6.))
+                    .rounded_full()
+                    .when(unread, |d| d.bg(t.accent)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(fu(12.))
+                            .line_height(fu(16.))
+                            .text_color(t.text_primary)
+                            .when(!unread, |d| d.text_color(t.text_secondary))
+                            .truncate()
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .text_size(fu(11.))
+                            .line_height(fu(14.))
+                            .text_color(t.text_tertiary)
+                            .truncate()
+                            .child(when),
+                    ),
+            )
+            .into_any_element()
+    });
+    let foot = div().flex().flex_col().children(rows).when(tile.last.is_none(), |d| {
+        d.child(
+            div()
+                .text_size(fu(12.))
+                .line_height(fu(16.))
+                .py(fu(4.))
+                .text_color(t.text_tertiary)
+                .child(if node.running.is_some() {
+                    "Its run is beside it."
+                } else {
+                    "No runs yet."
+                }),
+        )
+    });
     div()
         .id(ElementId::Name(format!("tile-{}", tile.id).into()))
         .size_full()
@@ -246,6 +250,7 @@ mod tests {
             y: 0.0,
             handled: 0.0,
             last,
+            previous: Vec::new(),
             created_at: 0.0,
             extra: serde_json::Map::new(),
         }
@@ -277,7 +282,7 @@ mod tests {
         );
         let paused = action(&json!({ "every": 120, "paused": true }));
         assert_eq!(state_line(&node(&empty, &paused, None), 0.0), "Paused");
-        assert_eq!(last_line(&node(&empty, &a, None), 0.0), None);
+        assert_eq!(empty.runs().count(), 0);
         let ran = tile(Some(TileRun {
             session_id: "s".into(),
             at: 5.0,
@@ -287,7 +292,7 @@ mod tests {
             message: Some("3 PRs wait for review".into()),
             seen: None,
         }));
-        let (message, when) = last_line(&node(&ran, &a, None), 0.0).unwrap();
+        let (message, when) = run_line(ran.runs().next().unwrap(), false, 0.0);
         assert_eq!(message, "3 PRs wait for review");
         assert!(when.ends_with(" · ran late, Nodus was closed"), "{when}");
     }

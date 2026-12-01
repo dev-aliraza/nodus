@@ -68,7 +68,7 @@ impl Source {
 /// Claude Code's own commands, as of 2.1.281: name and description.
 const BUILT_IN: &[(&str, &str)] = &[
     ("add-dir", "Add a new working directory"),
-    ("advisor", "Let Claude consult a stronger model at key moments"),
+    ("advisor", "Let AI consult a stronger model at key moments"),
     ("artifacts", "Browse your published and shared artifacts"),
     ("autocompact", "Set how full the context gets before auto-summarizing"),
     (
@@ -91,7 +91,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("context", "Show current context usage"),
     (
         "copy",
-        "Copy Claude's last response to clipboard (or /copy N for the Nth-latest)",
+        "Copy AI's last response to clipboard (or /copy N for the Nth-latest)",
     ),
     ("diff", "Show uncommitted changes and what each turn changed"),
     ("doctor", "Health-check your setup and fix issues"),
@@ -102,7 +102,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("feedback", "Send feedback to Anthropic or report a bug"),
     ("focus", "Toggle focus view: just your prompt, summary, and response"),
     ("fork", "Spawn a background agent that inherits the full conversation"),
-    ("goal", "Set a goal Claude checks before stopping"),
+    ("goal", "Set a goal AI checks before stopping"),
     ("help", "Show help and available commands"),
     ("hooks", "View hook configurations for tool events"),
     ("ide", "Manage IDE integrations and show status"),
@@ -114,7 +114,7 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("keybindings", "Open your keyboard shortcuts file"),
     (
         "list-agents",
-        "List subagents, teammates, and other Claude sessions you can message",
+        "List subagents, teammates, and other AI sessions you can message",
     ),
     ("login", "Sign in with your Anthropic account"),
     ("logout", "Sign out from your Anthropic account"),

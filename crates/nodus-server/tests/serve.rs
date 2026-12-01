@@ -709,12 +709,9 @@ async fn a_folder_on_the_server_is_added_as_it_is() {
     server.stop();
 }
 
-/// SESS-091 on a server: archiving a card keeps it, archived, unless its
-/// session has no transcript at all. One `serve` can't read counts as said:
-/// before 1.0.28 Claude Code's 0600 transcripts in 0700 folders looked
-/// empty to it, and archiving removed the card and its worktree.
+/// The Archive action keeps a server card with any transcript state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn archiving_a_card_keeps_it_unless_nothing_was_said() {
+async fn archiving_a_card_keeps_it_even_before_its_first_message() {
     use std::os::unix::fs::OpenOptionsExt;
     let world = World::new();
     let server = world.serve();
@@ -783,7 +780,7 @@ async fn archiving_a_card_keeps_it_unless_nothing_was_said() {
     };
     assert_eq!(archived(&ids[0]), Some(true));
     assert_eq!(archived(&ids[1]), Some(true));
-    assert_eq!(archived(&ids[2]), None);
+    assert_eq!(archived(&ids[2]), Some(true));
     drop(app);
     server.stop();
 }

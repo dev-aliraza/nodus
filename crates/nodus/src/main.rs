@@ -4,6 +4,8 @@
 //!
 //! Ports `src/main/index.ts` and `src/main/menu.ts`.
 
+mod codex;
+
 fn main() {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -13,6 +15,14 @@ fn main() {
     // app's starts, so it has no window, menu or Dock icon (spec 02, HOST-035).
     if args.first().map(String::as_str) == Some("host") {
         std::process::exit(nodus_host::main(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("codex-session") {
+        if let Err(err) = codex::run(&args[1..]) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Codex: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
     std::process::exit(app());
 }
@@ -26,6 +36,10 @@ fn app() -> i32 {
     };
     match nodus_ui::run(user_data) {
         Ok(()) => 0,
-        Err(_) => 1,
+        Err(err) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Nodus: {err:#}");
+            1
+        }
     }
 }

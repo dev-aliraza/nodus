@@ -26,11 +26,11 @@ use crate::theme::fonts;
 /// `fontFamily: 'SF Mono', ui-monospace, Menlo, Monaco, 'Cascadia Mono', Consolas, monospace`:
 /// `--font-mono`'s family ([`fonts::mono`]).
 pub fn term_font() -> Font {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
         gpui::font(fonts::mono())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
         let mut font = gpui::font(fonts::mono());
         font.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Consolas".into()]));

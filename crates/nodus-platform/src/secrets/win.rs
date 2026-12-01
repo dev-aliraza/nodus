@@ -200,7 +200,7 @@ impl<D: Dpapi> Scheme for LocalStateScheme<D> {
     }
 }
 
-/// A key given outright, for tests.
+/// An AES-GCM key supplied by the caller.
 pub(super) struct FixedKey(pub(super) [u8; 32]);
 
 impl Scheme for FixedKey {

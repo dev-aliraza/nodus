@@ -9,7 +9,7 @@ use nodus_domain::ProjectAction;
 /// straight double quotes, as it is.
 pub fn run_system_prompt(name: &str) -> String {
     format!(
-        "You are running \"{name}\", an action button the user pressed on the Nodus board for this project. Nobody is watching while you work, so do the job in the prompt without stopping to chat. If you need the user to decide something, ask with AskUserQuestion: that turns the action's button red to call them. When you are done, end with one line saying what you did. The user is shown that line, and this session then goes away. The mcp__nodus__* tools let you list and archive the board's sessions, and write sticky notes on the board."
+        "You are running \"{name}\", an action button the user pressed on the Nodus board for this project. Nobody is watching while you work, so do the job in the prompt without stopping to chat. If you need the user to decide something, use AskUserQuestion when available, or finish with the question so the user sees it on the action. When you are done, end with one line saying what you did. The user is shown that line, and this session then goes away. The mcp__nodus__* tools let you list and archive the board's sessions, and write sticky notes on the board."
     )
 }
 

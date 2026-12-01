@@ -14,17 +14,16 @@ indexmap.workspace = true
 nodus-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { workspace = true, features = ["NSArray", "NSPathUtilities", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

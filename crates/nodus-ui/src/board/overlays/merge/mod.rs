@@ -1,5 +1,5 @@
 //! The merge dialog, "New session from context" (`MergeDialog.tsx`, spec 11
-//! MERGE): each source summarizes itself in a forked copy, then the user
+//! MERGE): each provider summarizes its source conversation, then the user
 //! reviews the handoff and starts a session on it. The state machine is
 //! `nodus_board::merge::Merge`; this file runs it (requests, progress
 //! events, the fields), `view.rs` draws it. The board opens it with

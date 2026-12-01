@@ -89,7 +89,7 @@ async fn lists_each_schedule_with_when_it_runs_next() {
             // From when Claude set it.
             ViewSchedule {
                 key: "refresh".into(),
-                label: "Claude’s refresh".into(),
+                label: "AI’s refresh".into(),
                 every: 30.0,
                 paused: false,
                 allowed: true,
@@ -100,7 +100,7 @@ async fn lists_each_schedule_with_when_it_runs_next() {
     assert_eq!(schedules[0].last_at(), NOW + 2.0 * MIN);
     assert_eq!(
         serde_json::to_value(&schedules[1]).unwrap(),
-        json!({ "key": "refresh", "label": "Claude’s refresh", "every": 30.0, "paused": false, "allowed": true,
+        json!({ "key": "refresh", "label": "AI’s refresh", "every": 30.0, "paused": false, "allowed": true,
             "nextAt": NOW + 30.0 * MIN })
     );
     assert_eq!(

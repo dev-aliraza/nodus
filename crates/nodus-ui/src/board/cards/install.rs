@@ -203,8 +203,8 @@ impl CardActions for CanvasActions {
     fn submit_stack(&self, window: &mut Window, cx: &mut App) {
         self.0.submit_stack(window, cx);
     }
-    fn open_tile(&self, tile_id: &str, cx: &mut App) {
-        self.0.open_tile(tile_id, cx);
+    fn open_tile(&self, tile_id: &str, session: &str, at: f64, cx: &mut App) {
+        self.0.open_tile(tile_id, session, at, cx);
     }
     fn open_members(&self, at: gpui::Point<gpui::Pixels>, cx: &mut App) {
         self.0.open_members(at, cx);
@@ -304,14 +304,10 @@ fn server_host(url: &str) -> String {
     }
 }
 
-/// The expanded cards' terminals (spec 12's `CardTerminals`), the card's
-/// wheel arbiter deciding who a gesture belongs to (XCARD-027, XCARD-028).
+/// Expanded card terminals receive wheel input after board gesture capture (XCARD-027, XCARD-028).
 fn card_terminals(project_id: &str, zoom: f32, cx: &mut App) -> CardTerminals {
-    CardTerminals::new(project_id.to_owned(), zoom, cx).with_wheel_gate(Rc::new(|_, ctrl, cx| {
-        cx.default_global::<super::expanded_card::Wheel>()
-            .0
-            .claims(std::time::Instant::now(), ctrl)
-    }))
+    // The board captures navigation before dispatch reaches card contents.
+    CardTerminals::new(project_id.to_owned(), zoom, cx).with_wheel_gate(Rc::new(|_, ctrl, _| !ctrl))
 }
 
 /// The expanded cards' terminals and mics on one board.
@@ -349,8 +345,8 @@ impl TerminalHost for CardHost {
     fn element(&self, session_id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.terminals.element(session_id, window, cx)
     }
-    fn wheel_scrolls(&self, session_id: &str, dy: f32, window: &Window, cx: &App) -> Option<bool> {
-        self.terminals.wheel_scrolls(session_id, dy, window, cx)
+    fn messages_scrollable(&self, session_id: &str, window: &Window, cx: &App) -> Option<bool> {
+        self.terminals.messages_scrollable(session_id, window, cx)
     }
     fn mic(&self, session_id: &str, live: bool, scale: f32, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         // XCARD-010 (TERM-102): `typeIn`, then the wake, as ExpandedCard.tsx.

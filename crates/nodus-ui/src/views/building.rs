@@ -98,7 +98,7 @@ fn paint_bars(bounds: Bounds<Pixels>, z: f32, phase: Option<f32>, t: &Tokens, wi
 /// the light passing through them.
 pub fn title(view_id: &str, z: f32, window: &mut Window, cx: &mut App) -> AnyElement {
     let t = theme::tokens(cx);
-    let text = "Claude is building this view…";
+    let text = "AI is building this view…";
     let (sweep, tw) = if moving(cx) {
         let key = |part: &'static str| ElementId::Name(format!("view-building-{part}-{view_id}").into());
         let sweep = ambient::cycle(window, cx, key("sweep"), Duration::from_millis(ai::SWEEP_MS as u64));

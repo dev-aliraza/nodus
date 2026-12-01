@@ -128,7 +128,7 @@ pub fn serve(mut requests: mpsc::UnboundedReceiver<ShellRequest>, cx: &mut App) 
 /// for it if it isn't there yet. A box that can't be shown counts as Quit.
 fn ask_other_version(answer: oneshot::Sender<ReplaceChoice>, cx: &mut App) {
     let asked = window::main_window(cx)
-        .or_else(|| window::open_main_window(cx))
+        .or_else(|| window::open_main_window(cx).ok())
         .and_then(|handle| {
             handle
                 .update(cx, |_, window, cx| {

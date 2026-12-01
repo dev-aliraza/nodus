@@ -5,7 +5,7 @@
 //! save it through the core.
 
 use gpui::{App, Entity, Global};
-use nodus_domain::{NodePatch, SearchSnippet, SessionCard, SessionStatus};
+use nodus_domain::{NodePatch, SearchSnippet, SessionCard};
 
 use super::store;
 use crate::state::AppState;
@@ -89,35 +89,7 @@ pub fn card(state: &AppState, session_id: &str) -> Option<SessionCard> {
 
 /// `patchCards`: the change on the loaded board at once, then saved.
 pub fn patch_cards(state: &Entity<AppState>, patches: Vec<NodePatch>, cx: &mut App) {
-    let project = state.update(cx, |s, cx| {
-        let board = s.board.as_mut()?;
-        for patch in &patches {
-            if let Some(card) = board.cards.iter_mut().find(|c| c.node.session_id == patch.session_id) {
-                if let Some(archived) = patch.archived {
-                    card.node.archived = archived;
-                    if archived {
-                        // Archived sessions always read as done, and fold back to a card.
-                        card.status = SessionStatus::Done;
-                        card.node.expanded = None;
-                    }
-                }
-                if let Some(x) = patch.x {
-                    card.node.x = x;
-                }
-                if let Some(y) = patch.y {
-                    card.node.y = y;
-                }
-            }
-        }
-        cx.notify();
-        Some(board.project.id.clone())
-    });
-    let Some(project) = project else { return };
-    let nodus = state.read(cx).nodus.clone();
-    cx.spawn(async move |_| {
-        let _ = nodus.board().save_nodes(&project, &patches).await;
-    })
-    .detach();
+    state.update(cx, |s, cx| s.patch_cards(patches, cx));
 }
 
 /// `removeCard`: off the board, its terminal disposed (TERM-027), its node removed.

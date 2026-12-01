@@ -17,7 +17,6 @@ use super::super::{kbd, mix_layers, spinner};
 use crate::board::canvas::BoardCanvas;
 use crate::board::hud::rgba_mix;
 use crate::components::folder_icon::folder_hues;
-use crate::components::frosted::frosted;
 use crate::components::icon::{Icon, icon};
 use crate::components::tooltip::native_tooltip;
 use crate::components::tween::{enter, transition};
@@ -96,6 +95,19 @@ impl BoardCanvas {
     }
 
     /// BAR-006.
+    pub(super) fn bar_uses_codex(&self, cx: &gpui::App) -> bool {
+        if let Some(into) = self.bar_sends_into() {
+            return self.cards().iter().any(|c| {
+                c.node.session_id == into.session_id && c.node.kind == Some(nodus_domain::SessionKind::Codex)
+            });
+        }
+        self.state
+            .read(cx)
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.session_provider() == nodus_domain::SessionProvider::Codex)
+    }
+
     fn bar_placeholder(&self) -> String {
         super::text::placeholder(
             self.overlays.bar.target,
@@ -183,7 +195,7 @@ impl BoardCanvas {
             .pr(px(7.))
             .pl(px(if has_token { 8. } else { 18. }))
             .rounded(px(24.))
-            .map(|d| frosted(d, rgba_mix(t.bg_elevated, 0.9), 24., 1.8))
+            .map(|d| self.control_surface(d, rgba_mix(t.bg_elevated, 0.9), 24., 1.8))
             .shadow(shadow)
             .cursor(CursorStyle::IBeam)
             .occlude()
@@ -272,15 +284,30 @@ impl BoardCanvas {
     /// MODEL-020: the chip naming the model and effort the bar's session
     /// runs on, which opens the model menu.
     fn render_model_chip(&mut self, t: &Tokens, into: bool, cx: &mut Context<'_, Self>) -> AnyElement {
-        let choice = self.bar_model_choice(cx);
+        let codex = self.bar_uses_codex(cx);
+        let mut choice = self.bar_model_choice(cx);
+        if codex || !into {
+            let label = if codex {
+                let into = self.bar_sends_into();
+                crate::codex_menu::label(self.state.read(cx), into.as_ref().map(|i| i.session_id.as_str()))
+            } else if choice.model.is_some() {
+                format!("{} · {}", nodus_domain::SessionProvider::Claude.label(), choice.label())
+            } else {
+                nodus_domain::SessionProvider::Claude.label().to_owned()
+            };
+            choice = crate::model_menu::ModelChoice {
+                running: Some(label),
+                ..Default::default()
+            };
+        }
         let pending = self
             .bar_sends_into()
             .and_then(|i| self.cards().iter().find(|c| c.node.session_id == i.session_id))
             .is_some_and(crate::model_menu::pending);
         let tip = match (into, pending) {
-            (true, true) => "This session’s model and effort · Claude switches when this turn ends",
+            (true, true) => "This session’s model and effort · AI switches when this turn ends",
             (true, false) => "This session’s model and effort",
-            (false, _) => "Model and effort for new sessions",
+            (false, _) => "Provider and model for new sessions",
         };
         let me = cx.entity().downgrade();
         crate::model_menu::chip(t, "bar-model", &choice, self.overlays.bar.model_open, 1., tip)
@@ -297,6 +324,9 @@ impl BoardCanvas {
                 if let Some(c) = me.upgrade() {
                     c.update(cx, |c, cx| {
                         c.overlays.bar.model_open = !c.overlays.bar.model_open;
+                        if codex && c.overlays.bar.model_open {
+                            c.state.update(cx, crate::state::AppState::load_codex_models);
+                        }
                         cx.notify();
                     });
                 }

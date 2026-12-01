@@ -23,6 +23,8 @@ pub mod icons;
 pub mod ink;
 pub(crate) mod inputs;
 pub mod large;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]

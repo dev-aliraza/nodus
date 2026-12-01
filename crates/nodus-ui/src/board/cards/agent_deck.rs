@@ -500,14 +500,13 @@ pub fn fan(
         .child(card_icon(CardIcon::ArrowRight, z.f(12.), 2.2, t.accent));
     column = column.child(dealt(pill, z, dx, p));
 
-    // DECK-028: the fan keeps its clicks, presses and wheel from the board.
+    // DECK-028: the fan keeps its clicks and presses.
     let staying = handles.clone();
     column
         .on_hover(move |hovered, window, cx| staying.part_hover("fan", *hovered, window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .into_any_element()
 }
 

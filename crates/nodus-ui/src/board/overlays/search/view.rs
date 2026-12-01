@@ -516,7 +516,7 @@ fn foot_kbd(t: &Tokens, key: &str, on_accent: bool) -> AnyElement {
 fn snippet_line(t: &Tokens, s: &SearchSnippet) -> AnyElement {
     let (who, color) = match s.kind {
         SearchSnippetKind::Prompt => ("You".to_owned(), t.accent),
-        SearchSnippetKind::Reply => ("Claude".to_owned(), t.text_tertiary),
+        SearchSnippetKind::Reply => ("AI".to_owned(), t.text_tertiary),
         SearchSnippetKind::Tool => (s.tool.clone().unwrap_or_default(), t.text_tertiary),
     };
     let code = s.kind == SearchSnippetKind::Tool;

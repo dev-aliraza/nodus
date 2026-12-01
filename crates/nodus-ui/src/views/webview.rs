@@ -1,5 +1,5 @@
 //! One frame's webview (spec 04, "wry: the frame"): a wry child of the
-//! board's window (WKWebView on macOS, WebView2 on Windows) that loads the
+//! board's window (WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows) that loads the
 //! frame's shell (`shell.rs`) on the views' scheme, serves the page from the
 //! core (`Views::serve_page`, VIEW-018…021), keeps to its own view
 //! (VIEW-028), and hands what the shell relays to [`Incoming`].
@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Pixels, RenderImage, Rgba, Window};
+#[cfg(target_os = "linux")]
+use gtk::prelude::GtkSettingsExt as _;
 use nodus_core::Nodus;
 use tokio::sync::mpsc::UnboundedSender;
 use wry::http::{Request, Response};
@@ -67,6 +69,8 @@ pub struct PageWebview {
     scale_drawn: Cell<u64>,
     offscreen: Cell<bool>,
     live: Cell<bool>,
+    #[cfg(target_os = "linux")]
+    passthrough: Cell<bool>,
 }
 
 impl PageWebview {
@@ -95,16 +99,28 @@ impl PageWebview {
         let (nav_id, ipc_id) = (view_id.to_owned(), view_id.to_owned());
         #[cfg(target_os = "macos")]
         let press_tx = tx.clone();
-        let builder = WebViewBuilder::new()
+        let builder = WebViewBuilder::new();
+        // WebKitGTK reports the top-level URI even for IPC from a subframe.
+        // Give only the trusted main-frame shell a per-webview relay token.
+        #[cfg(target_os = "linux")]
+        let relay_token = uuid::Uuid::new_v4().to_string();
+        #[cfg(target_os = "linux")]
+        let builder = builder.with_incognito(true).with_initialization_script(format!(
+            "if(location.href==={}) window.__nodusPost=text=>window.ipc.postMessage('{relay_token}'+text);",
+            serde_json::Value::String(url.clone()),
+        ));
+        let builder = builder
             .with_custom_protocol(shell::SCHEME.into(), move |_, req| serve(&nodus, &serve_state, &req))
             .with_url(url)
             .with_ipc_handler(move |req: Request<String>| {
                 // Only the shell speaks for the page (VIEW-044).
                 if shell::is_shell(&req.uri().to_string(), &ipc_id, frame) {
-                    let _ = tx.send(Incoming {
-                        frame,
-                        body: req.into_body(),
-                    });
+                    let body = req.into_body();
+                    #[cfg(target_os = "linux")]
+                    let Some(body) = body.strip_prefix(&relay_token).map(str::to_owned) else {
+                        return;
+                    };
+                    let _ = tx.send(Incoming { frame, body });
                 }
             })
             .with_navigation_handler(move |url| {
@@ -128,6 +144,9 @@ impl PageWebview {
                 .with_default_context_menus(false)
                 .with_browser_accelerator_keys(false)
         };
+        #[cfg(target_os = "linux")]
+        let webview = builder.build_as_child(&super::linux::parent(window)?)?;
+        #[cfg(not(target_os = "linux"))]
         let webview = builder.build_as_child(&*window)?;
         #[cfg(target_os = "macos")]
         let container = {
@@ -163,6 +182,8 @@ impl PageWebview {
             scale_drawn: Cell::new(0),
             offscreen: Cell::new(true),
             live: Cell::new(true),
+            #[cfg(target_os = "linux")]
+            passthrough: Cell::new(false),
         })
     }
 
@@ -170,14 +191,14 @@ impl PageWebview {
     /// may show (the board's edges), `zoom` the board's zoom: the shell lays
     /// the page out at the body's size in flow units and scales it with a
     /// CSS transform, as 0.9.4's board scaled its iframe. `rounding` rounds
-    /// its corners. `ui` is the window's UI zoom (View › Zoom In/Out).
+    /// its corners.
     pub fn place(
         &self,
         document: Bounds<Pixels>,
         clip: Bounds<Pixels>,
         zoom: f32,
         rounding: super::frames::Rounding,
-        ui: f32,
+        window: &Window,
     ) {
         let visible = document.intersect(&clip);
         let offscreen = visible.size.width < gpui::px(1.) || visible.size.height < gpui::px(1.);
@@ -185,7 +206,16 @@ impl PageWebview {
         // The webview sits in the window's points, which are GPUI's px times
         // the UI zoom; the page is drawn at that zoom too, as Chromium's page
         // zoom drew 0.9.4's frames.
-        let ui = if ui.is_finite() && ui > 0.0 { ui } else { 1.0 };
+        #[cfg(target_os = "linux")]
+        let ui = {
+            use gtk::prelude::WidgetExt as _;
+            use wry::WebViewExtUnix as _;
+            // X11 board coordinates can use fractional scaling while GTK uses
+            // an integer scale. Match both the page placement and its CSS zoom.
+            window.scale_factor() / self.webview.webview().scale_factor() as f32
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ui = window.ui_zoom();
         let (document, mut visible) = (points(document, ui), points(visible, ui));
         self.set_scale(
             f64::from(zoom * ui),
@@ -292,7 +322,18 @@ impl PageWebview {
     pub fn set_passthrough(&self, on: bool) {
         #[cfg(target_os = "macos")]
         self.container.set_passthrough(on);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        if self.passthrough.get() != on {
+            use gtk::prelude::WidgetExt as _;
+            use wry::WebViewExtUnix as _;
+            // build_as_child gives this view its own X11 container. An empty
+            // input region lets events reach GPUI while the page stays visible.
+            if let Some(child) = self.webview.webview().toplevel() {
+                child.input_shape_combine_region(on.then(gtk::cairo::Region::create).as_ref());
+                self.passthrough.set(on);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = on;
     }
 
@@ -374,7 +415,13 @@ impl PageWebview {
                 .webview
                 .set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Light });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let Some(settings) = gtk::Settings::default()
+            && settings.is_gtk_application_prefer_dark_theme() != dark
+        {
+            settings.set_gtk_application_prefer_dark_theme(dark);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = dark;
     }
 
@@ -393,7 +440,9 @@ impl PageWebview {
                 }));
             });
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        super::linux::snapshot(&self.webview, done);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         done(None);
     }
 

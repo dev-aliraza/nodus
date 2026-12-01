@@ -68,7 +68,47 @@ impl Default for AppSettings {
     }
 }
 
+string_enum! {
+    /// The CLI to use for new interactive board sessions.
+    pub enum SessionProvider {
+        Claude = "claude",
+        Codex = "codex",
+    }
+}
+
+impl SessionProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "OpenAI Codex",
+        }
+    }
+
+    pub fn for_kind(kind: Option<crate::SessionKind>) -> Option<Self> {
+        match kind {
+            None | Some(crate::SessionKind::Claude) => Some(Self::Claude),
+            Some(crate::SessionKind::Codex) => Some(Self::Codex),
+            Some(crate::SessionKind::Terminal) => None,
+        }
+    }
+
+    pub fn kind(self) -> crate::SessionKind {
+        match self {
+            Self::Claude => crate::SessionKind::Claude,
+            Self::Codex => crate::SessionKind::Codex,
+        }
+    }
+}
+
 impl AppSettings {
+    pub fn session_provider(&self) -> SessionProvider {
+        self.extra
+            .get("sessionProvider")
+            .and_then(Value::as_str)
+            .and_then(SessionProvider::parse)
+            .unwrap_or(SessionProvider::Claude)
+    }
+
     /// The model the prompt bar starts sessions on (MODEL-020): a
     /// [`SessionModel`] alias in `sessionModel`, kept with the settings this
     /// version doesn't know, as a card's model is. None is Claude Code's default.
@@ -90,9 +130,17 @@ impl AppSettings {
     /// A patch's model and effort for new sessions, set here as the core
     /// keeps them: an empty string is none.
     pub fn merge_session_choice(&mut self, patch: &SettingsPatch) {
+        if let Some(provider) = patch.session_provider {
+            self.extra
+                .insert("sessionProvider".into(), Value::from(provider.as_str()));
+        }
         for (key, value) in [
             (SESSION_MODEL, &patch.session_model),
             (SESSION_EFFORT, &patch.session_effort),
+            ("codexModel", &patch.codex_model),
+            ("codexEffort", &patch.codex_effort),
+            ("claudePermission", &patch.claude_permission),
+            ("codexPermission", &patch.codex_permission),
         ] {
             if let Some(value) = value {
                 self.extra.insert(key.into(), Value::from(value.as_str()));
@@ -125,6 +173,8 @@ fn is_off(value: &bool) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_provider: Option<SessionProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<ThemePreference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
@@ -148,7 +198,34 @@ pub struct SettingsPatch {
     /// an empty string is Claude Code's default (MODEL-020).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_permission: Option<String>,
     /// Its effort, a [`SessionEffort`] level; an empty string is the model's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_effort: Option<String>,
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn old_profiles_use_claude_and_changes_survive_serialization() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.session_provider(), SessionProvider::Claude);
+        for provider in [SessionProvider::Codex, SessionProvider::Claude] {
+            settings.merge_session_choice(&SettingsPatch {
+                session_provider: Some(provider),
+                ..SettingsPatch::default()
+            });
+            settings = serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+            assert_eq!(settings.session_provider(), provider);
+        }
+    }
 }

@@ -356,7 +356,7 @@ impl State {
 /// off unless they're `true`. Settings it doesn't know are kept, where the
 /// TypeScript drops them, so a newer version's survive.
 pub fn normalize_settings(raw: &Value) -> AppSettings {
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 11] = [
         "theme",
         "autoUpdate",
         "notify",
@@ -367,6 +367,7 @@ pub fn normalize_settings(raw: &Value) -> AppSettings {
         "capture",
         "wheelZoom",
         "remoteControl",
+        "codexNetworkAccess", // Retired preference. Discard it from older profiles.
     ];
     let empty = Map::new();
     let raw = raw.as_object().unwrap_or(&empty);

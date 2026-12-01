@@ -324,7 +324,7 @@ impl Auth {
     /// Claude accounts, or the first project (SRV-061).
     pub(crate) fn setup_done(&self, step: SetupStep) -> Result<SetupStatus, String> {
         if !matches!(step, SetupStep::Members | SetupStep::Accounts | SetupStep::Project) {
-            return Err("Only the members, Claude accounts and first project steps can be marked done".to_owned());
+            return Err("Only the members, AI accounts and first project steps can be marked done".to_owned());
         }
         {
             let mut people = self.lock();

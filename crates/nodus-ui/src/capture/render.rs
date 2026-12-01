@@ -326,13 +326,13 @@ impl CapturePanel {
                     );
                     (f64::from(hue), ai::twinkle(f64::from(tw)))
                 });
-                who = who.child(who_dot(t, glint)).child("Claude's guess");
+                who = who.child(who_dot(t, glint)).child("AI's guess");
             }
             Some(who.child(kbd("Tab", t)).into_any_element())
         } else if !thinking {
             Some(
                 who_row(&t)
-                    .child("Claude works out where it goes when you send")
+                    .child("AI works out where it goes when you send")
                     .into_any_element(),
             )
         } else {
@@ -362,7 +362,7 @@ impl CapturePanel {
         let placeholder = if self.no_projects() {
             "Add a project in Nodus to capture into"
         } else {
-            "Ask Claude to do something, or jot a note"
+            "Ask AI to do something, or jot a note"
         };
         if self.placeholder != placeholder {
             self.placeholder = placeholder;

@@ -135,8 +135,10 @@ impl Launcher for FakeLauncher {
         Box::pin(async move { result })
     }
 
-    fn type_prompt(&self, session_id: &str, text: &str) {
+    fn type_prompt(&self, node: &BoardNode, text: &str) -> Result<(), String> {
+        let session_id = &node.session_id;
         self.log.lock().unwrap().push(format!("type:{session_id}:{text}"));
+        Ok(())
     }
 }
 

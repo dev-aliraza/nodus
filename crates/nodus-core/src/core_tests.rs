@@ -197,6 +197,7 @@ async fn host_220_sess_154_the_window_hears_first_then_notifications_then_the_ru
     world.nodus.inner.store.update(|state| {
         let p = state.project_mut(&project.id).unwrap();
         p.actions = Some(vec![ProjectAction {
+            ai: None,
             id: "a1".into(),
             name: "Deploy".into(),
             icon: "rocket".into(),

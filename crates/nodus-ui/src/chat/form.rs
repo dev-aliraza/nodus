@@ -73,7 +73,7 @@ impl FormView {
             cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 8)
-                    .placeholder("Anything else Claude should know")
+                    .placeholder("Anything else AI should know")
                     .context_menu(false)
             })
         });

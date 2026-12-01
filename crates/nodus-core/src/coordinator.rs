@@ -246,6 +246,8 @@ impl CoordinatorApi<'_> {
     /// at `opts.x`, `opts.y`, on `opts.initialPrompt`.
     pub async fn create(&self, project_id: &str, opts: &CreateSessionOptions) -> CommandResult<SessionCard> {
         self.local("coordinator:create", project_id)?;
+        let mut opts = opts.clone();
+        nodus_domain::SessionChoice::fill_options(&self.nodus.settings().get().await, &mut opts);
         self.nodus
             .on_core(async {
                 self.nodus.env().await;
@@ -253,7 +255,7 @@ impl CoordinatorApi<'_> {
                 self.nodus
                     .inner
                     .board
-                    .create_coordinator(project_id, opts, &launcher)
+                    .create_coordinator(project_id, &opts, &launcher)
                     .await
                     .on("coordinator:create")
             })

@@ -140,6 +140,8 @@ pub struct Frames {
     canvas: Option<EntityId>,
     pub window: Option<AnyWindowHandle>,
     pub frames: Vec<Frame>,
+    #[cfg(target_os = "linux")]
+    gtk_events: Option<gpui::Task<()>>,
     next_id: u64,
     pub tx: UnboundedSender<Incoming>,
     rx: Option<UnboundedReceiver<Incoming>>,
@@ -168,6 +170,8 @@ pub fn frames(cx: &mut App) -> Rc<RefCell<Frames>> {
         canvas: None,
         window: None,
         frames: Vec::new(),
+        #[cfg(target_os = "linux")]
+        gtk_events: None,
         next_id: 1,
         tx,
         rx: Some(rx),
@@ -211,6 +215,10 @@ impl Frames {
     /// Drops every frame (the board closed).
     pub fn clear(&mut self) {
         self.frames.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.gtk_events.take();
+        }
         self.large = None;
         self.project_id = None;
         self.canvas = None;
@@ -379,6 +387,12 @@ pub fn sync_board(canvas: &mut BoardCanvas, window: &mut Window, cx: &mut Contex
                 }
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if f.frames.is_empty() {
+        f.gtk_events.take();
+    } else {
+        f.gtk_events.get_or_insert_with(|| super::linux::pump(cx));
     }
     // Drawn again below; a frame no card paints this time hides.
     for fr in &mut f.frames {

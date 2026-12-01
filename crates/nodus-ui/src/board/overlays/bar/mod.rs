@@ -284,6 +284,7 @@ impl BoardCanvas {
         let settings = self.state.read(cx).settings.as_ref();
         crate::model_menu::ModelChoice {
             model: settings.and_then(nodus_domain::AppSettings::session_model),
+            permission: settings.and_then(|s| s.permission_for(nodus_domain::SessionProvider::Claude)),
             effort: settings.and_then(nodus_domain::AppSettings::session_effort),
             running: None,
         }
@@ -308,6 +309,10 @@ impl BoardCanvas {
                     session_model: name(model.map(nodus_domain::SessionModel::as_str)),
                     ..Default::default()
                 },
+                ModelSwitch::Permission(p) => nodus_domain::SettingsPatch {
+                    claude_permission: name(p.map(nodus_domain::SessionPermission::as_str)),
+                    ..Default::default()
+                },
                 ModelSwitch::Effort(effort) => nodus_domain::SettingsPatch {
                     session_effort: name(effort.map(nodus_domain::SessionEffort::as_str)),
                     ..Default::default()
@@ -320,7 +325,7 @@ impl BoardCanvas {
             c.node.session_id == into.session_id && c.live && c.status == nodus_domain::SessionStatus::Waiting
         });
         if waiting {
-            self.show_toast("Claude is asking you something. Answer it, then switch.".to_owned(), cx);
+            self.show_toast("AI is asking you something. Answer it, then switch.".to_owned(), cx);
             return;
         }
         let done = crate::model_menu::switch(&self.state, &self.project_id, &into.session_id, switch, cx);

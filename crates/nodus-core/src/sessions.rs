@@ -21,7 +21,7 @@ const QUEUE_NOT_RUNNING: &str = "That session isn’t running";
 /// A prompt of nothing but spaces (QUEUE-013).
 const QUEUE_NOTHING: &str = "There’s nothing to queue";
 /// A restart while Claude asks something would lose the question (MODEL-011).
-const SWITCH_WAITING: &str = "Claude is asking you something. Answer it, then switch.";
+const SWITCH_WAITING: &str = "AI is asking you something. Answer it, then switch.";
 
 /// Where the chat view reads a session from (CHAT-001).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +55,29 @@ impl SessionsApi<'_> {
     /// with `That action no longer exists`, the `claude` not found message,
     /// or the session host's error; the card is taken off again then.
     pub async fn create(&self, project_id: &str, opts: &CreateSessionOptions) -> CommandResult<SessionCard> {
+        use nodus_domain::SessionKind;
+        let mut opts = opts.clone();
+        let settings = self.nodus.settings().get().await;
+        nodus_domain::SessionChoice::fill_options(&settings, &mut opts);
+        if opts.kind == Some(SessionKind::Codex) && opts.fork.is_some() {
+            return Err(CommandError::new(
+                "session:create",
+                "Message forks require Claude Code.",
+            ));
+        }
+        // Saved actions and views resolve their provider on the board that owns them.
+        if opts.action_id.is_none()
+            && opts.from_view.is_none()
+            && opts.kind == Some(SessionKind::Codex)
+            && (self.nodus.route_project(project_id).is_some() || self.nodus.inner.hosted().is_some())
+        {
+            return Err(CommandError::new(
+                "session:create",
+                "OpenAI Codex sessions require a local project.",
+            ));
+        }
         if let Some(route) = self.nodus.route_project(project_id) {
-            return route.create_session(opts).await;
+            return route.create_session(&opts).await;
         }
         self.nodus
             .on_core(async {
@@ -65,14 +86,14 @@ impl SessionsApi<'_> {
                 let launcher = CoreLauncher(std::sync::Arc::downgrade(&self.nodus.inner));
                 let board = &self.nodus.inner.board;
                 let card = board
-                    .create_session(project_id, opts, self.by, &launcher)
+                    .create_session(project_id, &opts, self.by, &launcher)
                     .await
                     .on(CHANNEL)?;
                 // SCHED-023: a press of a scheduled action's button shows on its tile too.
                 if let Some(action_id) = card.node.run_of.as_deref() {
                     let run = nodus_domain::TileRun {
                         session_id: card.node.session_id.clone(),
-                        at: board.now(),
+                        at: card.node.created_at,
                         due: None,
                         late: None,
                         done_at: None,
@@ -212,6 +233,17 @@ impl SessionsApi<'_> {
     pub async fn set_model(&self, project_id: &str, session_id: &str, switch: ModelSwitch) -> CommandResult<()> {
         const CHANNEL: &str = "session:set-model";
         let inner = &self.nodus.inner;
+        if inner.store.read(|s| {
+            s.board(project_id)
+                .and_then(|b| b.nodes.get(session_id))
+                .and_then(|n| n.kind)
+        }) == Some(nodus_domain::SessionKind::Codex)
+        {
+            return Err(CommandError::new(
+                CHANNEL,
+                "Choose a Codex model in the card’s model picker.",
+            ));
+        }
         let live = self.nodus.route_session(session_id).is_none() && inner.host.is_live(session_id);
         let status = inner.status.status(session_id);
         if live && status == SessionStatus::Waiting {

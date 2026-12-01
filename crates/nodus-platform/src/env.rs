@@ -29,6 +29,31 @@ pub fn find_claude(env: &EnvMap, home: Option<&Path>) -> Option<PathBuf> {
     claude::find(lookup.get("PATH").map_or("", String::as_str), RunBy::ThisProcess)
 }
 
+/// The Codex executable, including the official npm entry point on Windows.
+pub fn find_codex(env: &EnvMap) -> Option<ShellCommand> {
+    let path = env.get("PATH")?;
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    if let Some(file) = path_search::find_on_path(&[name], path) {
+        return Some(ShellCommand { file, args: Vec::new() });
+    }
+    if cfg!(windows) {
+        let shim = path_search::find_on_path(&["codex.cmd"], path)?;
+        let entry = shim.parent()?.join("node_modules/@openai/codex/bin/codex.js");
+        if entry.is_file() {
+            return Some(ShellCommand {
+                file: path_search::find_on_path(&["node.exe"], path)?,
+                args: vec![entry.to_string_lossy().into_owned()],
+            });
+        }
+    }
+    None
+}
+
+/// The Codex command a local card or its handoff summary needs.
+pub fn require_codex(env: &EnvMap) -> Result<ShellCommand, &'static str> {
+    find_codex(env).ok_or("Codex CLI not found. Install OpenAI Codex, run codex login, and restart Nodus.")
+}
+
 /// Environment variables by name.
 pub type EnvMap = BTreeMap<String, String>;
 

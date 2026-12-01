@@ -41,11 +41,10 @@ impl Board {
         let Some(project_id) = self.run_project(session_id) else {
             return;
         };
-        let Ok(project) = self.project(&project_id) else {
+        let Ok(file) = self.transcript_file(&project_id, session_id) else {
             return;
         };
-        let folder = self.session_folder(&project, session_id);
-        let meta = self.transcripts.session(&folder, session_id).map(|f| f.meta);
+        let meta = self.transcripts.read_session(session_id, &file).map(|f| f.meta);
         let now = self.now();
         let mut effects = Effects::default();
         self.store.update(|state| {
@@ -55,6 +54,7 @@ impl Board {
             let Some(run_of) = node.run_of.clone().filter(|r| !r.is_empty()) else {
                 return;
             };
+            let started = node.created_at;
             let action_name = state
                 .project(&project_id)
                 .ok()
@@ -71,15 +71,24 @@ impl Board {
             effects.stop_and_forget.push(session_id.to_owned());
             let message = meta.and_then(|m| m.last_assistant_text);
             // SCHED-023: its tile keeps what it said, until the user looks.
-            if let Some(last) = board
-                .tiles
-                .get_mut(&run_of)
-                .and_then(|t| t.last.as_mut())
-                .filter(|l| l.session_id == session_id)
-            {
-                last.done_at = Some(now);
-                last.message.clone_from(&message);
-                last.seen = None;
+            if let Some(tile) = board.tiles.get_mut(&run_of) {
+                // A very short run can finish before its launch has returned to the scheduler.
+                if !tile.runs().any(|r| r.session_id == session_id) {
+                    tile.start_run(nodus_domain::TileRun {
+                        session_id: session_id.to_owned(),
+                        at: started,
+                        due: None,
+                        late: None,
+                        done_at: None,
+                        message: None,
+                        seen: None,
+                    });
+                }
+                if let Some(run) = tile.runs_mut().find(|r| r.session_id == session_id) {
+                    run.done_at = Some(now);
+                    run.message.clone_from(&message);
+                    run.seen = None;
+                }
             }
             effects.events.push(Event::RunFinished(ActionRunResult {
                 project_id: project_id.clone(),

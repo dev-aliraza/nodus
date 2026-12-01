@@ -198,7 +198,7 @@ pub fn message(p: &MessageProps<'_>, cx: &App) -> AnyElement {
     let author = p.author.clone().unwrap_or_else(|| match sender {
         Some(sender) if !sender.me => format!("@{}", sender.login),
         _ if user => "You".into(),
-        _ => "Claude".into(),
+        _ => "AI".into(),
     });
     let author_color = if m.role == MessageRole::Assistant {
         t.status_working

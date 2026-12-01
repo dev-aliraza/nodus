@@ -18,6 +18,7 @@ use crate::state::AppState;
 use crate::theme::tokens::Tokens;
 
 /// Told the model picked; None is Claude Code's own.
+pub type OnPermission = Rc<dyn Fn(Option<nodus_domain::SessionPermission>, &mut Window, &mut App)>;
 pub type OnModel = Rc<dyn Fn(Option<SessionModel>, &mut Window, &mut App)>;
 /// Told the effort picked; None is the model's own.
 pub type OnEffort = Rc<dyn Fn(Option<SessionEffort>, &mut Window, &mut App)>;
@@ -29,6 +30,7 @@ pub struct ModelChoice {
     pub model: Option<SessionModel>,
     /// None is the model's default.
     pub effort: Option<SessionEffort>,
+    pub permission: Option<nodus_domain::SessionPermission>,
     /// The model running, as Claude Code names it (`Opus 5.5`), when known.
     pub running: Option<String>,
 }
@@ -65,6 +67,7 @@ pub fn choice_of(card: &SessionCard) -> ModelChoice {
     let model = card.node.model().and_then(SessionModel::parse);
     ModelChoice {
         model: model.or(family),
+        permission: card.node.permission(),
         effort: card
             .node
             .effort()
@@ -99,10 +102,12 @@ pub fn switch(
     cx: &mut App,
 ) -> Task<Result<(), String>> {
     let set = |card: &mut SessionCard, switch: ModelSwitch| match switch {
+        ModelSwitch::Permission(p) => card.node.set_permission(p),
         ModelSwitch::Model(model) => card.node.set_model(model),
         ModelSwitch::Effort(effort) => card.node.set_effort(effort),
     };
     let before = crate::terminal::actions::card(state.read(cx), session_id).map(|card| match switch {
+        ModelSwitch::Permission(_) => ModelSwitch::Permission(card.node.permission()),
         ModelSwitch::Model(_) => ModelSwitch::Model(card.node.model().and_then(SessionModel::parse)),
         ModelSwitch::Effort(_) => ModelSwitch::Effort(card.node.effort().and_then(SessionEffort::parse)),
     });
@@ -175,6 +180,7 @@ pub fn menu(
     scale: f32,
     on_model: &OnModel,
     on_effort: &OnEffort,
+    on_permission: &OnPermission,
 ) -> AnyElement {
     let s = |v: f32| px(v * scale);
     let header = |text: &'static str| {
@@ -195,7 +201,7 @@ pub fn menu(
             let picked = choice.model == model;
             let (name, blurb) = match model {
                 Some(model) => (model.label(), model.blurb()),
-                None => ("Default", "Claude Code’s own setting"),
+                None => ("Default", "Use the provider’s default"),
             };
             div()
                 .id((id, i))
@@ -318,6 +324,52 @@ pub fn menu(
                 .when(!takes, |d| d.opacity(0.45))
                 .children(levels),
         )
+        .child(header("Permission"))
+        .child(permission_buttons(
+            t,
+            scale,
+            nodus_domain::SessionProvider::Claude,
+            choice.permission,
+            on_permission,
+        ))
+        .into_any_element()
+}
+
+pub fn permission_buttons(
+    t: &Tokens,
+    scale: f32,
+    provider: nodus_domain::SessionProvider,
+    selected: Option<nodus_domain::SessionPermission>,
+    on_select: &OnPermission,
+) -> AnyElement {
+    let buttons = nodus_domain::SessionPermission::choices(provider)
+        .enumerate()
+        .map(|(i, p)| {
+            let select = on_select.clone();
+            div()
+                .id(("permission-mode", i))
+                .px(px(6. * scale))
+                .py(px(3. * scale))
+                .rounded(px(5. * scale))
+                .text_size(px(11.5 * scale))
+                .text_color(t.text_secondary)
+                .when(p == selected, |d| d.bg(t.bg_elevated).text_color(t.text_primary))
+                .hover(|d| d.bg(t.bg_hover))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| select(p, window, cx))
+                .child(p.map_or("Default", |p| p.label()))
+        });
+    div()
+        .mx(px(4. * scale))
+        .p(px(2. * scale))
+        .bg(t.bg_sunken)
+        .rounded(px(8. * scale))
+        .flex()
+        .flex_wrap()
+        .children(buttons)
         .into_any_element()
 }
 
@@ -348,6 +400,7 @@ mod tests {
         let choice = |model, effort, running: Option<&str>| ModelChoice {
             model,
             effort,
+            permission: None,
             running: running.map(str::to_owned),
         };
         assert_eq!(choice(None, None, None).label(), "Default");

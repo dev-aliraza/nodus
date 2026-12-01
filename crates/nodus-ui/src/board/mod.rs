@@ -16,6 +16,7 @@ mod clipboard;
 mod commands;
 mod coordinator;
 pub(crate) mod coordinator_dialog;
+mod session_dialog;
 pub mod edges;
 mod frames;
 pub mod fuzzy;

@@ -155,7 +155,7 @@ Everything here is UI-free and lands in `nodus-sessions`, `nodus-transcripts` an
 ### Saving node patches (`board:save-nodes`)
 
 - **SESS-090 · Unknown nodes** — Patches for session ids not on the board are skipped.
-- **SESS-091 · Empty sessions are dropped** — A patch with `archived: true` for a node not yet archived whose session is empty (SESS-087) drops the node instead (SESS-088), and the rest of that patch is ignored. The transcript is read from the card's own folder (SESS-211). After 1.0.28, one that may be there but can't be read (its folder or file isn't readable to this user) isn't empty: the card is archived. Before, on a server, every transcript was unreadable to `serve`, so archiving a card removed it and its worktree (SRV-005, SRV-124).
+- **SESS-091 · Archiving preserves the card** — An explicit archive action keeps the card, worktree and attached notes, including before the first prompt. The card can be restored from the archive.
 - **SESS-092 · Position** — `x`/`y` are applied when they are finite numbers (not rounded).
 - **SESS-093 · Title** — A string `title` is trimmed; an empty result removes the custom title.
 - **SESS-094 · Archived flag** — A boolean `archived` applies only to nodes that are not terminals and not views' brains. Going from not archived to archived stops the process (not awaited, status not forgotten) and sets `archivedAt` to now. Un-archiving keeps `archivedAt`.
@@ -163,7 +163,7 @@ Everything here is UI-free and lands in `nodus-sessions`, `nodus-transcripts` an
 - **SESS-096 · Expanded** — `expanded: true` sets `expanded: true`; `false` removes the field.
 - **SESS-097 · Size** — Finite `w`/`h` are stored as `round(min(4000, max(200, n)))`.
 - **SESS-098 · Archived cards fold** — After the patch, an archived node loses `sectionId` and `expanded`.
-- **SESS-099 · Save and notify** — The state is saved after all patches; `ev:board-changed(projectId)` is sent only if some node was dropped.
+- **SESS-099 · Save and notify** — The state is saved after all patches. Moving a card into the archive emits `ev:board-changed(projectId)`.
 
 ### Other board handlers
 
@@ -220,7 +220,7 @@ Off until the user ticks **Own worktree per session** for a project (09 BOARD-14
 - **SESS-217 · The switch** — A project's `worktrees: true` (absent when off; `projects:update` takes `worktrees: true | false`, false removing it) gives each new Claude card created on it its own worktree. Terminals, action runs and views' brains run in the project's folder as before, and a card created before it was ticked keeps the folder it had. The card records `worktree: { path, branch }` before its process starts: `path` = `<repository>/.claude/worktrees/nodus-<first 8 of its id>`, `branch` = `worktree-nodus-<first 8 of its id>`, where the repository is the nearest folder up from the project's holding a `.git` (a folder outside one gets none).
 - **SESS-218 · Trust first** — Claude Code refuses `--worktree` in a folder it hasn't been trusted in (`Workspace trust not yet accepted…`) and exits. So a card gets a worktree only when Claude Code's `.claude.json` (`$CLAUDE_CONFIG_DIR`, else the login env's `HOME`) has `hasTrustDialogAccepted: true` for the project's folder or a folder above it up to the repository's root, as the project names it or after resolving links. Folders above the root don't count, as they don't for Claude Code. An untrusted folder's card starts in the project's folder with no worktree, so Claude Code's own trust dialog shows (SESS-205), and the next card, once it's accepted, gets one. Nodus never marks a folder trusted in the app.
 - **SESS-219 · Launch** — A Claude card whose `worktree.path` is in a `.claude/worktrees` folder starts with `--worktree <its folder's name>` (after `--session-id` and `--name`, SESS-121) whenever it starts afresh: created, or opened or sent to before it has a transcript, where Claude Code enters the worktree it already made. A resume (`--resume`) passes nothing, since Claude Code goes back into the worktree its transcript records. The process's cwd stays the project folder. A server's worktrees, terminals and views' brains never get `--worktree`. Its transcript and agents are read from the worktree's folder (SESS-211), and ⌘K searches it there (SESS-215).
-- **SESS-220 · Removing a card** — `board:remove-node`, or a card dropped rather than archived (SESS-091), removes its worktree once its process has stopped. First, when it has uncommitted changes (new files too), they're saved to `<userData>/saved/<cardId>-<yyyymmdd-HHMMSS>/changes.patch` (`git add -A`, then `git diff --binary --cached HEAD`). Then `git worktree remove --force --force` (Claude Code locks the worktrees it makes) and `git worktree prune`. The branch is deleted (`git branch -D`) only when it has no commits that no other branch or remote has; otherwise it stays, for the user to merge. Saved changes older than 30 days go then too. When saving fails the worktree is kept. Archived cards keep their worktrees.
+- **SESS-220 · Removing a card** — `board:remove-node` removes the card’s worktree once its process has stopped. First, when it has uncommitted changes (new files too), they're saved to `<userData>/saved/<cardId>-<yyyymmdd-HHMMSS>/changes.patch` (`git add -A`, then `git diff --binary --cached HEAD`). Then `git worktree remove --force --force` (Claude Code locks the worktrees it makes) and `git worktree prune`. The branch is deleted (`git branch -D`) only when it has no commits that no other branch or remote has; otherwise it stays, for the user to merge. Saved changes older than 30 days go then too. When saving fails the worktree is kept. Archived cards keep their worktrees.
 - **SESS-221 · Git panels** — On a local board too, the branch chip, its log and the Changes window follow the one selected card when it has a worktree, and the main checkout otherwise (05 GIT-056).
 - **SESS-222 · A fork** (added after 1.0.25) — `session:create` with `fork: { sessionId, messageId }` (a Claude card only; 16 CHAT-054) first copies that card's transcript, in the folder it runs in (its worktree when it has one), to `<new id>.jsonl` beside it: the lines up to the one whose `uuid` is `messageId`. Of the lines with a `uuid` it keeps only the messages that one follows from (`parentUuid`, or `logicalParentUuid` across a compaction), so a rewound reply or a subagent's line isn't carried over; the lines without one (the mode, the title, costs) come as they are, and a line still being written is left out. Every `sessionId` and `session_id` of the source's becomes the new id, and each message gets `forkedFrom: { sessionId: <source>, messageUuid: <its uuid> }`, as Claude Code's own `/branch` writes. The copy is written as `<new id>.jsonl.part` and then moved into place; the source's file is never written to. It fails, leaving nothing, with `That session is no longer on the board` (no such card, or a terminal), `That session has no conversation to fork yet`, `That message isn’t in the session’s conversation any more`, or `Couldn’t write the fork: <why>`; a fork whose process can't start takes its copy away with its card. The card has `parents: [<source>]` and `forkedFrom: <source>` (10 CARD-061), the source's model, effort and auto mode unless the options give them, and the source's worktree. Its process resumes the copy: `--resume <new id>` with `--name` (no `--session-id`, no `--worktree`) and no first prompt, so it's `done` until the user writes. It never gets a worktree of its own (SESS-217), nor a server's (SRV-122).
 - **SESS-223 · A shared worktree** — Removing a card (SESS-220, SRV-124) takes its worktree only when no other card on the board still has it, as a fork has its source's (SESS-222).
@@ -237,7 +237,7 @@ None of this runs in the app: it's what a server's core does, given the server's
 - **SESS-211 · Transcripts by folder** — A card in a worktree writes its transcript under the worktree's encoded path: loading the board, the board tools' lists, stats, `has transcript`, previews, agents, titles and summaries read each card's from its own folder, and its folder is watched too. Sessions found on disk are imported (SESS-073) only from the main checkout's folder.
 - **SESS-213 · A Claude account from the pool** — Every start of a Claude card's process on a server (a view's brain too; not a terminal) takes an account from the server's pool (17 SRV-101: `ok`, the lowest five-hour use, unknown counting as 0, then the least recently used), and gets its token as `CLAUDE_CODE_OAUTH_TOKEN` in the spawn's environment, nowhere else. The card records `account` (its id) and `accountLabel` (`board-changed` when either changes). With no account to take, the start fails with the pool's words: `No Claude accounts yet. Add one in Settings → Servers.`, `Every Claude account is at its limit until <HH:MM UTC>.` (the day too when it's 20 hours or more away) or `Every Claude account has stopped working. Add one in Settings → Servers.` Every background `claude -p` the server's core runs (names, summaries, action drafts, forks) takes an account the same way, through its runner, unless its environment already holds a token. `NODUS_PORT` always comes from the connected host's hook endpoint, never a value read before the first connect (the first card after a start once got port 0).
 - **SESS-214 · Moving a session** — When a session's turn fails with `rate_limit` (its `StopFailure`, 02 HOST-226) and some account is `ok`, the server stops its process (`session:kill`) and sends it `Continue.` as `session:send` does (SESS-145: resumed, `--resume <id>`, with the prompt), which takes another account; the card's `accountNote` becomes `Moved to <label>` (`Resumed on <label>` when it's the same account). With none `ok`, the process is left as it is, the note reads `Waiting for a Claude account until <HH:MM UTC>`, and once an account is `ok` (its window reset, or one was added) the waiting sessions resume that way, oldest first. Removing an account moves its live sessions the same way, with `Continue.` only for one mid-turn (working or waiting) and a plain resume for the rest; with nowhere to go, those mid-turn are stopped and wait, the rest are stopped.
-- **SESS-212 · Removing a card** — `board:remove-node`, or a card dropped rather than archived (SESS-091), removes its worktree once its process has stopped. First, when it has uncommitted changes or commits no remote has, they're saved to `projects/<slug>/saved/<cardId>-<yyyymmdd-HHMMSS>/`: `changes.patch` (`git add -A`, then `git diff --binary --cached HEAD`) and `branch.bundle` (the branch's commits no remote has, or its last commit when none). Then `git worktree remove --force` and `git branch -D`. Saved work older than 30 days goes then too. When saving fails the worktree is kept. Archived cards keep their worktrees.
+- **SESS-212 · Removing a card** — `board:remove-node` removes the card’s worktree once its process has stopped. First, when it has uncommitted changes or commits no remote has, they're saved to `projects/<slug>/saved/<cardId>-<yyyymmdd-HHMMSS>/`: `changes.patch` (`git add -A`, then `git diff --binary --cached HEAD`) and `branch.bundle` (the branch's commits no remote has, or its last commit when none). Then `git worktree remove --force` and `git branch -D`. Saved work older than 30 days goes then too. When saving fails the worktree is kept. Archived cards keep their worktrees.
 
 ### Opening a session (`session:open`)
 
@@ -296,12 +296,12 @@ None of this runs in the app: it's what a server's core does, given the server's
 - **SESS-166 · Summary titles** — Each result's title is the node's custom title, else the transcript title, else `New session`.
 - **SESS-167 · Focus** — A string `focus` (even empty) is passed on; anything else means none. When `focus.trim()` is non-empty the focused prompt is used (with `focus` trimmed and whitespace runs collapsed, JSON-quoted); otherwise the full summary prompt.
 - **SESS-168 · Queued first** — Before any work, `phase: 'queued'` is sent for every session to summarize, in order.
-- **SESS-169 · Three at a time** — `min(3, n)` workers each take the next session in order: send `phase: 'running'`, run the fork, then send `phase: 'done'` or `phase: 'error'` with the message, and take the next. Each finished worker picks up the next index right after reporting.
-- **SESS-170 · Fork command** — Each fork runs `claude -p --resume <id> --fork-session --no-session-persistence --output-format json <prompt>` in the project folder with `spawnEnv()`, stdin ignored, no console window on Windows. No hook settings or MCP config are added (the user's own config applies). The original session is never written to.
-- **SESS-171 · Fork timeout** — After 5 minutes (300 000 ms) the fork is SIGKILLed and fails with `Timed out after 5 minutes`.
-- **SESS-172 · Fork result** — On exit, trimmed stdout parsed as JSON with falsy `is_error` and a `result` string that is non-empty after trim gives that trimmed string as the summary. Otherwise the error is `result` when it is a non-empty string, else the last 3 lines of trimmed stderr joined with spaces, else `` `claude exited with code ${code}` ``. A spawn error fails with its own message.
+- **SESS-169 · Three at a time** — `min(3, n)` workers each take the next session in order: send `phase: 'running'`, run the provider’s summary command, then send `phase: 'done'` or `phase: 'error'` with the message, and take the next. Each finished worker picks up the next index right after reporting.
+- **SESS-170 · Summary command** — Claude cards run `claude -p --resume <id> --fork-session --no-session-persistence --output-format json <prompt>`. Codex cards run `codex exec --ephemeral --sandbox read-only --skip-git-repo-check -` with the prompt and that card’s saved conversation on stdin. Both run in the source card’s working folder.
+- **SESS-171 · Summary timeout** — After 5 minutes the process is killed and the card reports `Timed out after 5 minutes`.
+- **SESS-172 · Summary result** — On exit, Claude’s trimmed stdout parsed as JSON with falsy `is_error` and a non-empty `result` string gives the trimmed summary. Otherwise the error is the non-empty `result`, the last three stderr lines, or the exit code. For Codex a successful exit with non-empty trimmed stdout gives the summary. A failure or empty answer reports a card error.
 - **SESS-173 · Results order** — The call resolves with one result per requested id, in the requested order (`{ sessionId, title, summary, error? }`).
-- **SESS-174 · No claude** — If the claude binary isn't found, the whole call fails with the `requireClaude` message (01), even after the per-session no-conversation errors were sent.
+- **SESS-174 · Missing provider CLI** — A card with a conversation requires its own provider’s CLI. A missing CLI reports an error on that card while the other provider’s summaries can finish.
 
 ### ⌘K session search (`session:search`, `searchSessions`)
 
@@ -453,7 +453,7 @@ A node created by `session:create` is written with its keys in this order (absen
 | Field | Effect |
 | --- | --- |
 | `sessionId` | Node to patch; unknown → patch skipped |
-| `archived: true` on a live-board, empty session | Node dropped (removed, process stopped, notes unstuck), rest ignored, `ev:board-changed` |
+| `archived: true` on an empty session card | Card placed in the archive and available to restore |
 | `x`, `y` | Set when finite |
 | `title` (string) | Trimmed; `''` removes the custom title |
 | `archived` (boolean) | Ignored for terminals and brains; archiving stops the process and stamps `archivedAt` |
@@ -633,7 +633,7 @@ Events emitted by this domain:
 
 | Event | Payload | When |
 | --- | --- | --- |
-| `ev:board-changed` | `projectId` | Transcript folder change (throttled), empty session dropped by save-nodes, run claimed or finished, archive_self done |
+| `ev:board-changed` | `projectId` | Transcript folder change (throttled), card archived by save-nodes, run claimed or finished, archive_self done |
 | `ev:summarize-progress` | `SummarizeProgress` | queued / running / done / error per session |
 | `ev:run-finished` | `ActionRunResult` | An action run's turn ended (or it ended while the app was closed) |
 | `ev:status` | `sessionId, status, live` | Forwarded from the status machine (02), before run/archive handling |
@@ -688,7 +688,7 @@ Per-item results (not thrown):
 Fallback strings: `Untitled session` (no title, no prompt), `New session` (card/summary title), `Terminal`, `A view`, `Untitled section` (session list), `A background task finished` (task notification without summary), `[Pasted text]` (pasted block in titles/previews), `Action` (run result name).
 
 Edge cases to keep:
-- A `board:save-nodes` archive patch on a view's brain or run with no conversation drops that node (the empty check runs before the terminal/brain guard).
+- A view's brain stays with its view when an archive patch targets it.
 - `board:save-nodes` archive patch on a terminal changes nothing about `archived`; position and size still apply.
 - `board:remove-node` for an id with no node still hides it.
 - `session:send` with blank text never errors, even for unknown sessions.
@@ -892,7 +892,7 @@ Cross-domain dependencies: 01 (store `getBoard`/`getProject`/`save`, env `spawnE
 - [x] SESS-088 Dropping
 - [x] SESS-089 Unsticking notes
 - [x] SESS-090 Unknown nodes
-- [x] SESS-091 Empty sessions are dropped
+- [x] SESS-091 Archiving preserves the card
 - [x] SESS-092 Position
 - [x] SESS-093 Title
 - [x] SESS-094 Archived flag
@@ -972,11 +972,11 @@ Cross-domain dependencies: 01 (store `getBoard`/`getProject`/`save`, env `spawnE
 - [x] SESS-167 Focus
 - [x] SESS-168 Queued first
 - [x] SESS-169 Three at a time
-- [x] SESS-170 Fork command
-- [x] SESS-171 Fork timeout
-- [x] SESS-172 Fork result
+- [x] SESS-170 Summary command
+- [x] SESS-171 Summary timeout
+- [x] SESS-172 Summary result
 - [x] SESS-173 Results order
-- [x] SESS-174 No claude
+- [x] SESS-174 Missing provider CLI
 - [x] SESS-175 Search targets
 - [x] SESS-176 Query terms
 - [x] SESS-177 Term pattern

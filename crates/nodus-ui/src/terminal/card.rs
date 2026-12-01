@@ -130,7 +130,9 @@ impl CardTerminals {
     /// The card's loading/ready/error phase (TERM-086…TERM-089); `None`
     /// before its terminal has rendered.
     pub fn phase(&self, session_id: &str, cx: &App) -> Option<AttachPhase> {
-        Self::host(session_id, cx).map(|h| h.read(cx).phase.clone())
+        let host = Self::host(session_id, cx)?;
+        let host = host.read(cx);
+        (host.phase.phase != nodus_terminal::host::Phase::Loading || host.is_loading()).then(|| host.phase.clone())
     }
 
     /// `reattach()`: resumes an exited process (TERM-091, TERM-095).
@@ -167,11 +169,10 @@ impl CardTerminals {
         self.registry.type_in(session_id, text, starting);
     }
 
-    /// XCARD-034: whether a wheel event pushing `dy` scrolls the card's
-    /// chat ([`ChatView::wheel_scrolls`]); `None` for a card without one.
-    pub fn wheel_scrolls(&self, session_id: &str, dy: f32, window: &Window, cx: &App) -> Option<bool> {
+    /// Whether the card has a scrollable transcript under the pointer.
+    pub fn messages_scrollable(&self, session_id: &str, window: &Window, cx: &App) -> Option<bool> {
         let chat = cx.try_global::<CardHosts>()?.chats.get(session_id)?.upgrade()?;
-        chat.read(cx).wheel_scrolls(gpui::px(dy), window)
+        chat.read(cx).messages_scrollable(window)
     }
 
     /// The terminal filling the card's body (its padding is the card's).

@@ -224,6 +224,7 @@ async fn the_core_starts_no_process_of_its_own() {
         .create(
             &project.id,
             &CreateViewOptions {
+                ai: None,
                 description: "Show the changes".into(),
                 x: 0.0,
                 y: 0.0,

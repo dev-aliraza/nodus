@@ -26,5 +26,5 @@ pub use view::{ChatView, ChatViews};
 /// server is too old to read transcripts out; a shell card keeps its
 /// terminal. The one check for every place a card's body is chosen.
 pub fn shows_chat(nodus: &nodus_core::Nodus, project_id: &str, kind: nodus_domain::SessionKind) -> bool {
-    kind == nodus_domain::SessionKind::Claude && nodus.sessions().has_chat(project_id)
+    kind != nodus_domain::SessionKind::Terminal && nodus.sessions().has_chat(project_id)
 }

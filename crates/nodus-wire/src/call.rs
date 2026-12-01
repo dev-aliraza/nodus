@@ -144,7 +144,7 @@ calls! {
     /// `null`: a scheduled action's tile dragged to a new spot (SCHED-033).
     BoardMoveTile = "board:move-tile" { project_id: String, id: String, x: f64, y: f64 },
     /// `null`: the user looked at a tile's last result (SCHED-036).
-    BoardSeeTile = "board:see-tile" { project_id: String, id: String },
+    BoardSeeTile = "board:see-tile" { project_id: String, id: String, #[serde(default, skip_serializing_if = "Option::is_none")] run: Option<(String, f64)> },
 
     // ---- sessions (SESS-114…175)
 
@@ -279,7 +279,7 @@ calls! {
     /// `ActionLists`.
     ActionsRemove = "actions:remove" { project_id: String, action_id: String },
     /// `ActionDraft`.
-    ActionsDraft = "actions:draft" { project_id: String, description: String, global: bool },
+    ActionsDraft = "actions:draft" { project_id: String, description: String, global: bool, #[serde(default, skip_serializing_if = "Option::is_none")] ai: Option<nodus_domain::SessionChoice> },
 
     // ---- goals (spec 21)
 

@@ -54,6 +54,7 @@ impl BoardCanvas {
             .map(|p| json!({ "x": p.x - BoardGoal::W / 2.0, "y": p.y - BoardGoal::H / 2.0 }));
         let raw = json!({
             "mission": mission,
+            "ai": crate::provider_picker::current(&self.state, cx),
             "every": every,
             "at": at,
             "sessionId": ask.session.as_ref().map(|(id, _)| id.clone()),

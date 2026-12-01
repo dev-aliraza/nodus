@@ -183,21 +183,55 @@ impl Board {
         worktree.map_or_else(|| project.repo_path.clone(), |w| w.path)
     }
 
+    /// Board-owned history for a local Codex card. Validate ids before joining paths.
+    pub fn codex_directory(&self, session_id: &str) -> Option<std::path::PathBuf> {
+        let id = uuid::Uuid::parse_str(session_id).ok()?;
+        Some(self.store.file().with_file_name("codex").join(id.to_string()))
+    }
+
+    pub(crate) fn codex_transcript(&self, node: &BoardNode) -> Option<std::path::PathBuf> {
+        if node.kind == Some(SessionKind::Codex) {
+            self.codex_directory(&node.session_id).map(|dir| dir.join("chat.jsonl"))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the archive tool can discard a card with no conversation.
+    pub fn empty_for_archive(&self, project: &Project, node: &BoardNode) -> bool {
+        let found = if node.kind == Some(SessionKind::Codex) {
+            let Some(file) = self.codex_transcript(node) else {
+                return false;
+            };
+            self.transcripts.try_read_session(&node.session_id, &file)
+        } else {
+            let folder = node.worktree().map_or_else(|| project.repo_path.clone(), |w| w.path);
+            self.transcripts.try_session(&folder, &node.session_id)
+        };
+        found.is_ok_and(|session| crate::archive::is_empty(node, session.as_ref().map(|s| &s.meta)))
+    }
+
     /// The sessions on disk for a board: those in the project's folder,
     /// which may be imported (SESS-073), and those its cards' worktrees hold
     /// (SRV-125).
     pub fn scan_board(&self, project: &Project) -> IndexMap<String, DiscoveredSession> {
         let mut disk = self.transcripts.scan_repo(&project.repo_path);
-        let worktrees: Vec<(String, String)> = self.read_board(&project.id, |_, board| {
+        let files = self.read_board(&project.id, |_, board| {
             board
                 .nodes
                 .values()
-                .filter_map(|n| n.worktree().map(|w| (n.session_id.clone(), w.path)))
-                .collect()
+                .filter_map(|node| {
+                    let file = self.codex_transcript(node).or_else(|| {
+                        node.worktree()
+                            .map(|w| self.transcripts.transcript_path(&w.path, &node.session_id))
+                    })?;
+                    Some((node.session_id.clone(), file))
+                })
+                .collect::<Vec<_>>()
         });
-        for (session_id, folder) in worktrees {
-            if let Some(found) = self.transcripts.session(&folder, &session_id) {
-                disk.insert(session_id, found);
+        for (id, file) in files {
+            if let Some(found) = self.transcripts.read_session(&id, &file) {
+                disk.insert(id, found);
             }
         }
         disk
@@ -316,8 +350,8 @@ impl Board {
 
     /// Whether the session has a transcript yet (SESS-161).
     pub fn has_transcript(&self, project: &Project, session_id: &str) -> bool {
-        let folder = self.session_folder(project, session_id);
-        self.transcripts.has_transcript(&folder, session_id)
+        self.transcript_file(&project.id, session_id)
+            .is_ok_and(|file| file.exists())
     }
 
     /// A card for a node, as `toCard` without what's on disk (a new card).

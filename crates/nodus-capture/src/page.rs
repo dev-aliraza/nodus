@@ -35,10 +35,10 @@ pub struct KindCopy {
 /// The words for each kind, verbatim.
 pub fn kind_copy(kind: CaptureKind) -> KindCopy {
     let (label, verb, hint) = match kind {
-        CaptureKind::Session => ("New session", "Start session", "Claude starts on it, in auto mode"),
+        CaptureKind::Session => ("New session", "Start session", "AI starts on it, in auto mode"),
         CaptureKind::Into => ("Send into a session", "Send", "Adds to its conversation"),
         CaptureKind::Note => ("Note", "Put up note", "A sticky on the board, nothing runs"),
-        CaptureKind::View => ("View", "Build view", "A live page Claude keeps up to date"),
+        CaptureKind::View => ("View", "Build view", "A live page AI keeps up to date"),
     };
     KindCopy { label, verb, hint }
 }

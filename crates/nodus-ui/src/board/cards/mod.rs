@@ -453,8 +453,8 @@ pub trait CardActions {
     fn close_stack(&self, cx: &mut App);
     fn submit_stack(&self, window: &mut Window, cx: &mut App);
     /// Opens a scheduled action's last run from its tile (SCHED-036).
-    fn open_tile(&self, tile_id: &str, cx: &mut App) {
-        let _ = (tile_id, cx);
+    fn open_tile(&self, tile_id: &str, session: &str, at: f64, cx: &mut App) {
+        let _ = (tile_id, session, at, cx);
     }
     /// COORD-051: the coordinator's members menu, at a spot in the window.
     fn open_members(&self, at: gpui::Point<Pixels>, cx: &mut App) {
@@ -506,11 +506,8 @@ pub trait TerminalHost {
     fn type_in(&self, session_id: &str, text: &str, starting: bool, cx: &mut App);
     /// The terminal element filling the card's body.
     fn element(&self, session_id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
-    /// XCARD-034: whether a wheel event pushing `dy` (+ toward the top)
-    /// scrolls the card's chat: `None` when the pointer isn't over its
-    /// messages (or the card has no chat), `Some(false)` when they can't go
-    /// that way.
-    fn wheel_scrolls(&self, session_id: &str, dy: f32, window: &Window, cx: &App) -> Option<bool>;
+    /// Whether the messages under the pointer overflow vertically; `None` outside the transcript.
+    fn messages_scrollable(&self, session_id: &str, window: &Window, cx: &App) -> Option<bool>;
     /// The mic for the card's title bar (spec 05, XCARD-010): what's said is
     /// typed at the prompt (`starting` while the session isn't `live`) and
     /// the card wakes.

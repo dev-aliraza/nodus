@@ -14,15 +14,15 @@
 use gpui::{App, FontFeatures};
 
 /// `--font-ui`.
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 pub const UI: &str = ".SystemUIFont";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const UI: &str = "Segoe UI Variable Text";
 
 /// `--font-display`.
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 pub const DISPLAY: &str = ".SystemUIFont";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const DISPLAY: &str = "Segoe UI Variable Display";
 
 /// `--font-mono` off a Mac, once [`register`] has looked for Cascadia Mono.
@@ -38,7 +38,11 @@ pub fn mono() -> &'static str {
     {
         "Menlo"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        MONO.get().copied().unwrap_or("DejaVu Sans Mono")
+    }
+    #[cfg(windows)]
     {
         MONO.get().copied().unwrap_or("Cascadia Mono")
     }
@@ -48,7 +52,20 @@ pub fn mono() -> &'static str {
 /// antialiased`) and, off a Mac, picks `--font-mono`'s family.
 pub fn register(cx: &mut App) {
     cx.set_font_smoothing(gpui::FontSmoothing::Antialiased);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        // Masked board text is drawn on transparent layers. Grayscale glyphs
+        // carry their coverage in alpha when those layers are composited.
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        let fonts = cx.text_system().all_font_names();
+        if let Some(name) = ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono"]
+            .into_iter()
+            .find(|name| fonts.iter().any(|font| font == name))
+        {
+            let _ = MONO.set(name);
+        }
+    }
+    #[cfg(windows)]
     {
         let cascadia = cx.text_system().all_font_names().iter().any(|f| f == "Cascadia Mono");
         let _ = MONO.set(if cascadia { "Cascadia Mono" } else { "Consolas" });

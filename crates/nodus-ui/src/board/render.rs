@@ -394,15 +394,15 @@ impl BoardCanvas {
             }
             NodeKind::Card { index, stack, matched } => {
                 let card = &snapshot.cards[*index];
-                let (_, stuck) = super::layout::split_notes(&snapshot.notes, &snapshot.cards);
                 let stickers: Vec<BoardNote> = if card.node.archived {
                     Vec::new()
                 } else {
-                    stuck
-                        .into_iter()
-                        .find(|(sid, _)| sid == &id)
-                        .map(|(_, notes)| notes.into_iter().cloned().collect())
-                        .unwrap_or_default()
+                    snapshot
+                        .notes
+                        .iter()
+                        .filter(|note| note.session_id.as_deref() == Some(id.as_str()))
+                        .cloned()
+                        .collect()
                 };
                 let view = self.node_view(&id, renderers, cx);
                 let changed = view.update(cx, |v, _| {
@@ -619,8 +619,6 @@ impl BoardCanvas {
                     this.node_menu(&right, e.position, cx);
                 }),
             )
-            .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
-            .on_pinch(cx.listener(|this, e, _, cx| this.pinch(e, cx)))
     }
 
     /// The post-marquee selection rectangle (`NodesSelection`), over the nodes.
@@ -661,7 +659,6 @@ impl BoardCanvas {
                     cx.listener(|this, e: &MouseDownEvent, window, cx| this.selection_mouse_down(e, window, cx)),
                 )
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
                 .into_any_element(),
         )
     }
@@ -1137,6 +1134,19 @@ impl Render for BoardCanvas {
             .as_ref()
             .is_some_and(|b| b.cards.iter().all(|c| c.node.archived));
 
+        // The marker covers the canvas and its controls. Floating menus and dialogs
+        // above it occlude it. Register the listener below the nodes so its capture
+        // runs first and its fallback runs after every nested scroll handler.
+        let scroll_hitbox = Rc::new(std::cell::Cell::new(None::<gpui::HitboxId>));
+        let marker = scroll_hitbox.clone();
+        let scroll_surface = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |_, hitbox, _, _| marker.set(Some(hitbox.id)),
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         let background = canvas(
             {
                 let me = me.clone();
@@ -1151,6 +1161,22 @@ impl Render for BoardCanvas {
             },
             move |bounds, _, window, _| {
                 paint_dots(bounds, vp, dot, window);
+                let board = me.clone();
+                let pinch_hitbox = scroll_hitbox.clone();
+                window.on_mouse_event(move |e: &gpui::PinchEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && pinch_hitbox.get().is_some_and(|h| h.should_handle_scroll(window))
+                    {
+                        board.update(cx, |b, cx| b.pinch(e, cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let board = me.clone();
+                window.on_mouse_event(move |e: &gpui::ScrollEvent, phase, window, cx| {
+                    if scroll_hitbox.get().is_some_and(|h| h.should_handle_scroll(window)) {
+                        board.update(cx, |b, cx| b.route_scroll(e, phase, cx));
+                    }
+                });
                 let m = me.clone();
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
@@ -1214,6 +1240,13 @@ impl Render for BoardCanvas {
         }
         self.read_only_seen = read_only;
         let bar = (!read_only).then(|| self.render_bar(window, cx));
+        let bar_menu = self.overlays.bar.model_open || self.overlays.bar.picking || !self.bar_commands().is_empty();
+        let scroll_surface = Some(scroll_surface.into_any_element());
+        let bar_and_scroll = if bar_menu {
+            [scroll_surface, bar]
+        } else {
+            [bar, scroll_surface]
+        };
         let search = self.render_search(window, cx);
         let merge = self.render_merge(window, cx);
         let confirm = self.render_confirm(window, cx);
@@ -1252,6 +1285,7 @@ impl Render for BoardCanvas {
         let mut views_layer = crate::views::board_layer(self, window, cx);
         // GOAL-010: and the New goal dialog.
         views_layer.extend(super::goal_dialog::render(self, window, cx));
+        views_layer.extend(super::session_dialog::render(self, window, cx));
         views_layer.extend(super::coordinator_dialog::render(self, window, cx));
 
         div()
@@ -1278,8 +1312,6 @@ impl Render for BoardCanvas {
                     this.pane_menu(e.position, cx);
                 }),
             )
-            .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)))
-            .on_pinch(cx.listener(|this, e, _, cx| this.pinch(e, cx)))
             // BOARD-178: Edit › Copy and Paste, with the board's keys. A chat's
             // selected text comes first, and with no notes copied ⌘C goes on
             // to the window's text selection (CHAT-009) or to a page.
@@ -1316,7 +1348,7 @@ impl Render for BoardCanvas {
             .children(following)
             .child(pill)
             .child(minimap)
-            .children(bar)
+            .children(bar_and_scroll.into_iter().flatten())
             .children(bubble)
             .children(search)
             .children(merge)

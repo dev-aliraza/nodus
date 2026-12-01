@@ -333,9 +333,9 @@ fn caption(
     let id = view.id.clone();
     let lead = if working || waiting {
         let tip = if waiting {
-            "Claude needs you to carry on with this view"
+            "AI needs you to carry on with this view"
         } else {
-            "Claude is working on this view"
+            "AI is working on this view"
         };
         let status = if waiting {
             SessionStatus::Waiting

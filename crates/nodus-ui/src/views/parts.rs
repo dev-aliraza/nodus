@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ElementId, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba,
-    StatefulInteractiveElement, Styled, Window, div, relative,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use nodus_domain::{BoardView, SessionStatus, ViewCommand};
 
@@ -264,6 +264,36 @@ pub fn error_line(message: String, _z: f32, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+/// An overflowing approval list keeps vertical scrolling local, including at either edge.
+fn approval_scroller(id: String, window: &mut Window, cx: &mut App) -> gpui::Stateful<gpui::Div> {
+    let id = ElementId::Name(id.into());
+    let handle = window
+        .use_keyed_state((id.clone(), "scroll"), cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    div()
+        .id(id)
+        .overflow_hidden()
+        .track_scroll(&handle)
+        .on_scroll(move |event, window, cx| {
+            let delta = event.delta.pixel_delta(window.line_height());
+            if delta.y.abs() < delta.x.abs() {
+                return;
+            }
+            let offset = handle.offset();
+            let max = handle.max_offset().y;
+            if max <= px(0.) {
+                return;
+            }
+            let y = (offset.y + delta.y).clamp(-max, px(0.));
+            if y != offset.y {
+                handle.set_offset(gpui::point(offset.x, y));
+                window.refresh();
+            }
+            cx.stop_propagation();
+        })
+}
+
 /// Commands waiting for the user (VIEW-135), drawn by the board outside the
 /// page so the page can't draw over them.
 pub fn approvals(
@@ -328,8 +358,7 @@ pub fn approvals(
                         .text_color(t.text_secondary)
                         .child(format!("This view wants to run{every}:"))
                         .child(
-                            div()
-                                .id(ElementId::Name(format!("view-approve-cmd-{i}-{}", view.id).into()))
+                            approval_scroller(format!("view-approve-cmd-{i}-{}", view.id), window, cx)
                                 .mt(fu(5.))
                                 .max_h(fu(72.))
                                 .px(fu(8.))
@@ -340,7 +369,6 @@ pub fn approvals(
                                 .text_size(fu(11.))
                                 .line_height(fu(16.5))
                                 .text_color(t.text_primary)
-                                .overflow_y_scroll()
                                 .child(c.run.clone()),
                         ),
                 )
@@ -349,8 +377,7 @@ pub fn approvals(
         );
     }
     Some(
-        div()
-            .id(ElementId::Name(format!("view-approvals-{}", view.id).into()))
+        approval_scroller(format!("view-approvals-{}", view.id), window, cx)
             .flex()
             .flex_col()
             .gap(fu(8.))
@@ -363,7 +390,6 @@ pub fn approvals(
             .border_b(fu(0.5))
             .border_color(t.separator)
             .bg(mix(t.accent, 0.07, t.bg_elevated))
-            .overflow_y_scroll()
             .children(items)
             .into_any_element(),
     )
@@ -438,7 +464,7 @@ pub fn empty_state(
             cx,
         ));
     } else if waiting {
-        children.push(title("Claude needs you to carry on").into_any_element());
+        children.push(title("AI needs you to carry on").into_any_element());
         children.push(card_btn(
             Some((board, &id)),
             format!("view-open-{id}"),

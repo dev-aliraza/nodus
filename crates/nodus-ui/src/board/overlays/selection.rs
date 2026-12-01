@@ -160,7 +160,7 @@ impl BoardCanvas {
                     .ghost()
                     .icon(Icon::Frame, 14., 2.)
                     .label("Frame")
-                    .tooltip(format!("Put in a frame Claude names ({})", keys("⌥⌘G")))
+                    .tooltip(format!("Put in a frame AI names ({})", keys("⌥⌘G")))
                     .on_click(move |_, _, cx| {
                         if let Some(c) = frame.upgrade() {
                             c.update(cx, |c, cx| {

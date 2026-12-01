@@ -126,6 +126,8 @@ pub struct AppState {
     /// host last said (CHAT-021).
     pub queues: std::collections::HashMap<String, Vec<nodus_domain::QueuedPrompt>>,
 
+    pub codex_models: Option<Vec<nodus_domain::CodexModel>>,
+    codex_models_loading: bool,
     pub settings_open: bool,
     /// The Settings section on show; it stays for the next opening.
     pub settings_section: SettingsSection,
@@ -191,6 +193,8 @@ impl AppState {
             agent_view: None,
             selection: Vec::new(),
             queues: std::collections::HashMap::new(),
+            codex_models: None,
+            codex_models_loading: false,
             settings_open: false,
             settings_section: SettingsSection::default(),
             report_open: false,
@@ -392,11 +396,31 @@ impl AppState {
         self.fetch_board(project_id, cx);
     }
 
+    pub fn load_codex_models(&mut self, cx: &mut Context<'_, Self>) {
+        if self.codex_models_loading || self.codex_models.as_ref().is_some_and(|m| !m.is_empty()) {
+            return;
+        }
+        self.codex_models_loading = true;
+        let nodus = self.nodus.clone();
+        cx.spawn(async move |this, cx| {
+            let models = nodus.sessions().codex_models().await;
+            let _ = this.update(cx, |state, cx| {
+                state.codex_models = Some(models);
+                state.codex_models_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn load_settings(&mut self, cx: &mut Context<'_, Self>) {
         let nodus = self.nodus.clone();
         cx.spawn(async move |this, cx| {
             let settings = nodus.settings().get().await;
             let _ = this.update(cx, |state, cx| {
+                if settings.session_provider() == nodus_domain::SessionProvider::Codex {
+                    state.load_codex_models(cx);
+                }
                 state.settings = Some(settings);
                 cx.emit(StateEvent::SettingsChanged);
                 cx.notify();

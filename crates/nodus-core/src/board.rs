@@ -58,18 +58,11 @@ impl BoardApi<'_> {
         }
         self.nodus
             .on_core(async {
-                let ids: Vec<&str> = patches.iter().map(|p| p.session_id.as_str()).collect();
-                let worktrees = self.worktree_cards(project_id, &ids);
-                let saved = self
-                    .nodus
+                self.nodus
                     .inner
                     .board
                     .save_nodes(project_id, patches)
-                    .on("board:save-nodes");
-                // SESS-091: a card nothing was said in is removed rather
-                // than archived, and its worktree goes with it (SRV-124).
-                self.retire_gone(project_id, worktrees).await;
-                saved
+                    .on("board:save-nodes")
             })
             .await
     }
@@ -387,12 +380,16 @@ impl BoardApi<'_> {
 
     /// `board:see-tile` (SCHED-036): the user looked at a tile's result.
     pub async fn see_tile(&self, project_id: &str, id: &str) {
+        self.see_tile_run(project_id, id, None).await;
+    }
+
+    pub async fn see_tile_run(&self, project_id: &str, id: &str, run: Option<(String, f64)>) {
         if let Some(route) = self.nodus.route_project(project_id) {
             let (project_id, id) = (project_id.to_owned(), id.to_owned());
-            return route.run(Request::BoardSeeTile { project_id, id }).await;
+            return route.run(Request::BoardSeeTile { project_id, id, run }).await;
         }
         self.nodus
-            .on_core(async { self.nodus.inner.board.see_tile(project_id, id) })
+            .on_core(async { self.nodus.inner.board.see_tile_run(project_id, id, run) })
             .await;
     }
 

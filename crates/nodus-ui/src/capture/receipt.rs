@@ -155,8 +155,8 @@ impl CapturePanel {
             }
         });
         let line = match receipt.kind {
-            CaptureKind::Session => "Claude is starting on it, expanded on the board.",
-            CaptureKind::Into => "Your message is in. Claude is on it.",
+            CaptureKind::Session => "AI is starting on it, expanded on the board.",
+            CaptureKind::Into => "Your message is in. AI is on it.",
             _ => "Its brain is putting it together.",
         };
         let (opacity, scale, lift) = shrink(e);

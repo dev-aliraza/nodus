@@ -20,6 +20,12 @@ This domain is everything between the OS and the other domains. It gives the pro
 
 It owns the native application menu on macOS, and the same menu as a popup from the title bar's ☰ button on Windows. Menu shortcuts become *menu commands* sent to the UI. It owns `state.json`: the full schema, tolerant loading, a one-time migration from the app's pre-rename folder, a 300 ms debounced atomic save, and a synchronous flush on quit. It owns settings (normalize, apply, persist), projects and groups (add/update/remove/reveal), the login-shell environment capture, the lookup of the `claude` binary that every spawned process depends on, and the encrypted secret format (`safeStorage`) that the Rust app must decrypt. Last, it defines the command/event contract (`window.api`) that every other spec references, the IPC error string format the UI shows, and the renderer's platform helpers (`isMac`, `modKey`, `shortcutKey`, `keys`).
 
+### Linux desktop
+
+The Linux app runs the same GPUI board on X11 or XWayland with a window-manager title bar and the in-app ☰ menu. WebKitGTK embeds each live page as an X11 child. The desktop’s file chooser portal handles folder selection, and Secret Service stores the profile’s encryption key. Closing the main window quits the app and leaves its sessions in the host.
+
+Linux resolves PLAT-003 to `$XDG_CONFIG_HOME/Nodus` or `~/.config/Nodus` and honours PLAT-004. For PLAT-007/008, an exclusive `serve.lock` in that folder protects the store against a second writer, including the headless server. A second desktop launch signals the first window through `desktop.sock` and exits.
+
 ## Behaviors
 
 ### Identity and data folder

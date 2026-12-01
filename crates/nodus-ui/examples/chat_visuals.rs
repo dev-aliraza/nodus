@@ -280,7 +280,7 @@ fn scenes() -> Vec<Scene> {
 fn form_spec() -> Value {
     json!({
         "title": "Before I restructure the settings screen",
-        "submit": "Send to Claude",
+        "submit": "Send to AI",
         "questions": [
             {"tag": "Q1", "title": "How should the sections be laid out?", "name": "layout",
              "detail": "There are seven sections today; two of them are rarely opened.",

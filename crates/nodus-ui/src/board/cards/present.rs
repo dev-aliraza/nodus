@@ -66,12 +66,10 @@ pub fn started_by(card: &SessionCard) -> Option<String> {
     card.node.created_by().map(|login| format!("Started by {login}"))
 }
 
-/// CARD-058: `Claude account: <label>`, on a server card whose process
+/// CARD-058: `AI account: <label>`, on a server card whose process
 /// took an account from the pool (SRV-101).
 pub fn claude_account(card: &SessionCard) -> Option<String> {
-    card.node
-        .account_label()
-        .map(|label| format!("Claude account: {label}"))
+    card.node.account_label().map(|label| format!("AI account: {label}"))
 }
 
 /// CARD-059: what the card's account did last (SRV-104): `Moved to <label>`,
@@ -661,26 +659,25 @@ impl ExpandedStart {
         if terminal {
             "Starting shell…"
         } else if self.started_live {
-            "Starting Claude…"
+            "Starting AI session…"
         } else {
             "Resuming session…"
         }
     }
 }
 
-/// Who a scroll gesture belongs to (XCARD-027, XCARD-028), as 0.9.4's
-/// module-level `gestureStart`/`boardScrolls` decided: the window sees every
-/// wheel event first ([`WheelArbiter::saw`]), and a card terminal under one
-/// asks whether it scrolls ([`WheelArbiter::claims`]). A gesture pans the
-/// board unless its first event lands over an enabled card terminal; then
-/// every card terminal it crosses scrolls instead, until a chat runs out of
-/// room and hands the rest of it to the board ([`WheelArbiter::spills`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardPan {
+    Free,
+    Horizontal,
+}
+
+/// The board observes the start of each gesture in capture. Once an event
+/// moves the viewport, subsequent packets stay with it until a new gesture.
 #[derive(Debug, Clone, Default)]
 pub struct WheelArbiter {
     last: Option<Instant>,
-    /// When the gesture under way began.
-    start: Option<Instant>,
-    board_scrolls: bool,
+    pan: Option<BoardPan>,
     /// The fingers left the trackpad: the gesture's events are its momentum
     /// until they touch it again.
     coasting: bool,
@@ -697,58 +694,39 @@ pub enum WheelPhase {
 
 pub const GESTURE_GAP: Duration = Duration::from_millis(250);
 
-/// Calls about one wheel event come within this of each other (the window's
-/// capture listener, then the terminal under the pointer); the next event
-/// of a gesture comes a frame later at the soonest.
-const SAME_EVENT: Duration = Duration::from_millis(4);
-
 impl WheelArbiter {
-    /// The window saw a wheel event at `now`, before anything under the
-    /// pointer did. Seeing it twice (several listeners) changes nothing.
     pub fn saw(&mut self, now: Instant, phase: WheelPhase) {
-        if self.last.is_none_or(|t| now.saturating_duration_since(t) > GESTURE_GAP) {
-            self.start = Some(now);
-            self.board_scrolls = true;
+        if phase == WheelPhase::Began || self.last.is_none_or(|t| now.saturating_duration_since(t) > GESTURE_GAP) {
+            self.pan = None;
             self.coasting = false;
         }
         self.last = Some(now);
-        match phase {
-            WheelPhase::Began => self.coasting = false,
-            WheelPhase::Ended => self.coasting = true,
-            WheelPhase::Moved => {}
+        if phase == WheelPhase::Ended {
+            self.coasting = true;
         }
     }
 
-    /// The wheel event at `now` is over an enabled card terminal: whether
-    /// it scrolls the terminal rather than the board. A pinch (Ctrl) never
-    /// does.
-    pub fn claims(&mut self, now: Instant, ctrl: bool) -> bool {
-        if ctrl {
-            return false;
-        }
-        if self.start.is_none() {
-            // No window listener saw it: this event starts the gesture.
-            self.saw(now, WheelPhase::Moved);
-        }
-        if self
-            .start
-            .is_some_and(|s| now.saturating_duration_since(s) <= SAME_EVENT)
-        {
-            self.board_scrolls = false;
-        }
-        !self.board_scrolls
+    pub fn board_scrolls(&self) -> bool {
+        self.pan.is_some()
     }
 
-    /// XCARD-034: the event [`claims`](Self::claims) gave a card's chat
-    /// can't scroll it any further (it's at the top or the bottom). Pushing
-    /// on goes on over the board: this event and the rest of the gesture
-    /// pan it. A fling's momentum stops at the edge instead. Whether this
-    /// event goes to the board.
-    pub fn spills(&mut self) -> bool {
-        if self.coasting {
+    pub fn horizontal_pan(&self) -> bool {
+        self.pan == Some(BoardPan::Horizontal)
+    }
+
+    pub fn start_horizontal_pan(&mut self) {
+        if self.pan.is_none() && !self.coasting {
+            self.pan = Some(BoardPan::Horizontal);
+        }
+    }
+
+    /// Take an unhandled wheel gesture. Momentum from an inner scroll area
+    /// stops at its edge; momentum from a board gesture continues panning.
+    pub fn claim_board(&mut self) -> bool {
+        if self.coasting && self.pan.is_none() {
             return false;
         }
-        self.board_scrolls = true;
+        self.pan.get_or_insert(BoardPan::Free);
         true
     }
 }
@@ -947,7 +925,7 @@ pub fn signature(note: &BoardNote, cards: &[SessionCard], projects: &[Project]) 
         let t = title(card);
         return Some(Signature {
             text: format!("— {t}"),
-            tooltip: format!("Written by Claude in “{t}”. Click to open that session."),
+            tooltip: format!("Written by AI in “{t}”. Click to open that session."),
             target: SignatureTarget::Here {
                 session_id: card.node.session_id.clone(),
             },
@@ -961,7 +939,7 @@ pub fn signature(note: &BoardNote, cards: &[SessionCard], projects: &[Project]) 
     Some(Signature {
         text: format!("— {from_title} · {}", away.name),
         tooltip: format!(
-            "Written by Claude in “{from_title}”, on the {} board. Click to open that session.",
+            "Written by AI in “{from_title}”, on the {} board. Click to open that session.",
             away.name
         ),
         target: SignatureTarget::Away {
@@ -1263,13 +1241,10 @@ mod tests {
             "title": "Fix it", "createdBy": "alice",
             "account": "a2", "accountLabel": "Team Max", "accountNote": "Moved to Team Max"
         }));
-        assert_eq!(claude_account(&moved).as_deref(), Some("Claude account: Team Max"));
-        assert_eq!(
-            title_tooltip(&moved),
-            "Fix it\nStarted by alice\nClaude account: Team Max"
-        );
+        assert_eq!(claude_account(&moved).as_deref(), Some("AI account: Team Max"));
+        assert_eq!(title_tooltip(&moved), "Fix it\nStarted by alice\nAI account: Team Max");
         assert_eq!(account_note(&moved), Some(("Moved to Team Max".to_owned(), false)));
-        let waiting = card(&json!({ "accountNote": "Waiting for a Claude account until 14:05 UTC" }));
+        let waiting = card(&json!({ "accountNote": "Waiting for an AI account until 14:05 UTC" }));
         assert!(account_note(&waiting).is_some_and(|(_, waiting)| waiting));
     }
 
@@ -1444,7 +1419,7 @@ mod tests {
         assert_eq!(s.wake(false, true, &Phase::Idle, t0), WakeEffect::Start);
         assert_eq!(s.loading_label(false), "Resuming session…");
         assert_eq!(s.wake(true, true, &Phase::Loading, t0), WakeEffect::Nothing);
-        assert_eq!(s.loading_label(false), "Starting Claude…");
+        assert_eq!(s.loading_label(false), "Starting AI session…");
         assert_eq!(s.wake(true, true, &Phase::Ready, t0), WakeEffect::Reattach);
         assert_eq!(s.wake(true, false, &Phase::Ready, t0), WakeEffect::Nothing);
         assert!(s.should_focus(t0 + Duration::from_millis(1499)));
@@ -1462,68 +1437,44 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut w = WheelArbiter::default();
-        // Starts over the terminal: it scrolls the whole gesture.
         w.saw(ms(0), WheelPhase::Moved);
-        assert!(w.claims(ms(0), false));
-        w.saw(ms(100), WheelPhase::Moved);
-        assert!(w.claims(ms(100), false));
-        // Off the card mid-gesture the board takes those events; back over
-        // a terminal (any card's), it scrolls again.
-        w.saw(ms(150), WheelPhase::Moved);
-        w.saw(ms(200), WheelPhase::Moved);
-        assert!(w.claims(ms(200), false));
-        // Starts on the board: keeps panning across the terminal.
+        assert!(!w.board_scrolls());
+        assert!(w.claim_board());
+        // Fast packets crossing a card, including two in the same frame.
+        for at in [0, 1, 90, 200] {
+            w.saw(ms(at), WheelPhase::Moved);
+            assert!(w.board_scrolls());
+        }
+        w.saw(ms(201), WheelPhase::Began);
+        assert!(!w.board_scrolls());
+        assert!(w.claim_board());
         w.saw(ms(500), WheelPhase::Moved);
-        w.saw(ms(600), WheelPhase::Moved);
-        assert!(!w.claims(ms(600), false));
-        // A 250ms gap starts a new gesture; seen twice, it's one event.
-        w.saw(ms(900), WheelPhase::Moved);
-        w.saw(ms(900), WheelPhase::Moved);
-        assert!(w.claims(ms(900), false));
-        // A pinch always goes to the board.
-        w.saw(ms(950), WheelPhase::Moved);
-        assert!(!w.claims(ms(950), true));
+        assert!(!w.board_scrolls());
     }
 
     #[test]
-    fn hands_a_chat_gesture_on_to_the_board_at_its_edge() {
-        // XCARD-034
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let mut w = WheelArbiter::default();
-        // The chat scrolls, then reaches its top with the fingers down: the
-        // rest of the gesture pans the board, either way it goes.
-        w.saw(ms(0), WheelPhase::Began);
-        assert!(w.claims(ms(0), false));
-        w.saw(ms(16), WheelPhase::Moved);
-        assert!(w.claims(ms(16), false));
-        assert!(w.spills());
-        w.saw(ms(32), WheelPhase::Moved);
-        assert!(!w.claims(ms(32), false));
-        // A gesture that starts at the edge spills from its first event.
-        w.saw(ms(400), WheelPhase::Began);
-        assert!(w.claims(ms(400), false));
-        assert!(w.spills());
-        w.saw(ms(416), WheelPhase::Moved);
-        assert!(!w.claims(ms(416), false));
-        // A fling's momentum stops at the edge: the chat keeps it.
-        w.saw(ms(800), WheelPhase::Moved);
-        assert!(w.claims(ms(800), false));
-        w.saw(ms(816), WheelPhase::Ended);
-        w.saw(ms(832), WheelPhase::Moved);
-        assert!(w.claims(ms(832), false));
-        assert!(!w.spills());
-        assert!(w.claims(ms(848), false));
-        // Fingers back on it mid-momentum push on over the board.
-        w.saw(ms(864), WheelPhase::Began);
-        w.saw(ms(880), WheelPhase::Moved);
-        assert!(w.claims(ms(880), false));
-        assert!(w.spills());
-        // A new gesture after a gap isn't coasting any more.
-        w.saw(ms(1000), WheelPhase::Ended);
-        w.saw(ms(1400), WheelPhase::Moved);
-        assert!(w.claims(ms(1400), false));
-        assert!(w.spills());
+    fn card_horizontal_pan_stays_on_its_axis_until_the_next_gesture() {
+        let start = Instant::now();
+        let mut wheel = WheelArbiter::default();
+        wheel.saw(start, WheelPhase::Began);
+        wheel.start_horizontal_pan();
+        assert!(wheel.claim_board());
+        assert!(wheel.horizontal_pan());
+        wheel.saw(start + Duration::from_millis(20), WheelPhase::Ended);
+        assert!(wheel.horizontal_pan());
+
+        wheel.saw(start + Duration::from_millis(40), WheelPhase::Began);
+        assert!(!wheel.board_scrolls());
+        assert!(!wheel.horizontal_pan());
+        // Momentum from a vertical scroll inside the card cannot start a pan.
+        wheel.saw(start + Duration::from_millis(60), WheelPhase::Ended);
+        wheel.start_horizontal_pan();
+        assert!(!wheel.claim_board());
+        // An existing free canvas pan can still cross a card diagonally.
+        wheel.saw(start + Duration::from_millis(500), WheelPhase::Moved);
+        assert!(wheel.claim_board());
+        wheel.start_horizontal_pan();
+        assert!(!wheel.horizontal_pan());
     }
 
     #[test]
@@ -1597,10 +1548,7 @@ mod tests {
         let here = note(&serde_json::json!({ "from": "c1" }));
         let sig = signature(&here, &cards, &[]).unwrap();
         assert_eq!(sig.text, "— Plan it");
-        assert_eq!(
-            sig.tooltip,
-            "Written by Claude in “Plan it”. Click to open that session."
-        );
+        assert_eq!(sig.tooltip, "Written by AI in “Plan it”. Click to open that session.");
         let project: Project = serde_json::from_value(serde_json::json!({
             "id": "p2", "name": "docs-site", "repoPath": "/r", "color": "blue", "createdAt": 0
         }))
@@ -1610,7 +1558,7 @@ mod tests {
         assert_eq!(sig.text, "— Update docs · docs-site");
         assert_eq!(
             sig.tooltip,
-            "Written by Claude in “Update docs”, on the docs-site board. Click to open that session."
+            "Written by AI in “Update docs”, on the docs-site board. Click to open that session."
         );
         assert!(signature(&note(&serde_json::json!({})), &cards, &[project]).is_none());
         assert!(sticker_lands(1000.0, 4999.0));

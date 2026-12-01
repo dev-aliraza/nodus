@@ -106,34 +106,56 @@ impl BoardCanvas {
         let Some(tile) = board.tiles.iter().find(|t| t.id == id) else {
             return;
         };
-        let session = tile.last.as_ref().map(|l| l.session_id.clone()).unwrap_or_default();
-        if tile
-            .last
+        if let Some((session, at)) = tile.last.as_ref().map(|r| (r.session_id.clone(), r.at)) {
+            self.open_tile_run(id, &session, at, cx);
+        }
+    }
+
+    pub(crate) fn open_tile_run(&mut self, id: &str, session: &str, at: f64, cx: &mut Context<'_, Self>) {
+        let Some(run) = self
+            .board
             .as_ref()
-            .is_some_and(|l| l.done_at.is_some() && l.seen.is_none())
-        {
+            .and_then(|b| b.tiles.iter().find(|t| t.id == id))
+            .and_then(|t| t.runs().find(|r| r.session_id == session && r.at == at))
+        else {
+            return;
+        };
+        let message = run.message.clone();
+        if run.done_at.is_some() && run.seen.is_none() {
             let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
             let (project_id, id) = (self.project_id.clone(), id.to_owned());
             self.state.update(cx, |s, cx| {
-                if let Some(last) = s
+                if let Some(run) = s
                     .board
                     .as_mut()
                     .and_then(|b| b.tiles.iter_mut().find(|t| t.id == id))
-                    .and_then(|t| t.last.as_mut())
+                    .and_then(|t| t.runs_mut().find(|r| r.session_id == session && r.at == at))
                 {
-                    last.seen = Some(true);
+                    run.seen = Some(true);
                 }
                 cx.notify();
             });
+            let session = session.to_owned();
             cx.spawn(async move |_, _| {
-                crate::board::on_core(&rt, async move { nodus.board().see_tile(&project_id, &id).await }).await;
+                crate::board::on_core(&rt, async move {
+                    nodus.board().see_tile_run(&project_id, &id, Some((session, at))).await
+                })
+                .await;
             })
             .detach();
         }
-        if let Some(run) = self.tile_run(id) {
-            self.show_run(&run, cx);
-        } else if !session.is_empty() {
-            crate::terminal::actions::open_preview(&self.state, &session, None, cx);
+        if session.is_empty() {
+            if let Some(message) = message {
+                self.state.update(cx, |s, cx| s.show_toast(message, cx));
+            }
+        } else if self
+            .cards()
+            .iter()
+            .any(|c| !c.node.archived && c.node.session_id == session)
+        {
+            self.show_run(session, cx);
+        } else {
+            crate::terminal::actions::open_preview(&self.state, session, None, cx);
         }
     }
 

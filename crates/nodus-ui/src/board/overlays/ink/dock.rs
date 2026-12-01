@@ -197,7 +197,7 @@ impl BoardCanvas {
             .gap(px(2.))
             .p(px(3.))
             .rounded(px(11.))
-            .map(|d| frosted(d, crate::board::hud::rgba_mix(t.bg_elevated, 0.86), 20., 1.6))
+            .map(|d| self.control_surface(d, crate::board::hud::rgba_mix(t.bg_elevated, 0.86), 20., 1.6))
             .shadow(t.md())
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 // Pressing the dock never moves the keyboard.

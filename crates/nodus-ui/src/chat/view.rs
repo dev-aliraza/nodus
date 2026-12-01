@@ -334,7 +334,7 @@ impl ChatView {
                 .auto_grow(1, 8)
                 .context_menu(true)
                 .submit_on_enter(true)
-                .placeholder("Message Claude…")
+                .placeholder("Message AI…")
         });
         let nodus = state.read(cx).nodus.clone();
         let source = nodus.sessions().chat_source(&project_id, &session_id);
@@ -588,6 +588,11 @@ impl ChatView {
         cx.notify();
     }
 
+    pub(crate) fn is_codex(&self, cx: &App) -> bool {
+        self.card(cx)
+            .is_some_and(|c| c.node.kind == Some(nodus_domain::SessionKind::Codex))
+    }
+
     pub(crate) fn card(&self, cx: &App) -> Option<SessionCard> {
         card(self.state.read(cx), &self.session_id)
     }
@@ -626,7 +631,7 @@ impl ChatView {
                     .join("\n")
             })
             .unwrap_or_default();
-        let dialog = shows_dialog(&text);
+        let dialog = self.card(cx).is_some_and(|card| card.live) && shows_dialog(&text);
         if dialog == self.dialog {
             return;
         }
@@ -655,7 +660,11 @@ impl ChatView {
             self.working_since = Some(Instant::now());
             self.turn_ended = None;
         }
-        let waiting = status == Some(SessionStatus::Waiting);
+        let live = self.card(cx).is_some_and(|c| c.live);
+        if !live {
+            self.dialog = false;
+        }
+        let waiting = live && status == Some(SessionStatus::Waiting);
         let was_waiting = self.last_status == Some(SessionStatus::Waiting);
         if waiting && !was_waiting && !self.dock.open {
             self.dock = Dock { open: true, auto: true };
@@ -666,7 +675,6 @@ impl ChatView {
         // CHAT-032: a session that stopped with prompts still queued (QUEUE-012)
         // gives them back to the composer.
         let queue = self.queue(cx);
-        let live = self.card(cx).is_some_and(|c| c.live);
         if queue.is_empty() && !self.last_queue.is_empty() && !live {
             let left: Vec<String> = std::mem::take(&mut self.last_queue)
                 .into_iter()
@@ -677,7 +685,8 @@ impl ChatView {
                 pending.push_str("\n\n");
             }
             pending.push_str(&left.join("\n\n"));
-            self.error = Some("Claude stopped before your queued messages went out. They’re back in the box.".into());
+            self.error =
+                Some("The session stopped before your queued messages went out. They’re back in the box.".into());
         }
         self.last_queue = queue;
         if !live {
@@ -692,10 +701,14 @@ impl ChatView {
     }
 
     pub(crate) fn set_dock(&mut self, open: bool, cx: &mut Context<'_, Self>) {
-        self.dock = Dock { open, auto: false };
         if open {
             self.wake_terminal(cx);
         }
+        self.set_dock_visible(open, cx);
+    }
+
+    pub(crate) fn set_dock_visible(&mut self, open: bool, cx: &mut Context<'_, Self>) {
+        self.dock = Dock { open, auto: false };
         cx.notify();
     }
 
@@ -781,12 +794,14 @@ impl ChatView {
         // the queue while Claude works, else in the composer.
         if self.dialog && (now || !self.busy(cx)) {
             self.pending_text = Some(text);
-            self.error = Some("Claude is asking something in the terminal below. Answer it first.".into());
+            self.error = Some("AI is asking something in the terminal below. Answer it first.".into());
             cx.notify();
             return;
         }
         // CHAT-025: a slash command may open a picker, which only the terminal shows.
-        if text.starts_with('/') && (now || !self.busy(cx)) {
+        let codex = self.is_codex(cx);
+        let now = now && !codex;
+        if !codex && text.starts_with('/') && (now || !self.busy(cx)) {
             self.dock = Dock { open: true, auto: true };
             self.wake_terminal(cx);
         }
@@ -841,7 +856,7 @@ impl ChatView {
             .card(cx)
             .is_some_and(|c| c.live && c.status == SessionStatus::Waiting);
         if self.dialog || waiting {
-            self.error = Some("Claude is asking you something. Answer it, then switch.".into());
+            self.error = Some("AI is asking you something. Answer it, then switch.".into());
             cx.notify();
             return;
         }
@@ -877,7 +892,13 @@ impl ChatView {
     /// CHAT-022: Esc for Claude, as in its terminal.
     pub(crate) fn interrupt(&mut self, cx: &mut Context<'_, Self>) {
         let nodus = self.state.read(cx).nodus.clone();
-        nodus.sessions().write(&self.session_id, "\x1b");
+        if self.is_codex(cx) {
+            let session = self.session_id.clone();
+            cx.spawn(async move |_, _| nodus.sessions().kill(&session).await)
+                .detach();
+        } else {
+            nodus.sessions().write(&self.session_id, "\x1b");
+        }
     }
 
     /// CHAT-027: answers to a form, sent like anything typed.
@@ -951,26 +972,12 @@ impl ChatView {
         px(v * self.scale)
     }
 
-    /// XCARD-034: whether a wheel event pushing `dy` (+ toward the top)
-    /// scrolls the messages: `None` when the pointer isn't over them (the
-    /// composer, the terminal, the `/` menu), `Some(false)` when they can't
-    /// go that way, being at the top or the bottom or too short to scroll.
-    pub fn wheel_scrolls(&self, dy: gpui::Pixels, window: &Window) -> Option<bool> {
+    /// Inside a scrollable transcript, vertical input stays with the messages even at either end.
+    pub fn messages_scrollable(&self, window: &Window) -> Option<bool> {
         if !self.messages_hitbox.get()?.should_handle_scroll(window) {
             return None;
         }
-        if self.rows.is_empty() || self.list.max_offset_for_scrollbar().y <= px(0.) {
-            return Some(false);
-        }
-        Some(if dy > px(0.) {
-            let top = self.list.logical_scroll_top();
-            top.item_ix > 0 || top.offset_in_item > px(0.5)
-        } else if dy < px(0.) {
-            // Scrolled back to the bottom, the list follows its tail again.
-            !self.list.is_following_tail()
-        } else {
-            true
-        })
+        Some(!self.rows.is_empty() && self.list.max_offset_for_scrollbar().y > px(0.))
     }
 }
 
@@ -1038,13 +1045,13 @@ impl ChatView {
         let t = theme::tokens(cx);
         if self.rows.is_empty() {
             let live = self.card(cx).is_some_and(|c| c.live);
+            let codex = self.is_codex(cx);
             let (title, line) = if !self.loaded {
                 ("", "")
+            } else if live && codex {
+                ("Ask AI anything", "Send a message to start this conversation.")
             } else if live {
-                (
-                    "Ask Claude anything",
-                    "Charts, questions and pages Claude makes show up here.",
-                )
+                ("Ask AI anything", "Charts, questions and pages AI makes show up here.")
             } else {
                 ("No messages yet", "Send a message to start this session.")
             };
@@ -1056,7 +1063,7 @@ impl ChatView {
                 .items_center()
                 .justify_center()
                 .gap(self.px(4.))
-                .when(self.loaded, |d| {
+                .when(self.loaded && !codex, |d| {
                     d.child(super::look::avatar(40. * self.scale, &t).mb(self.px(10.)))
                 })
                 .child(
@@ -1160,7 +1167,7 @@ impl ChatView {
     fn render_dock(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let t = theme::tokens(cx);
         let waiting = self.dialog || self.card(cx).is_some_and(|c| c.status == SessionStatus::Waiting);
-        let label = if waiting { "Claude needs you here" } else { "Terminal" };
+        let label = if waiting { "AI needs you here" } else { "Terminal" };
         let me = cx.entity().downgrade();
         let header = div()
             .flex()
@@ -1338,6 +1345,7 @@ mod tests {
             at: 0.,
             name: "Bash".into(),
             detail: String::new(),
+            error: None,
             failed: false,
             done: true,
             changes: None,

@@ -149,6 +149,7 @@ impl Fixture {
         [(AUTH, "Fix login"), (DOCS, "Write the README"), (AGENT, "Tidy up")]
             .iter()
             .map(|(id, title)| SearchTarget {
+                transcript: None,
                 session_id: (*id).into(),
                 title: (*title).into(),
                 folder: None,
@@ -241,6 +242,7 @@ async fn returns_title_only_matches_without_snippets() {
     let f = Fixture::new();
     assert_eq!(f.search("tidy").await[0].session_id, AGENT);
     let lone = SearchTarget {
+        transcript: None,
         session_id: "00000000-0000-4000-8000-00000000000f".into(),
         title: "Tidy notes".into(),
         folder: None,
@@ -304,6 +306,7 @@ async fn searches_a_cards_own_worktree() {
         ],
     );
     let target = |folder: Option<String>| SearchTarget {
+        transcript: None,
         session_id: card.into(),
         title: "Rotate".into(),
         folder,

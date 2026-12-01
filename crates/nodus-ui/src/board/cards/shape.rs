@@ -381,11 +381,10 @@ fn editor(
                 env2.actions.focus_board(window, cx);
             }
         })
-        // Keys, presses and the wheel stay in the field (NOTEUI-016's way).
+        // The field owns its keys and presses. Its text scrolls when it overflows.
         .on_key_down(|_, window, _| window.prevent_default())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .absolute()

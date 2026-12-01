@@ -242,6 +242,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                 .py(px(16.))
                 .px(px(22.))
                 .overflow_y_scroll()
+                .child(crate::provider_picker::defaults(&canvas.state, cx))
                 .child(
                     div()
                         .relative()

@@ -517,7 +517,7 @@ async fn a_session_moves_off_an_account_at_its_limit_waits_and_comes_back() {
 
     // SRV-101: with no account, nothing starts.
     let err = app.start(&project.id).await.unwrap_err();
-    assert_eq!(err, "No Claude accounts yet. Add one in Settings → Servers.");
+    assert_eq!(err, "No AI accounts yet. Add one in Settings → Servers.");
 
     // SRV-100: each token is tried, as nodus-run would, and kept 0600.
     let alpha = app.add("Alpha", ALPHA).await;
@@ -611,12 +611,12 @@ async fn a_session_moves_off_an_account_at_its_limit_waits_and_comes_back() {
         })
         .await;
     assert!(
-        note.starts_with("Waiting for a Claude account until ") && note.ends_with(" UTC"),
+        note.starts_with("Waiting for an AI account until ") && note.ends_with(" UTC"),
         "{note}"
     );
     let err = app.start(&project.id).await.unwrap_err();
     assert!(
-        err.starts_with("Every Claude account is at its limit until ") && err.ends_with(" UTC."),
+        err.starts_with("Every AI account is at its limit until ") && err.ends_with(" UTC."),
         "{err}"
     );
 
@@ -707,7 +707,7 @@ async fn the_sessions_waiting_for_an_account_outlive_a_restart() {
     app.type_line(&id, "limit").await;
     app.until("the card waits", async |app| {
         let note = app.card(&project.id, &id).await.account_note().unwrap_or_default();
-        note.starts_with("Waiting for a Claude account").then_some(())
+        note.starts_with("Waiting for an AI account").then_some(())
     })
     .await;
     let kept = std::fs::read_to_string(world.data().join("claude-waiting.json")).unwrap();
@@ -815,7 +815,7 @@ async fn only_a_session_itself_can_report_its_usage_or_failures() {
         app.until("the notice", async |app| {
             app.notices
                 .iter()
-                .any(|n| n.kind == "account-failed" && n.message == "Alpha's Claude account stopped working.")
+                .any(|n| n.kind == "account-failed" && n.message == "Alpha's AI account stopped working.")
                 .then_some(())
         })
         .await;
@@ -826,7 +826,7 @@ async fn only_a_session_itself_can_report_its_usage_or_failures() {
     assert_eq!(line["details"]["error"], "authentication_failed");
     // Nothing else can start on it.
     let err = app.start(&project.id).await.unwrap_err();
-    assert!(err.starts_with("Every Claude account has stopped working"), "{err}");
+    assert!(err.starts_with("Every AI account has stopped working"), "{err}");
     app.sent_no_token(&[ALPHA]);
 }
 
@@ -851,7 +851,7 @@ async fn tokens_are_tried_kept_renamed_and_removed_and_background_claude_uses_th
         })
         .await
         .unwrap_err();
-    assert_eq!(err, "Claude turned that token down: Invalid bearer token");
+    assert_eq!(err, "The provider rejected that token: Invalid bearer token");
     assert!(app.accounts().await.is_empty());
     let err = app
         .call(Request::AccountsAdd {
@@ -882,6 +882,7 @@ async fn tokens_are_tried_kept_renamed_and_removed_and_background_claude_uses_th
     let before = world.background_envs().len();
     let draft: Value = app
         .ok(Request::ActionsDraft {
+            ai: None,
             project_id: project.id.clone(),
             description: "Run the tests".into(),
             global: false,

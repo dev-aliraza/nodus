@@ -9,8 +9,8 @@ use nodus_board::compose::{ContextItem, with_context};
 use nodus_board::geometry::Point;
 use nodus_board::ink_draw::{fallback_width, stroke_box};
 use nodus_domain::{
-    BoardNote, BubbleRoute, CreateSessionOptions, FolderColor, Rect, SessionEffort, SessionModel, SessionStatus,
-    ShapeKind, js,
+    BoardNote, BubbleRoute, CreateSessionOptions, FolderColor, Rect, SessionEffort, SessionKind, SessionModel,
+    SessionStatus, ShapeKind, js,
 };
 
 use super::canvas::BoardCanvas;
@@ -49,6 +49,15 @@ pub struct MergeStart {
     pub name: String,
     pub initial_prompt: String,
     pub parents: Vec<String>,
+}
+
+/// An unmarked source is a legacy Claude card. Mixed sources use the
+/// configured default provider for their new session.
+fn handoff_kind(mut kinds: impl Iterator<Item = Option<SessionKind>>) -> Option<SessionKind> {
+    let first = kinds.next()?.unwrap_or(SessionKind::Claude);
+    kinds
+        .all(|kind| kind.unwrap_or(SessionKind::Claude) == first)
+        .then_some(first)
 }
 
 /// The selection bar's counts (spec 09 § Selection bar wiring, spec 17):
@@ -228,7 +237,7 @@ impl BoardCanvas {
             // MODEL-022: on the model and effort the bar's chip names.
             Submission::Session { text } => {
                 let choice = self.bar_model_choice(cx);
-                self.start_bar_session(&text, None, choice.model, choice.effort, cx)
+                self.start_bar_session(text, None, choice.model, choice.effort, cx)
             }
             // BAR-042: shapes, pictures and ink selected with it go along.
             Submission::Into { session_id, text } => {
@@ -243,7 +252,8 @@ impl BoardCanvas {
             Submission::Note { text, color } => {
                 // BOARD-137.
                 let spot = self.free_note_spot(self.viewport_centre(NOTE_SIZE));
-                self.put_note(text, color, spot, true, cx);
+                self.put_note(text, color, spot, None, cx);
+                self.ensure_visible(spot, NOTE_SIZE, cx);
                 Task::ready(true)
             }
         }
@@ -261,10 +271,10 @@ impl BoardCanvas {
         cx: &mut Context<'_, Self>,
     ) -> Task<bool> {
         match route {
-            Some(BubbleRoute::Session(model)) => self.start_bar_session(&text, Some(at), Some(model), None, cx),
-            None => self.start_bar_session(&text, Some(at), None, None, cx),
+            Some(BubbleRoute::Session(model)) => self.start_bar_session(text, Some(at), Some(model), None, cx),
+            None => self.start_bar_session(text, Some(at), None, None, cx),
             Some(BubbleRoute::Note) => {
-                self.put_note(text, FolderColor::Yellow, at, false, cx);
+                self.put_note(text, FolderColor::Yellow, at, None, cx);
                 Task::ready(true)
             }
             Some(BubbleRoute::View) => {
@@ -291,8 +301,15 @@ impl BoardCanvas {
         })
     }
 
-    /// A sticky note of the text at `spot`, brought into view when `follow`.
-    fn put_note(&mut self, text: String, color: FolderColor, spot: Point, follow: bool, cx: &mut Context<'_, Self>) {
+    /// Places a sticky note on the board or attaches it to a session.
+    fn put_note(
+        &mut self,
+        text: String,
+        color: FolderColor,
+        spot: Point,
+        session_id: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
         let note = BoardNote {
             id: uuid::Uuid::new_v4().to_string(),
             text,
@@ -301,7 +318,7 @@ impl BoardCanvas {
             y: js::round(spot.y),
             w: None,
             h: None,
-            session_id: None,
+            session_id,
             from: None,
             from_project: None,
             from_title: None,
@@ -309,19 +326,14 @@ impl BoardCanvas {
             extra: serde_json::Map::new(),
         };
         self.state.update(cx, |s, cx| s.save_note(note, cx));
-        if follow {
-            self.ensure_visible(spot, NOTE_SIZE, cx);
-        }
     }
 
-    /// `startBarSession` (BOARD-133, BOARD-134): a Claude session on the
+    /// `startBarSession` (BOARD-133, BOARD-134): a session on the
     /// prompt, expanded and in auto mode, below the selected sessions or in
-    /// view; the prompt rides on it as a note, or stays as one if it can't
-    /// start. With `at` (the bubble's spot), its top left is there and the
-    /// board stays where it is; `model` and `effort` are those it runs on.
+    /// view. A bubble also leaves a note at the spot where it was submitted.
     fn start_bar_session(
         &mut self,
-        text: &str,
+        text: String,
         at: Option<Point>,
         model: Option<SessionModel>,
         effort: Option<SessionEffort>,
@@ -330,7 +342,6 @@ impl BoardCanvas {
         let (sources, mut context) = self.bar_context();
         let had_context = !context.is_empty();
         context.extend(at.and_then(|at| self.bubble_spot(at)));
-        let follow = at.is_none();
         let spot = at.unwrap_or_else(|| {
             let dock = self.dock();
             let preferred = if sources.is_empty() {
@@ -346,32 +357,30 @@ impl BoardCanvas {
             x: js::round(spot.x),
             y: js::round(spot.y),
         };
-        let note = BoardNote {
-            id: uuid::Uuid::new_v4().to_string(),
-            text: text.to_owned(),
-            color: FolderColor::Yellow,
-            x: pos.x,
-            y: pos.y,
-            w: None,
-            h: None,
-            session_id: None,
-            from: None,
-            from_project: None,
-            from_title: None,
-            created_at: crate::parity::now_ms(cx),
-            extra: serde_json::Map::new(),
-        };
+        let settings = self.state.read(cx).settings.as_ref();
+        let (model, effort) =
+            if let Some(settings) = settings.filter(|s| s.session_provider() == nodus_domain::SessionProvider::Codex) {
+                let choice = nodus_domain::CodexChoice::of_settings(settings);
+                (choice.model, choice.effort)
+            } else {
+                (
+                    model.map(|m| m.as_str().to_owned()),
+                    effort.map(|e| e.as_str().to_owned()),
+                )
+            };
         let opts = CreateSessionOptions {
             x: pos.x,
             y: pos.y,
-            initial_prompt: Some(with_context(&context, text)),
+            kind: settings.map(|s| s.session_provider().kind()),
+            permission: settings.map(|s| s.permission_for(s.session_provider())),
+            initial_prompt: Some(with_context(&context, &text)),
             parents: (!sources.is_empty()).then(|| sources.iter().map(|c| c.node.session_id.clone()).collect()),
             // Its prompt opens with the context, so it's named for what was asked.
             name: (!context.is_empty()).then(|| truncate(text.split('\n').next().unwrap_or_default(), 64)),
             expanded: Some(true),
             auto_mode: Some(true),
-            model: model.map(|m| m.as_str().to_owned()),
-            effort: effort.map(|e| e.as_str().to_owned()),
+            model,
+            effort,
             ..CreateSessionOptions::default()
         };
         let nodus = self.state.read(cx).nodus.clone();
@@ -380,41 +389,38 @@ impl BoardCanvas {
         cx.spawn(async move |this, cx| {
             let created =
                 crate::board::on_core(&rt, async move { nodus.sessions().create(&project_id, &opts).await }).await;
-            let _ = this.update(cx, |c, cx| match created {
+            this.update(cx, |c, cx| match created {
                 Ok(card) => {
                     let id = card.node.session_id.clone();
-                    c.state.update(cx, |s, cx| {
-                        s.upsert_card(card, cx);
-                        s.save_note(
-                            BoardNote {
-                                session_id: Some(id.clone()),
-                                ..note
-                            },
-                            cx,
-                        );
-                    });
+                    c.state.update(cx, |s, cx| s.upsert_card(card, cx));
                     if had_context {
                         c.clear_selection(cx);
                     }
-                    if follow {
+                    if at.is_some() {
+                        c.put_note(text, FolderColor::Yellow, pos, Some(id), cx);
+                    } else {
                         c.ensure_visible(pos, NEW_CARD_SIZE, cx);
                     }
+                    true
                 }
                 Err(err) => {
-                    c.state.update(cx, |s, cx| s.save_note(note, cx));
-                    if follow {
-                        c.ensure_visible(pos, NOTE_SIZE, cx);
+                    if at.is_some() {
+                        c.put_note(text, FolderColor::Yellow, pos, None, cx);
+                        c.show_toast(
+                            format!(
+                                "Couldn't start a session, so your prompt is on a note: {}",
+                                message(&err)
+                            ),
+                            cx,
+                        );
+                        true
+                    } else {
+                        c.show_toast(format!("Couldn't start a session: {}", message(&err)), cx);
+                        false
                     }
-                    c.show_toast(
-                        format!(
-                            "Couldn't start a session, so your prompt is on a note: {}",
-                            message(&err)
-                        ),
-                        cx,
-                    );
                 }
-            });
-            true
+            })
+            .unwrap_or(false)
         })
     }
 
@@ -509,6 +515,13 @@ impl BoardCanvas {
             return;
         }
         self.merge_focus = focus.map(js::trim).filter(|f| !f.is_empty()).map(str::to_owned);
+        self.merge_choice = None;
+        if sources.iter().any(|source| {
+            self.card(&source.session_id)
+                .is_some_and(|c| c.node.kind == Some(SessionKind::Codex))
+        }) {
+            self.state.update(cx, |s, cx| s.load_codex_models(cx));
+        }
         self.merge = Some(sources);
         cx.notify();
     }
@@ -516,8 +529,26 @@ impl BoardCanvas {
     /// The merge dialog closed without starting anything.
     pub fn close_merge(&mut self, cx: &mut Context<'_, Self>) {
         self.merge = None;
+        self.merge_choice = None;
         self.merge_focus = None;
         cx.notify();
+    }
+
+    pub(crate) fn handoff_choice(&self, parents: &[String], cx: &gpui::App) -> nodus_domain::SessionChoice {
+        if let Some(choice) = &self.merge_choice {
+            return choice.clone();
+        }
+        let kind = handoff_kind(
+            self.merge
+                .iter()
+                .flatten()
+                .filter(|source| parents.is_empty() || parents.contains(&source.session_id))
+                .filter_map(|source| self.card(&source.session_id))
+                .map(|card| card.node.kind),
+        );
+        let settings = self.state.read(cx).settings.clone().unwrap_or_default();
+        kind.and_then(|kind| nodus_domain::SessionProvider::for_kind(Some(kind)))
+            .map_or_else(|| settings.session_choice(), |provider| settings.choice_for(provider))
     }
 
     /// `onMergeStart` (BOARD-108): the new session goes below its sources
@@ -548,13 +579,14 @@ impl BoardCanvas {
             x: js::round(spot.x),
             y: js::round(spot.y),
         };
+        let choice = self.handoff_choice(&start.parents, cx);
         let opts = CreateSessionOptions {
             x: pos.x,
             y: pos.y,
             name: Some(start.name),
             initial_prompt: Some(start.initial_prompt),
             parents: Some(start.parents),
-            ..CreateSessionOptions::default()
+            ..choice.options()
         };
         let nodus = self.state.read(cx).nodus.clone();
         let rt = crate::board::core_rt(cx);
@@ -611,5 +643,21 @@ impl BoardCanvas {
     pub fn close_view_dialog(&mut self, cx: &mut Context<'_, Self>) {
         self.view_dialog = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::{
+        SessionKind::{Claude, Codex},
+        handoff_kind,
+    };
+
+    #[test]
+    fn inherits_a_shared_provider_and_uses_the_default_for_mixed_sources() {
+        assert_eq!(handoff_kind([Some(Codex), Some(Codex)].into_iter()), Some(Codex));
+        assert_eq!(handoff_kind([None, Some(Claude)].into_iter()), Some(Claude));
+        assert_eq!(handoff_kind([Some(Codex), None].into_iter()), None);
+        assert_eq!(handoff_kind([].into_iter()), None);
     }
 }

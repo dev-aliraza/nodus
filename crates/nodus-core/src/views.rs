@@ -24,6 +24,9 @@ impl ViewsApi<'_> {
     /// described, and starts its brain on building it, once the login
     /// shell's environment is in. `Unknown project <id>`.
     pub async fn create(&self, project_id: &str, opts: &CreateViewOptions) -> CommandResult<BoardView> {
+        let mut opts = opts.clone();
+        opts.ai
+            .get_or_insert_with(|| self.nodus.inner.store.read(|s| s.settings.session_choice()));
         if let Some(route) = self.nodus.route_project(project_id) {
             let view: BoardView = route
                 .call(Request::ViewsCreate {
@@ -42,7 +45,7 @@ impl ViewsApi<'_> {
                     .nodus
                     .inner
                     .views
-                    .create(project_id, opts)
+                    .create(project_id, &opts)
                     .await
                     .on("views:create")?;
                 if let Some(by) = self.by {

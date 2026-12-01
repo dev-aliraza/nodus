@@ -126,8 +126,8 @@ pub(crate) async fn answer(nodus: Nodus, member: Option<String>, request: Reques
             board_changed(&nodus, &project_id);
             DONE
         }
-        Request::BoardSeeTile { project_id, id } => {
-            nodus.board().see_tile(&project_id, &id).await;
+        Request::BoardSeeTile { project_id, id, run } => {
+            nodus.board().see_tile_run(&project_id, &id, run).await;
             DONE
         }
         Request::BoardSaveLinks { project_id, links } => {
@@ -332,7 +332,19 @@ pub(crate) async fn answer(nodus: Nodus, member: Option<String>, request: Reques
             project_id,
             description,
             global,
-        } => done(channel, nodus.actions().draft(&project_id, &description, global).await),
+            ai,
+        } => done(
+            channel,
+            match ai {
+                Some(choice) => {
+                    nodus
+                        .actions()
+                        .draft_with_choice(&project_id, &description, global, &choice)
+                        .await
+                }
+                None => nodus.actions().draft(&project_id, &description, global).await,
+            },
+        ),
 
         Request::Watch { .. } | Request::SessionClose { .. } => DONE,
 

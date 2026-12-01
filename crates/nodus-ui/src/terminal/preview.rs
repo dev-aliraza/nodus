@@ -38,6 +38,7 @@ pub struct TranscriptPreview {
     state: Entity<AppState>,
     pub session_id: String,
     project_id: String,
+    automation_name: Option<String>,
     find: Option<PreviewFind>,
     terms: Vec<String>,
     load: Load,
@@ -64,6 +65,19 @@ impl TranscriptPreview {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let find = actions::preview_find(cx);
+        let automation_name = state.read(cx).board.as_ref().and_then(|board| {
+            let tile = board
+                .tiles
+                .iter()
+                .find(|t| t.runs().any(|r| r.session_id == session_id))?;
+            board
+                .project
+                .actions
+                .iter()
+                .flatten()
+                .find(|a| a.id == tile.id)
+                .map(|a| a.name.clone())
+        });
         let terms = find
             .as_ref()
             .map(|f| nodus_transcripts::search::query_terms(&f.query))
@@ -73,6 +87,7 @@ impl TranscriptPreview {
             state,
             session_id,
             project_id,
+            automation_name,
             find,
             terms,
             load: Load::Loading,
@@ -125,6 +140,13 @@ impl TranscriptPreview {
                 };
                 // TRANS-011: the found message starts expanded.
                 if let Some(i) = this.found {
+                    this.expanded.insert(i);
+                } else if this.automation_name.is_some()
+                    && let Load::Ready(messages) = &this.load
+                    && let Some(i) = messages
+                        .iter()
+                        .rposition(|m| m.role == nodus_domain::MessageRole::Assistant)
+                {
                     this.expanded.insert(i);
                 }
                 cx.notify();
@@ -222,7 +244,11 @@ impl TranscriptPreview {
                             .text_size(TEXT_LG)
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
-                            .child(card_title(card.as_ref())),
+                            .child(
+                                self.automation_name
+                                    .clone()
+                                    .unwrap_or_else(|| card_title(card.as_ref())),
+                            ),
                     )
                     .child(
                         div()

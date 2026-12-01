@@ -45,6 +45,7 @@ const STALE_AFTER: Duration = Duration::from_millis(400);
 /// A live page that changed gets a new snapshot at most this often, ready
 /// for whatever covers it next.
 const READY_EVERY: Duration = Duration::from_millis(1000);
+const HAS_SNAPSHOTS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 /// A snapshot WebKit couldn't take (a page not drawn yet) is tried again
 /// after this, twice as long after each failure in a row, up to 16 times.
 const RETRY: Duration = Duration::from_millis(120);
@@ -108,7 +109,7 @@ pub fn placed(
         // While the zoom moves, the page waits behind its snapshot; it lays
         // out once, at the zoom the board settles on.
         if !zoom_moving || fr.live {
-            fr.web.place(g.document, g.clip, g.zoom, g.rounding, window.ui_zoom());
+            fr.web.place(g.document, g.clip, g.zoom, g.rounding, window);
         }
         // A live page that moved on screen (the board panned under it) moves
         // with this frame: presented on GPUI's own clock, the frame lands a
@@ -122,7 +123,10 @@ pub fn placed(
         } else {
             cover(&hitbox, visible, window)
         };
-        fr.occluded = cover.whole;
+        // A clipped X11 child would extend into the project rail or title bar.
+        let clipped = visible.size.width + px(0.5) < g.document.size.width
+            || visible.size.height + px(0.5) < g.document.size.height;
+        fr.occluded = cover.whole || (cfg!(target_os = "linux") && clipped && !fr.web.offscreen());
         if fr.holes != cover.holes {
             // Cut in the frame that first draws what's over the page.
             fr.web.set_holes(&cover.holes, window.ui_zoom());
@@ -131,7 +135,8 @@ pub fn placed(
         }
         fr.probe = Some(hitbox);
         fr.want = parity || g.forced || g.reveal || fr.occluded || fr.tooltip || zoom_moving;
-        if g.reveal && fr.live && fr.snapshot.is_none() {
+        // The X11 child must stay mapped until WebKitGTK takes its first picture.
+        if g.reveal && fr.live && fr.snapshot.is_none() && !cfg!(target_os = "linux") {
             // MOTION-033: a first page stays hidden until it's pictured.
             go_snapshot(fr);
             swapped = true;
@@ -192,7 +197,6 @@ fn after_frame(window: &mut Window, cx: &mut App) {
     let rc = frames(cx);
     let now = Instant::now();
     let parity = crate::parity::frozen(cx);
-    let ui = window.ui_zoom();
     let mut refresh = false;
     let mut settle = false;
     let mut shoot: Vec<u64> = Vec::new();
@@ -204,7 +208,7 @@ fn after_frame(window: &mut Window, cx: &mut App) {
             let Some(g) = fr.geometry else { continue };
             if !fr.drawn {
                 // Culled or not drawn: off screen, but the page keeps running.
-                fr.web.place(g.document, Bounds::default(), g.zoom, g.rounding, ui);
+                fr.web.place(g.document, Bounds::default(), g.zoom, g.rounding, window);
                 if fr.ink.take().is_some() {
                     fr.web.set_ink(None);
                 }
@@ -216,7 +220,7 @@ fn after_frame(window: &mut Window, cx: &mut App) {
             // the frame something first covers it (a frame that draws: a
             // page that changes redraws the board).
             let needed = fr.want && fr.dirty;
-            let ready = cfg!(target_os = "macos")
+            let ready = HAS_SNAPSHOTS
                 && !fr.want
                 && fr.live
                 && !fr.web.offscreen()
@@ -239,7 +243,7 @@ fn after_frame(window: &mut Window, cx: &mut App) {
                 }
             }
             if !fr.want && !fr.live {
-                fr.web.place(g.document, g.clip, g.zoom, g.rounding, ui);
+                fr.web.place(g.document, g.clip, g.zoom, g.rounding, window);
                 // The page waits behind its snapshot until it shows the zoom
                 // it was just given (`page_scaled` draws again then): the
                 // webview would show the old one for a frame or two, and the
@@ -315,7 +319,7 @@ fn take_snapshot(id: u64, window: &mut Window, cx: &mut App) {
                 let now = Instant::now();
                 fr.snapshot_at = Some(now);
                 let Some(image) = image else {
-                    if cfg!(target_os = "macos") {
+                    if HAS_SNAPSHOTS {
                         // Not drawn yet, or WebKit couldn't: try again shortly.
                         fr.dirty = true;
                         fr.retry_at = Some(now + RETRY * 2u32.pow(fr.failed.min(4)));
@@ -430,7 +434,7 @@ pub fn uncovered(area: Bounds<Pixels>, holes: impl IntoIterator<Item = Bounds<Pi
 /// Whether every page that should be behind a picture has one that's
 /// current (the test driver waits for it before a shot).
 pub fn pictures_ready(cx: &App) -> bool {
-    let Some(rc) = super::frames::existing(cx).filter(|_| cfg!(target_os = "macos")) else {
+    let Some(rc) = super::frames::existing(cx).filter(|_| HAS_SNAPSHOTS) else {
         return true;
     };
     let f = rc.borrow();

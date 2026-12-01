@@ -24,6 +24,7 @@ pub const NAME_MAX: usize = 40;
 pub struct ActionDialogView {
     pub(super) state: Entity<AppState>,
     pub(super) project_id: String,
+    pub(super) choice: nodus_domain::SessionChoice,
     pub(super) model: ActionDialog,
     pub(super) on_close: OnClose,
     pub(super) description: Entity<TextareaState>,
@@ -60,6 +61,13 @@ impl ActionDialogView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let choice = action
+            .as_ref()
+            .and_then(|a| a.ai.clone())
+            .unwrap_or_else(|| crate::provider_picker::current(&state, cx));
+        if choice.provider == nodus_domain::SessionProvider::Codex {
+            state.update(cx, |s, cx| s.load_codex_models(cx));
+        }
         let model = if automation {
             ActionDialog::automation(action)
         } else {
@@ -172,6 +180,7 @@ impl ActionDialogView {
             state,
             project_id,
             model,
+            choice,
             on_close,
             description,
             name,
@@ -296,12 +305,13 @@ impl ActionDialogView {
         let now = crate::parity::now_ms(cx);
         match self.model.submit(&new_id, now) {
             Submit::Draft(request) => {
+                let choice = self.choice.clone();
                 let nodus = self.state.read(cx).nodus.clone();
                 let project = self.project_id.clone();
                 cx.spawn_in(window, async move |this, cx| {
                     let drafted = nodus
                         .actions()
-                        .draft(&project, &request.description, request.global)
+                        .draft_with_choice(&project, &request.description, request.global, &choice)
                         .await
                         .map_err(|e| e.ipc_message());
                     let _ = this.update_in(cx, |v, window, cx| v.drafted(request.id, drafted, window, cx));
@@ -309,6 +319,7 @@ impl ActionDialogView {
                 .detach();
             }
             Submit::Save(mut raw) => {
+                raw["ai"] = serde_json::json!(&self.choice);
                 let nodus = self.state.read(cx).nodus.clone();
                 let project = self.project_id.clone();
                 // SCHED-048: a new automation's tile where it was asked for.

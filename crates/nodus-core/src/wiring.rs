@@ -169,6 +169,15 @@ impl Launcher for CoreLauncher {
                 opts.resume = true;
                 return core.spawn_session(opts).await;
             }
+            if start.node.kind == Some(nodus_domain::SessionKind::Codex) {
+                let mut node = start.node;
+                core.codex_worktree(&start.project, &mut node).await?;
+                let result = core.spawn_session(opts).await;
+                if result.is_err() {
+                    core.retire_claude_worktree(&start.project, &node).await;
+                }
+                return result;
+            }
             // SRV-122, SRV-123: on a server project from GitHub, the card's
             // own worktree first. Its process waits for the worktree's setup
             // on a task of its own, so the card is on the board meanwhile.
@@ -208,10 +217,19 @@ impl Launcher for CoreLauncher {
         })
     }
 
-    fn type_prompt(&self, session_id: &str, text: &str) {
-        if let Some(core) = self.0.upgrade() {
-            core.host.send_prompt(session_id, text);
+    fn type_prompt(&self, node: &nodus_domain::BoardNode, text: &str) -> Result<(), String> {
+        let core = self.0.upgrade().ok_or_else(gone)?;
+        if node.kind == Some(nodus_domain::SessionKind::Codex) {
+            let dir = core
+                .board
+                .codex_directory(&node.session_id)
+                .ok_or("Invalid Codex card id")?;
+            let id = nodus_store::codex_input::save(&dir, text).map_err(|e| e.to_string())?;
+            core.host.write(&node.session_id, &format!("/nodus-input {id}\r"));
+        } else {
+            core.host.send_prompt(&node.session_id, text);
         }
+        Ok(())
     }
 }
 

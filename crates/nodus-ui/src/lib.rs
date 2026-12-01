@@ -14,6 +14,8 @@ pub mod automation;
 pub mod board;
 pub mod capture;
 pub mod chat;
+mod codex_menu;
+mod provider_picker;
 pub mod components;
 pub mod feedback;
 pub mod format;

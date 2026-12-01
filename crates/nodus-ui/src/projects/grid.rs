@@ -883,7 +883,7 @@ impl ProjectsView {
                                 // SRV-161: only this grid's link goes.
                                 "It leaves your grid. The project, its board and its sessions stay on its server, and Show Server Projects… brings it back."
                             } else {
-                                "The project and its board layout are removed from Nodus. The repository and its Claude session transcripts stay on disk, untouched."
+                                "The project and its board layout are removed from Nodus. The repository and its AI session transcripts stay on disk, untouched."
                             }))
                             .when(!server, |d| d.child(
                                 // UI-008: the path is selectable.
@@ -1632,7 +1632,7 @@ fn empty_state(state: &Entity<AppState>, window: &mut Window, t: Tokens) -> AnyE
                 .max_w(px(360.))
                 .mb(px(14.))
                 .text_color(t.text_secondary)
-                .child("Link a local repository to organize its Claude sessions on a board."),
+                .child("Link a local repository to organize its AI sessions on a board."),
         )
         .child(
             button("choose-folder")

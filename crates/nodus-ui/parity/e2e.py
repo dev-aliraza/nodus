@@ -227,7 +227,7 @@ def run(a):
 
     print("2. A Claude card and a terminal card (File › New Session, New Terminal)")
     before = a.cards()
-    a.steps([{"cmd": "menu", "command": "new-session"}, W(1500)])
+    a.steps([{"cmd": "menu", "command": "new-session"}, W(300), K("enter"), W(1500)])
     claude = a.route().get("terminal")
     a.expect("New Session opens the new session's window", claude is not None, a.route())
     a.steps([{"cmd": "menu", "command": "close"}, W(600), {"cmd": "menu", "command": "new-terminal"}, W(1500)])
@@ -263,8 +263,6 @@ def run(a):
     a.until("…and Collapse again", lambda: not (a.card(claude) or {}).get("expanded"))
 
     print("6. Archive (⌫ on the selected card) and restore (the archived card's menu), on storefront")
-    # A session nothing was said in is dropped, not archived (SESS-091): the
-    # stand-in writes no transcript, so this uses a seeded session that has one.
     a.current = "storefront"
     cart = sid("sf-cart")
     a.steps([{"cmd": "open", "project": "storefront"}, W(1200), AWAY])
@@ -361,7 +359,13 @@ def run(a):
     print("13. Settings: theme, the voice key field, the update rows")
     # Appearance is the first section; the others are picked from the sidebar
     # (Capture & Voice at 314, Updates at 378) or opened by their menu commands.
-    a.steps([{"cmd": "menu", "command": "settings"}, W(600), M("click", 957, 335), W(600)])
+    if sys.platform == "linux":
+        # A real press spans frames. The submenu must stay open until release.
+        a.steps([M("click", 22, 26), M("move", 65, 65),
+                 M("down", 338, 230), W(150), M("up", 338, 230)])
+    else:
+        a.drive({"cmd": "menu", "command": "settings"})
+    a.steps([W(600), M("click", 957, 335), W(600)])
     a.until("Dark is chosen (saved)", lambda: a.state()["settings"].get("theme") == "dark")
     a.drive({"cmd": "screenshot", "path": a.path("e2e-settings-dark.png")})
     a.steps([M("click", 814, 335), W(600)])

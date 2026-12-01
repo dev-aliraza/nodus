@@ -93,10 +93,10 @@ impl ServerManager {
         let now = crate::parity::now_ms(cx);
         let mut rows: Vec<AnyElement> = Vec::new();
         match &self.accounts {
-            Load::Loading => rows.push(waiting_row("Loading Claude accounts…", t)),
+            Load::Loading => rows.push(waiting_row("Loading AI accounts…", t)),
             Load::Failed(error) => rows.push(failed_row(error, t)),
             Load::Loaded(accounts) if accounts.is_empty() && !self.adding_account => rows.push(waiting_row(
-                "No Claude accounts yet, so sessions on this server can’t start.",
+                "No AI accounts yet, so sessions on this server can’t start.",
                 t,
             )),
             Load::Loaded(accounts) => {
@@ -111,7 +111,7 @@ impl ServerManager {
             let this = cx.entity();
             plain_row(
                 row_text(
-                    "Add a Claude account".into(),
+                    "Add an AI account".into(),
                     Some("Sessions take the least used account, and move to another when one hits its limit.".into()),
                     t,
                 ),
@@ -132,7 +132,7 @@ impl ServerManager {
             )
             .into_any_element()
         });
-        let mut d = group(Some("Claude accounts"), rows, false, t);
+        let mut d = group(Some("AI accounts"), rows, false, t);
         if let Some(error) = &self.account_error {
             d = d.child(note_line(error.clone(), true, t));
         }
@@ -157,7 +157,7 @@ impl ServerManager {
                 n => format!(" Its {n} sessions move to other accounts."),
             };
             let question = format!(
-                "Remove {}?{sessions} Nodus forgets the token, but it works until it expires or its owner revokes it in their Claude account.",
+                "Remove {}?{sessions} Nodus forgets the token, but it works until it expires or its owner revokes it in their AI account.",
                 account.label
             );
             return self.confirm_row(question, "Remove", cx, t);
@@ -312,11 +312,7 @@ impl ServerManager {
             .gap(px(10.))
             .px(px(14.))
             .py(px(12.))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Add a Claude account"),
-            )
+            .child(div().font_weight(gpui::FontWeight::MEDIUM).child("Add an AI account"))
             .child(
                 div()
                     .text_size(TEXT_SM)
@@ -386,9 +382,9 @@ impl ServerManager {
         let ticked = self.with_accounts;
         let who = if you { "you" } else { "they" };
         let text = if count == 1 {
-            format!("Also remove the Claude account {who} added. Its sessions move to another.")
+            format!("Also remove the AI account {who} added. Its sessions move to another.")
         } else {
-            format!("Also remove the {count} Claude accounts {who} added. Their sessions move to others.")
+            format!("Also remove the {count} AI accounts {who} added. Their sessions move to others.")
         };
         div()
             .id("server-member-accounts")

@@ -345,6 +345,8 @@ pub struct BoardTile {
     /// The last run it started, by its schedule or its button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<TileRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<TileRun>,
     pub created_at: f64,
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
@@ -352,7 +354,31 @@ pub struct BoardTile {
 }
 
 impl BoardTile {
-    /// SCHED-030: tiles are all one size.
+    pub fn runs(&self) -> impl Iterator<Item = &TileRun> {
+        self.last.iter().chain(&self.previous).take(5)
+    }
+
+    pub fn runs_mut(&mut self) -> impl Iterator<Item = &mut TileRun> {
+        self.last.iter_mut().chain(&mut self.previous).take(5)
+    }
+
+    pub fn start_run(&mut self, run: TileRun) {
+        if !run.session_id.is_empty()
+            && let Some(existing) = self.runs_mut().find(|r| r.session_id == run.session_id)
+        {
+            existing.due = run.due.or(existing.due);
+            existing.late = run.late.or(existing.late);
+            return;
+        }
+        if self.last.as_ref().is_some_and(|r| r.at > run.at) {
+            let index = self.previous.partition_point(|r| r.at > run.at);
+            self.previous.insert(index, run);
+        } else if let Some(last) = self.last.replace(run) {
+            self.previous.insert(0, last);
+        }
+        self.previous.truncate(4);
+    }
+
     pub const W: f64 = 288.0;
     pub const H: f64 = 136.0;
 
@@ -361,7 +387,7 @@ impl BoardTile {
             x: self.x,
             y: self.y,
             w: Self::W,
-            h: Self::H,
+            h: Self::H + 38.0 * self.previous.len().min(4) as f64,
         }
     }
 }
@@ -688,4 +714,6 @@ pub struct NodePatch {
     /// Its effort, a [`SessionEffort`] level, as `model` is.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::nullable")]
     pub effort: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::nullable")]
+    pub permission: Option<Option<crate::SessionPermission>>,
 }

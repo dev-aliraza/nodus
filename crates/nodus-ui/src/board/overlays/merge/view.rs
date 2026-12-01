@@ -3,7 +3,7 @@
 //! the footer (MERGE-005, MERGE-008, MERGE-011, MERGE-013, MERGE-017).
 
 use gpui::component::Sizable as _;
-use gpui::component::input::{Input, Textarea};
+use gpui::component::input::{Enter, Input, Textarea};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -71,6 +71,13 @@ impl BoardCanvas {
             .flex_col()
             .min_h_0()
             .when(review, |d| d.h(px((vh * 0.86).min(780.).min(vh - 48.))))
+            // A focused text field handles modified Return as an input action.
+            .capture_action(cx.listener(|this, action: &Enter, _, cx| {
+                if action.secondary {
+                    cx.stop_propagation();
+                    this.merge_begin(cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
                 let m = e.keystroke.modifiers;
                 match e.keystroke.key.as_str() {
@@ -99,13 +106,11 @@ impl BoardCanvas {
         let (title, subtitle) = match (d.m.step, &d.m.focus) {
             (Step::Gathering, Some(focus)) => (
                 "Gathering context",
-                format!(
-                    "Each session sums up what it did about “{focus}” in a forked copy. The originals stay untouched."
-                ),
+                format!("Each card’s AI provider summarizes its conversation about “{focus}”."),
             ),
             (Step::Gathering, None) => (
                 "Gathering context",
-                "Each session summarizes itself in a forked copy. The originals stay untouched.".to_owned(),
+                "Each card’s AI provider summarizes its conversation for the new session.".to_owned(),
             ),
             (Step::Review, _) => (
                 "New session from context",
@@ -231,6 +236,20 @@ impl BoardCanvas {
     /// MERGE-008, MERGE-011, MERGE-013.
     fn render_merge_review(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> AnyElement {
         let d = self.overlays.merge.as_ref().expect("open");
+        let choice = self.handoff_choice(&d.m.succeeded(), cx);
+        let board = cx.weak_entity();
+        let picker = crate::provider_picker::controls(
+            &self.state,
+            &choice,
+            Some(std::rc::Rc::new(move |choice, cx| {
+                let _ = board.update(cx, |b, cx| {
+                    b.merge_choice = Some(choice);
+                    cx.notify();
+                });
+            })),
+            None,
+            cx,
+        );
         let chips: Vec<AnyElement> =
             d.m.list()
                 .enumerate()
@@ -360,6 +379,7 @@ impl BoardCanvas {
                         )),
                 ),
             )
+            .child(picker)
             .into_any_element()
     }
 

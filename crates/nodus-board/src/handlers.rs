@@ -11,11 +11,11 @@ use nodus_domain::{
 use nodus_platform::Env;
 use nodus_platform::runner::Runner;
 use nodus_transcripts::{
-    ClaudeCall, NamingKind, NamingSource, SearchTarget, SummarizeTarget, is_agent_id, read_transcript,
+    ClaudeCall, NamingKind, NamingSource, SearchTarget, SummarizeTarget, SummarySource, is_agent_id, read_transcript,
 };
 use serde_json::{Map, Value};
 
-use crate::archive::{drop_node, is_empty, unstick_notes};
+use crate::archive::{archive_node, unstick_notes};
 use crate::board::Board;
 use crate::cards::set;
 use crate::{BoardError, Effects};
@@ -52,34 +52,24 @@ impl Board {
     /// `board:save-nodes`: moves, renames, archives, groups and resizes cards
     /// (SESS-090…099).
     pub fn save_nodes(&self, project_id: &str, patches: &[NodePatch]) -> Result<(), BoardError> {
-        let project = self.project(project_id)?;
+        self.project(project_id)?;
         let now = self.now();
         let mut effects = Effects::default();
         self.store.update(|state| {
             let board = state.board_mut(project_id);
-            let mut dropped = false;
             for patch in patches {
-                // SESS-090
-                let Some(node) = board.nodes.get(&patch.session_id) else {
-                    continue;
-                };
-                // SESS-091: a session nothing was said in is removed rather than
-                // archived; its note falls off where the card was before it moved.
-                // One whose transcript couldn't be read is archived: removing
-                // a server's card takes its worktree with it (SRV-124).
-                if patch.archived == Some(true) && !node.archived {
-                    let folder = node.worktree().map_or_else(|| project.repo_path.clone(), |w| w.path);
-                    let read = self.transcripts.try_session(&folder, &node.session_id);
-                    if let Ok(found) = read
-                        && is_empty(node, found.map(|f| f.meta).as_ref())
-                    {
-                        drop_node(board, &patch.session_id, &mut effects);
-                        dropped = true;
-                        continue;
-                    }
+                if patch.archived == Some(true)
+                    && board
+                        .nodes
+                        .get(&patch.session_id)
+                        .is_some_and(|node| node.kind != Some(SessionKind::Terminal) && !set(node.view_of.as_deref()))
+                {
+                    archive_node(board, &patch.session_id, now, &mut effects);
                 }
                 let sections = &board.sections;
-                let node = board.nodes.get_mut(&patch.session_id).expect("looked up above");
+                let Some(node) = board.nodes.get_mut(&patch.session_id) else {
+                    continue;
+                };
                 // SESS-092
                 if let Some(x) = patch.x.filter(|x| x.is_finite()) {
                     node.x = x;
@@ -92,17 +82,8 @@ impl Board {
                     let title = js::trim(title);
                     node.title = (!title.is_empty()).then(|| title.to_owned());
                 }
-                // SESS-094: terminals have no transcript to keep, so they are removed
-                // instead of archived; a view's brain goes with its view.
-                if let Some(archived) = patch.archived
-                    && node.kind != Some(SessionKind::Terminal)
-                    && !set(node.view_of.as_deref())
-                {
-                    if archived && !node.archived {
-                        effects.stop.push(node.session_id.clone());
-                        node.archived_at = Some(now);
-                    }
-                    node.archived = archived;
+                if patch.archived == Some(false) {
+                    node.archived = false;
                 }
                 // SESS-095
                 match &patch.section_id {
@@ -125,7 +106,7 @@ impl Board {
                 }
                 // MODEL-010: a Claude card's model and effort; a name this
                 // version doesn't know leaves it as it was.
-                if node.kind != Some(SessionKind::Terminal) {
+                if !matches!(node.kind, Some(SessionKind::Codex | SessionKind::Terminal)) {
                     match &patch.model {
                         Some(None) => node.set_model(None),
                         Some(Some(model)) => {
@@ -134,6 +115,9 @@ impl Board {
                             }
                         }
                         None => {}
+                    }
+                    if let Some(p) = patch.permission {
+                        node.set_permission(p);
                     }
                     match &patch.effort {
                         Some(None) => node.set_effort(None),
@@ -151,9 +135,7 @@ impl Board {
                     node.expanded = None;
                 }
             }
-            // SESS-099: the window drops empty cards itself, by what it last read
-            // of their transcripts; one it archived instead goes when it reloads.
-            if dropped {
+            if !effects.stop.is_empty() {
                 effects.events.push(Event::BoardChanged {
                     project_id: project_id.to_owned(),
                 });
@@ -452,11 +434,14 @@ impl Board {
             return Ok(if title.is_empty() { "A view".into() } else { title });
         }
         let project = self.project(project_id)?;
-        let folder = node
-            .as_ref()
-            .and_then(BoardNode::worktree)
-            .map_or_else(|| project.repo_path.clone(), |w| w.path);
-        let meta = self.transcripts.session(&folder, session_id).map(|f| f.meta);
+        let file = node.as_ref().and_then(|n| self.codex_transcript(n)).unwrap_or_else(|| {
+            let folder = node
+                .as_ref()
+                .and_then(BoardNode::worktree)
+                .map_or(project.repo_path, |w| w.path);
+            self.transcripts.transcript_path(&folder, session_id)
+        });
+        let meta = self.transcripts.read_session(session_id, &file).map(|f| f.meta);
         let title = [node.as_ref().and_then(|n| n.title.clone()), meta.map(|m| m.title)]
             .into_iter()
             .flatten()
@@ -487,6 +472,7 @@ impl Board {
             .map(|n| {
                 // SRV-125: a server card's transcripts are in its worktree.
                 let folder = n.worktree().map(|w| w.path);
+                let transcript = self.codex_transcript(n);
                 SearchTarget {
                     session_id: n.session_id.clone(),
                     title: n
@@ -495,10 +481,16 @@ impl Board {
                         .filter(|t| !t.is_empty())
                         .or_else(|| {
                             let folder = folder.as_deref().unwrap_or(&project.repo_path);
-                            self.transcripts.session(folder, &n.session_id).map(|f| f.meta.title)
+                            let file = transcript
+                                .clone()
+                                .unwrap_or_else(|| self.transcripts.transcript_path(folder, &n.session_id));
+                            self.transcripts
+                                .read_session(&n.session_id, &file)
+                                .map(|f| f.meta.title)
                         })
                         .unwrap_or_default(),
                     folder,
+                    transcript,
                 }
             })
             .collect();
@@ -518,18 +510,18 @@ impl Board {
         runner: &dyn Runner,
     ) -> Result<Vec<SummaryResult>, BoardError> {
         let project = self.project(project_id)?;
-        let titles: Vec<Option<String>> = self.read_board(project_id, |_, board| {
+        let nodes: Vec<_> = self.read_board(project_id, |_, board| {
             session_ids
                 .iter()
-                .map(|id| board.nodes.get(id).and_then(|n| n.title.clone()))
+                .map(|id| board.nodes.get(id).map(|node| (node.title.clone(), node.kind)))
                 .collect()
         });
         let progress = |p: SummarizeProgress| self.events.emit(Event::SummarizeProgress(p));
         let mut results: IndexMap<String, SummaryResult> = IndexMap::new();
         let mut with_transcript = Vec::new();
-        for (session_id, node_title) in session_ids.iter().zip(titles) {
-            let folder = self.session_folder(&project, session_id);
-            let file = self.transcripts.transcript_path(&folder, session_id);
+        for (session_id, node) in session_ids.iter().zip(nodes) {
+            let (node_title, kind) = node.unwrap_or_default();
+            let file = self.transcript_file(project_id, session_id)?;
             let meta = self.transcripts.read_session(session_id, &file).map(|f| f.meta);
             // SESS-166
             let title = [node_title, meta.as_ref().map(|m| m.title.clone())]
@@ -557,27 +549,19 @@ impl Board {
                 });
             } else {
                 with_transcript.push(SummarizeTarget {
+                    cwd: self.session_folder(&project, session_id).into(),
+                    source: if kind == Some(SessionKind::Codex) {
+                        SummarySource::Codex { transcript: file }
+                    } else {
+                        SummarySource::Claude
+                    },
                     session_id: session_id.clone(),
                     title,
                 });
             }
         }
-        // SESS-174: after the sessions without a conversation were reported.
-        let claude = runner.claude(env)?;
-        let call = ClaudeCall {
-            runner,
-            program: &claude,
-            env: &env.spawn_env(),
-        };
-        let summaries = nodus_transcripts::summarize_sessions(
-            call,
-            &project.repo_path,
-            &with_transcript,
-            request_id,
-            &progress,
-            focus,
-        )
-        .await;
+        let summaries =
+            nodus_transcripts::summarize_sessions(runner, env, &with_transcript, request_id, &progress, focus).await;
         for r in summaries {
             results.insert(r.session_id.clone(), r);
         }
@@ -587,9 +571,8 @@ impl Board {
 
     /// `session:transcript`: the conversation, for the preview (SESS-162).
     pub fn transcript(&self, project_id: &str, session_id: &str) -> Result<Vec<TranscriptMessage>, BoardError> {
-        let project = self.project(project_id)?;
-        let folder = self.session_folder(&project, session_id);
-        Ok(self.transcripts.transcript(&folder, session_id)?)
+        let file = self.transcript_file(project_id, session_id)?;
+        Ok(read_transcript(&file, false)?)
     }
 
     /// Where a session's transcript is, for the chat view to follow
@@ -599,7 +582,21 @@ impl Board {
             return Err(BoardError::NotOnBoard);
         }
         let project = self.project(project_id)?;
-        let folder = self.session_folder(&project, session_id);
+        let (kind, worktree, hidden) = self.read_board(project_id, |_, board| match board.nodes.get(session_id) {
+            Some(node) => (node.kind, node.worktree(), false),
+            None => (None, None, board.hidden.iter().any(|id| id == session_id)),
+        });
+        if kind == Some(SessionKind::Codex) || hidden {
+            let file = self.codex_directory(session_id).map(|dir| dir.join("chat.jsonl"));
+            if kind == Some(SessionKind::Codex) {
+                return file.ok_or(BoardError::NotOnBoard);
+            }
+            // Finished runs lose their node (and its provider), but keep their transcript.
+            if let Some(file) = file.filter(|path| path.is_file()) {
+                return Ok(file);
+            }
+        }
+        let folder = worktree.map_or(project.repo_path, |w| w.path);
         Ok(self.transcripts.transcript_path(&folder, session_id))
     }
 

@@ -479,6 +479,7 @@ impl ChatLog {
                     at,
                     name: call.name,
                     detail: call.detail.unwrap_or_default(),
+                    error: None,
                     failed: false,
                     done: false,
                     changes,
@@ -494,9 +495,20 @@ impl ChatLog {
         };
         let entry = &mut self.entries[index];
         match entry {
-            ChatEntry::Tool { failed: f, done, .. } => {
+            ChatEntry::Tool {
+                failed: f, done, error, ..
+            } => {
                 *f = failed;
                 *done = true;
+                *error = if failed {
+                    result
+                        .trim()
+                        .lines()
+                        .next_back()
+                        .map(|line| crate::parse::truncate(line.trim(), 320))
+                } else {
+                    None
+                };
             }
             // CHAT-010: a show the board turned down is a failed call's line.
             ChatEntry::Visual { .. } | ChatEntry::Questions { .. } | ChatEntry::Page { .. } if failed => {
@@ -510,6 +522,7 @@ impl ChatLog {
                     at: entry.at(),
                     name: name.to_owned(),
                     detail: first_line(result),
+                    error: None,
                     failed: true,
                     done: true,
                     changes: None,
@@ -746,6 +759,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn failed_shell_calls_keep_the_command_and_report_its_error() {
+        let t = Transcript::new();
+        let mut log = ChatLog::new(t.path.clone());
+        t.add(&[
+            assistant("a1", &json!({ "type": "tool_use", "id": "shell", "name": "Bash", "input": { "command": "curl example.test" } })),
+            result("u2", "shell", "starting\ncurl: could not resolve host\n", true),
+            assistant("a3", &json!({ "type": "text", "text": "Finished with cached data." })),
+        ]);
+        assert!(log.refresh());
+        assert!(
+            matches!(&log.entries()[0], ChatEntry::Tool { failed: true, done: true, error: Some(error), detail, .. }
+            if error == "curl: could not resolve host" && detail == "curl example.test")
+        );
+        assert!(
+            matches!(&log.entries()[1], ChatEntry::Text { markdown, .. } if markdown == "Finished with cached data.")
+        );
     }
 
     #[test]

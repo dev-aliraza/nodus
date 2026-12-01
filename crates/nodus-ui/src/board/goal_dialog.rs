@@ -208,7 +208,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
         ),
         None => (
             "New goal",
-            "Say what you want to get to. Claude works on it in one session, checks in on its own and remembers what it tried.",
+            "Say what you want to get to. AI works on it in one session, checks in on its own and remembers what it tried.",
         ),
     };
 
@@ -293,6 +293,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                 .py(px(16.))
                 .px(px(22.))
                 .overflow_y_scroll()
+                .when(ask.session.is_none(), |d| d.child(crate::provider_picker::defaults(&canvas.state, cx)))
                 .child(
                     div()
                         .relative()
@@ -354,7 +355,7 @@ pub fn render(canvas: &BoardCanvas, window: &mut Window, cx: &mut Context<'_, Bo
                         .line_height(px(16.8))
                         .text_color(t.text_secondary)
                         .child(
-                            "Claude picks when to look again, never sooner than this. It works in auto mode and asks you only when it isn’t sure. After 60 check-ins it pauses until you resume it.",
+                            "AI picks when to look again, never sooner than this. It works in auto mode and asks you only when it isn’t sure. After 60 check-ins it pauses until you resume it.",
                         ),
                 ),
         )

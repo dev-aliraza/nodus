@@ -76,7 +76,7 @@ pub fn press(cards: &[SessionCard], action: &ProjectAction) -> Press {
 /// `None` is the `+` button.
 pub fn hint(action: Option<&ProjectAction>) -> (String, String) {
     let Some(action) = action else {
-        return ("New Action".into(), "Describe a button, and Claude makes it".into());
+        return ("New Action".into(), "Describe a button, and AI makes it".into());
     };
     let description = if action.description.is_empty() {
         "Right-click to edit"
@@ -293,6 +293,7 @@ mod tests {
 
     fn action(id: &str, global: bool, description: &str) -> ProjectAction {
         ProjectAction {
+            ai: None,
             id: id.into(),
             name: format!("Action {id}"),
             icon: "zap".into(),
@@ -369,7 +370,7 @@ mod tests {
     fn says_what_a_button_does() {
         assert_eq!(
             hint(None),
-            ("New Action".into(), "Describe a button, and Claude makes it".into())
+            ("New Action".into(), "Describe a button, and AI makes it".into())
         );
         assert_eq!(hint(Some(&action("a", false, ""))).1, "Right-click to edit");
         assert_eq!(hint(Some(&action("g", true, "Tidy"))).1, "Every project · Tidy");

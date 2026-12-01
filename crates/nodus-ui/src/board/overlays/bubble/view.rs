@@ -170,7 +170,7 @@ impl BoardCanvas {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child("Claude decides: a session, a note or a view"),
+                    .child("AI decides: a session, a note or a view"),
             )
             .when(typed, |d| d.child(kbd(&t, "↵")));
         let card = div()
@@ -246,7 +246,7 @@ impl BoardCanvas {
                     .child(if typed {
                         look.text.clone()
                     } else {
-                        "Ask Claude, jot a note, or describe a view".to_owned()
+                        "Ask AI, jot a note, or describe a view".to_owned()
                     })
                     .into_any_element(),
             })

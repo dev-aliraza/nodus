@@ -154,11 +154,14 @@ pub fn ease_cubic_in_out(t: f64) -> f64 {
 pub struct Flight {
     from: Viewport,
     to: Viewport,
-    /// The canvas's centre and its larger side (d3's `p` and `w`).
-    p: (f64, f64),
-    w: f64,
-    /// A zoom that holds this canvas point still all the way (LOUPE-007).
-    about: Option<(f64, f64)>,
+    path: FlightPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FlightPath {
+    Fit { centre: (f64, f64), width: f64 },
+    About(f64, f64),
+    Wheel,
 }
 
 impl Flight {
@@ -166,9 +169,10 @@ impl Flight {
         Self {
             from,
             to,
-            p: (canvas_w / 2.0, canvas_h / 2.0),
-            w: canvas_w.max(canvas_h),
-            about: None,
+            path: FlightPath::Fit {
+                centre: (canvas_w / 2.0, canvas_h / 2.0),
+                width: canvas_w.max(canvas_h),
+            },
         }
     }
 
@@ -179,9 +183,7 @@ impl Flight {
         Self {
             from,
             to: zoom_about(from, zoom, px, py),
-            p: (px, py),
-            w: 1.0,
-            about: Some((px, py)),
+            path: FlightPath::About(px, py),
         }
     }
 
@@ -189,30 +191,55 @@ impl Flight {
         self.to
     }
 
+    pub fn wheel(from: Viewport, to: Viewport) -> Self {
+        Self {
+            from,
+            to,
+            path: FlightPath::Wheel,
+        }
+    }
+
+    pub fn wheel_target(&self) -> Option<Viewport> {
+        (self.path == FlightPath::Wheel).then_some(self.to)
+    }
+
     /// The viewport at linear progress `t` in [0, 1] (before easing).
     pub fn at(&self, t: f64) -> Viewport {
         if t >= 1.0 {
             return self.to;
         }
-        let t = ease_cubic_in_out(t.max(0.0));
-        if let Some((px, py)) = self.about {
-            let zoom = self.from.zoom * (self.to.zoom / self.from.zoom).powf(t);
-            return zoom_about(self.from, zoom, px, py);
-        }
-        let (px, py) = self.p;
+        let t = t.max(0.0);
+        let ((px, py), w) = match self.path {
+            FlightPath::Wheel => {
+                // Use the same fraction for pan and scale so a wheel zoom's anchor stays fixed.
+                let k = 1.0 - (1.0 - t).powi(3);
+                let mix = |a: f64, b: f64| a + (b - a) * k;
+                return Viewport {
+                    x: mix(self.from.x, self.to.x),
+                    y: mix(self.from.y, self.to.y),
+                    zoom: mix(self.from.zoom, self.to.zoom),
+                };
+            }
+            FlightPath::About(px, py) => {
+                let zoom = self.from.zoom * (self.to.zoom / self.from.zoom).powf(ease_cubic_in_out(t));
+                return zoom_about(self.from, zoom, px, py);
+            }
+            FlightPath::Fit { centre, width } => (centre, width),
+        };
+        let t = ease_cubic_in_out(t);
         // a.invert(p).concat(w / a.k)
         let a = [
             (px - self.from.x) / self.from.zoom,
             (py - self.from.y) / self.from.zoom,
-            self.w / self.from.zoom,
+            w / self.from.zoom,
         ];
         let b = [
             (px - self.to.x) / self.to.zoom,
             (py - self.to.y) / self.to.zoom,
-            self.w / self.to.zoom,
+            w / self.to.zoom,
         ];
         let l = interpolate_zoom(a, b, t);
-        let k = self.w / l[2];
+        let k = w / l[2];
         Viewport {
             x: px - l[0] * k,
             y: py - l[1] * k,
@@ -404,6 +431,23 @@ mod tests {
         }
         assert!(close(f.at(1.0), zoom_about(from, 0.75, 300.0, 200.0)));
         assert!((f.at(0.5).zoom - (0.25f64 * 0.75).sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wheel_steps_accumulate_and_hold_the_pointer_anchor() {
+        let from = vp(60.0, -20.0, 0.75);
+        let anchor = (300.0, 200.0);
+        let notch = 2f64.powf(0.2);
+        let step = |v: Viewport| zoom_about(v, v.zoom * notch, anchor.0, anchor.1);
+        let first = Flight::wheel(from, step(from));
+        let next = Flight::wheel(first.at(0.2), step(first.wheel_target().unwrap()));
+        assert_eq!(next.at(1.0), step(step(from)));
+        assert!(next.at(0.5).zoom > next.at(0.0).zoom && next.at(0.5).zoom < next.at(1.0).zoom);
+        let expected = to_flow(from, anchor.0, anchor.1);
+        for t in [0.0, 0.2, 0.6, 1.0] {
+            let actual = to_flow(next.at(t), anchor.0, anchor.1);
+            assert!((actual.0 - expected.0).abs() < 1e-9 && (actual.1 - expected.1).abs() < 1e-9);
+        }
     }
 
     #[test]

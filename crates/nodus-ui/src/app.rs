@@ -35,9 +35,17 @@ impl Dialogs for WindowDialogs {
 /// Runs the app until it quits. `user_data` is the data folder (PLAT-003,
 /// PLAT-004).
 pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // Wry embeds its WebKitGTK child in an X window, including on XWayland.
+        gtk::gdk::set_allowed_backends("x11");
+        gtk::init().map_err(|err| anyhow::anyhow!("Open Nodus in an X11 or XWayland desktop session: {err}"))?;
+        gtk::gdk::set_program_class(nodus_platform::app::APP_ID);
+        gtk::Window::set_default_icon_name(nodus_platform::app::APP_ID);
+    }
     // PLAT-007: off a Mac, one app per data folder; a second launch tells
     // the first and leaves with 0, before anything of its own starts.
-    let second_launches = match nodus_platform::instance::acquire(&user_data) {
+    let second_launches = match nodus_platform::instance::acquire(&user_data)? {
         nodus_platform::instance::Instance::Second => return Ok(()),
         nodus_platform::instance::Instance::First(launches) => launches,
     };
@@ -80,13 +88,19 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
 
     // The core's runtime, for UI code that starts core work needing one (terminals).
     let core_runtime = runtime.handle().clone();
-    let app = gpui::application().with_assets(Assets);
+    #[cfg(target_os = "linux")]
+    let app = gpui::platform::linux(gpui::WindowingModes::X11);
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui::application();
+    let app = app.with_assets(Assets);
     // PLAT-030: a Dock click with no window opens one.
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            window::open_main_window(cx);
+            window::show_window(cx);
         }
     });
+    let launch_error = std::rc::Rc::new(std::cell::Cell::new(None));
+    let window_error = launch_error.clone();
     app.run(move |cx: &mut App| {
         gpui::init(cx);
         theme::fonts::register(cx);
@@ -142,7 +156,9 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
             let open = window::main_window(cx).is_some();
             cx.global::<Flags>().0.set_open(open);
             // CAP-175: not once capture's panel has been made.
-            if cfg!(not(target_os = "macos")) && cx.windows().is_empty() && !crate::capture::PanelSlot::made(cx) {
+            if (cfg!(target_os = "linux") && !open)
+                || (cfg!(windows) && cx.windows().is_empty() && !crate::capture::PanelSlot::made(cx))
+            {
                 cx.quit();
             }
         })
@@ -173,8 +189,12 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
             started.set(true);
             cx.update(|cx| {
                 // HOST-102's box off a Mac may have opened it already.
-                if window::main_window(cx).is_none() {
-                    window::open_main_window(cx);
+                if window::main_window(cx).is_none()
+                    && let Err(err) = window::open_main_window(cx)
+                {
+                    window_error.set(Some(err.context("Could not open the Nodus window")));
+                    cx.quit();
+                    return;
                 }
                 crate::automation::start(cx);
             });
@@ -182,7 +202,7 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
         .detach();
     });
     drop(runtime);
-    Ok(())
+    launch_error.take().map_or(Ok(()), Err)
 }
 
 /// What the folder picker answers instead of showing, set by the test

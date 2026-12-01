@@ -333,12 +333,10 @@ pub fn title_bar(state: &Entity<AppState>, actions: Vec<AnyElement>, window: &mu
         .justify_between()
         .gap(px(16.))
         .h(TITLEBAR_H)
-        .map(|d| {
-            if platform.is_mac() {
-                d.pl(px(84.)).pr(px(14.))
-            } else {
-                d.pl(px(8.)).pr(px(14. + CAPTION_W))
-            }
+        .map(|d| match platform {
+            Platform::Mac => d.pl(px(84.)).pr(px(14.)),
+            Platform::Windows => d.pl(px(8.)).pr(px(14. + CAPTION_W)),
+            Platform::Linux => d.pl(px(8.)).pr(px(14.)),
         })
         // `--bg-toolbar` over a 24px blur of the window behind it, which is the
         // plain window background: the composite, without a layer to pay for.
@@ -377,7 +375,7 @@ pub fn title_bar(state: &Entity<AppState>, actions: Vec<AnyElement>, window: &mu
             )
         })
         // PLAT-018: the caption buttons in the room the bar leaves them.
-        .when(!platform.is_mac(), |d| {
+        .when(platform == Platform::Windows, |d| {
             d.child(crate::shell::windows_chrome::caption_buttons(window, cx))
         })
         .child(crumbs)
