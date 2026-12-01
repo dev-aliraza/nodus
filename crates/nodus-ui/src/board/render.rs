@@ -523,6 +523,9 @@ impl BoardCanvas {
                         .flatten();
                     (read, status, message)
                 };
+                // DOC-040: the doc's editor, once it's open.
+                let editor =
+                    open.then(|| crate::doc_editor::editor(&doc.id, &self.project_id, &doc.path, &self.state, cx));
                 renderers.doc(
                     DocNode {
                         node: state,
@@ -531,6 +534,8 @@ impl BoardCanvas {
                         status,
                         open,
                         message,
+                        editor,
+                        read_only: self.read_only(),
                     },
                     board,
                     window,

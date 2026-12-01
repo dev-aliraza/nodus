@@ -151,6 +151,10 @@ pub struct DocNode<'a> {
     /// Drawn open in place: open, and not in the session window (DOC-035).
     pub open: bool,
     pub message: Option<String>,
+    /// Its editor while it's open (DOC-040).
+    pub editor: Option<gpui::Entity<crate::doc_editor::editor::DocEditor>>,
+    /// A read-only board's doc can be read, not edited (DOC-048).
+    pub read_only: bool,
 }
 
 /// The archive frame: the folded stack, or the open panel.
