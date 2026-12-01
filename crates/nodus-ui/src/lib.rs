@@ -15,6 +15,7 @@ pub mod board;
 pub mod capture;
 pub mod chat;
 pub mod components;
+pub mod doc_editor;
 pub mod feedback;
 pub mod format;
 pub mod git;

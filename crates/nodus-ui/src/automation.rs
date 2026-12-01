@@ -31,6 +31,8 @@
 //!                                                  (spec 24), its top left there (the view's
 //!                                                  middle without x, y), or its card shown
 //!                                                  when the file has one: {docId, card, x, y}
+//! {"cmd":"node","id":"…"}                        a node's box in the window as placed now
+//!                                                  (points): {x, y, w, h, z, open}
 //! {"cmd":"pick","label":"Restore to board"}       the open context menu's row, chosen
 //! {"cmd":"wait","ms":300}
 //! {"cmd":"idle"}                                    until the window stops drawing
@@ -595,6 +597,27 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                 .ok_or("no board open")?;
             let put = task.await.map_err(|e| e.message().to_owned())?;
             Ok(json!({ "docId": put.doc.id, "card": put.card.as_str(), "x": put.doc.x, "y": put.doc.y }))
+        }
+        // A node's box in the window as it's placed now, and whether a doc
+        // is open in place (DOC-030).
+        "node" => {
+            let id = command
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("node needs an id")?
+                .to_owned();
+            cx.update(|cx| {
+                let canvas = window::main_shell(cx)?.read(cx).board()?.clone();
+                let canvas = canvas.read(cx);
+                let (x, y, w, h, z) = canvas.node_on_screen(&id)?;
+                let open = canvas
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.docs.iter().find(|d| d.id == id))
+                    .map(nodus_domain::BoardDoc::is_open);
+                Some(json!({ "x": x, "y": y, "w": w, "h": h, "z": z, "open": open }))
+            })
+            .ok_or_else(|| format!("no node {id}"))
         }
         // The open context menu's row with this label, chosen as a click
         // chooses it (closes, then runs); the labels when there's none.

@@ -63,6 +63,13 @@ impl BoardDoc {
     /// DOC-001: the longest path kept, in UTF-16 units.
     pub const MAX_PATH: usize = 1000;
 
+    /// DOC-031: the open doc's size until it's resized.
+    pub const OPEN_W: f64 = 620.0;
+    pub const OPEN_H: f64 = 560.0;
+    /// DOC-031: the smallest it's resized to, for its text.
+    pub const OPEN_MIN_W: f64 = 420.0;
+    pub const OPEN_MIN_H: f64 = 320.0;
+
     /// The card's box (closed).
     pub fn rect(&self) -> Rect {
         Rect {
@@ -70,6 +77,27 @@ impl BoardDoc {
             y: self.y,
             w: Self::W,
             h: Self::H,
+        }
+    }
+
+    /// DOC-030: it's open in place.
+    pub fn is_open(&self) -> bool {
+        self.expanded == Some(true)
+    }
+
+    /// DOC-031: the open doc's size: its text's, 620×560 until resized.
+    pub fn open_size(&self) -> (f64, f64) {
+        (self.w.unwrap_or(Self::OPEN_W), self.h.unwrap_or(Self::OPEN_H))
+    }
+
+    /// The open doc's box, its top left where the card's is (DOC-030).
+    pub fn open_rect(&self) -> Rect {
+        let (w, h) = self.open_size();
+        Rect {
+            x: self.x,
+            y: self.y,
+            w,
+            h,
         }
     }
 }
@@ -198,7 +226,7 @@ enum Line<'a> {
 }
 
 /// A fence's opening: its mark (``` ` ``` or `~`), how many, and its language.
-fn fence_open(line: &str) -> Option<(char, usize, &str)> {
+pub(crate) fn fence_open(line: &str) -> Option<(char, usize, &str)> {
     let t = line.trim_start();
     let mark = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let count = t.chars().take_while(|c| *c == mark).count();
@@ -213,7 +241,7 @@ fn fence_open(line: &str) -> Option<(char, usize, &str)> {
     Some((mark, count, info.split_whitespace().next().unwrap_or("")))
 }
 
-fn fence_closes(line: &str, mark: char, count: usize) -> bool {
+pub(crate) fn fence_closes(line: &str, mark: char, count: usize) -> bool {
     let t = line.trim();
     t.chars().take_while(|c| *c == mark).count() >= count && t.chars().all(|c| c == mark)
 }
@@ -250,7 +278,7 @@ fn prose(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// A heading's level and words: `#`…`######`, then a space or the end.
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start();
     if line.len() - t.len() > 3 {
         return None;
@@ -268,7 +296,7 @@ fn heading(line: &str) -> Option<(usize, &str)> {
 
 /// How a list item starts: its indent, whether it's numbered, and what
 /// follows its mark (`- `, `* `, `+ `, `1. `).
-fn list_item(line: &str) -> Option<(usize, bool, &str)> {
+pub(crate) fn list_item(line: &str) -> Option<(usize, bool, &str)> {
     let t = line.trim_start_matches([' ', '\t']);
     let indent = line.len() - t.len();
     for mark in ["- ", "* ", "+ "] {
@@ -293,7 +321,7 @@ fn top_item(line: &str) -> Option<(bool, &str)> {
 }
 
 /// A thematic break: three or more of `-`, `*` or `_`, spaces aside.
-fn is_rule(line: &str) -> bool {
+pub(crate) fn is_rule(line: &str) -> bool {
     let t: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     t.len() >= 3 && ['-', '*', '_'].iter().any(|m| t.chars().all(|c| c == *m))
 }
@@ -540,6 +568,27 @@ mod tests {
                 w: 214.0,
                 h: 160.0
             }
+        );
+    }
+
+    #[test]
+    fn doc_030_doc_031_opens_in_place_at_620_by_560_until_resized() {
+        let raw = serde_json::json!({ "id": "d1", "path": "a.md", "x": 10, "y": 20, "createdAt": 5 });
+        let mut doc: BoardDoc = serde_json::from_value(raw).unwrap();
+        assert!(!doc.is_open());
+        assert_eq!(doc.open_size(), (620.0, 560.0));
+        doc.expanded = Some(true);
+        (doc.w, doc.h) = (Some(800.0), Some(400.0));
+        assert!(doc.is_open());
+        assert_eq!(
+            doc.open_rect(),
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                w: 800.0,
+                h: 400.0
+            },
+            "its top left stays where the card's is"
         );
     }
 
