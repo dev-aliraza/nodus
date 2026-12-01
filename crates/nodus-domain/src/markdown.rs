@@ -346,6 +346,19 @@ fn inline(s: &str, base: usize, style: MdStyle, out: &mut Vec<MdRun>) {
     flush(out, plain, b.len());
 }
 
+/// DOC-041: the url of the link whose words are at byte `at` of a line, if
+/// one is: ⌘-click opens it.
+pub fn link_at(text: &str, at: usize) -> Option<String> {
+    let runs = md_inline(text);
+    let words = runs
+        .iter()
+        .position(|r| r.style.link && !r.mark && r.range.start <= at && at < r.range.end)?;
+    runs[words..]
+        .iter()
+        .find(|r| r.mark && text[r.range.clone()].starts_with("]("))
+        .map(|r| text[r.range.start + 2..r.range.end - 1].to_owned())
+}
+
 /// The backtick run of exactly `n` that closes a code span from `from`.
 fn code_close(b: &[u8], from: usize, n: usize) -> Option<usize> {
     let mut j = from;
@@ -545,6 +558,16 @@ mod tests {
         assert_eq!(runs("[**big** link](u)")[2], ("big", "bl".into(), false));
         assert_eq!(shown("*a **b** c*"), "a b c");
         assert_eq!(runs("*a **b** c*")[3], ("b", "bi".into(), false));
+    }
+
+    #[test]
+    fn doc_041_finds_the_link_under_a_click() {
+        let text = "see [the **spec**](docs/x.md) or [b](u)";
+        assert_eq!(link_at(text, 5).as_deref(), Some("docs/x.md"));
+        assert_eq!(link_at(text, 12).as_deref(), Some("docs/x.md"), "its bold words too");
+        assert_eq!(link_at(text, 34).as_deref(), Some("u"));
+        assert_eq!(link_at(text, 36), None, "its url isn't its words");
+        assert_eq!(link_at(text, 1), None);
     }
 
     #[test]

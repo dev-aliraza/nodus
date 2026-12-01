@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui::{Context, Global, Task};
 use nodus_core::{CommandError, DocCard, DocPatch, PutDoc};
-use nodus_domain::{BoardDoc, DOC_BY_CLAUDE, DOC_BY_NODUS, DocFace, DocFile, file_name, js};
+use nodus_domain::{BoardDoc, DOC_BY_CLAUDE, DOC_BY_EDITOR, DOC_BY_NODUS, DocFace, DocFile, file_name, js};
 
 use super::canvas::BoardCanvas;
 use super::scene::NodeKind;
@@ -44,33 +44,34 @@ pub fn change_message(
 }
 
 /// The docs whose open doc takes the keyboard when it's next drawn: opened
-/// just now (DOC-030), or clicked while open.
+/// just now (DOC-030), with the caret at the end, or asked to again.
 #[derive(Default)]
 pub struct DocFocus {
-    pending: Vec<String>,
+    pending: Vec<(String, bool)>,
 }
 
 impl Global for DocFocus {}
 
-/// DOC-030: `doc_id`'s open doc takes the keyboard once it's drawn.
-pub fn focus_doc(doc_id: &str, cx: &mut gpui::App) {
+/// DOC-030: `doc_id`'s open doc takes the keyboard once it's drawn, the
+/// caret going to the end of the text when it was `just_opened`.
+pub fn focus_doc(doc_id: &str, just_opened: bool, cx: &mut gpui::App) {
     let focus = cx.default_global::<DocFocus>();
-    if !focus.pending.iter().any(|d| d == doc_id) {
-        focus.pending.push(doc_id.to_owned());
+    match focus.pending.iter_mut().find(|(d, _)| d == doc_id) {
+        Some((_, at_end)) => *at_end |= just_opened,
+        None => focus.pending.push((doc_id.to_owned(), just_opened)),
     }
     cx.refresh_windows();
 }
 
-/// Whether `doc_id`'s open doc was asked to take the keyboard; asking once.
-pub fn take_doc_focus(doc_id: &str, cx: &mut gpui::App) -> bool {
-    let Some(focus) = cx.try_global::<DocFocus>() else {
-        return false;
-    };
-    if !focus.pending.iter().any(|d| d == doc_id) {
-        return false;
-    }
-    cx.default_global::<DocFocus>().pending.retain(|d| d != doc_id);
-    true
+/// Whether `doc_id`'s open doc was asked to take the keyboard (and with the
+/// caret at the end); asking once.
+pub fn take_doc_focus(doc_id: &str, cx: &mut gpui::App) -> Option<bool> {
+    let at = cx
+        .try_global::<DocFocus>()?
+        .pending
+        .iter()
+        .position(|(d, _)| d == doc_id)?;
+    Some(cx.default_global::<DocFocus>().pending.remove(at).1)
 }
 
 /// A doc's file as last read, with what its face says.
@@ -136,6 +137,8 @@ impl AppState {
                 for (doc, file) in files {
                     // One a change got to first is newer.
                     if !s.docs.read.contains_key(&doc.id) {
+                        // An editor from a visit before follows what changed since.
+                        crate::doc_editor::file_changed(&doc.id, &file, DOC_BY_EDITOR, cx);
                         s.docs.set(&doc, file);
                     }
                 }
@@ -164,6 +167,9 @@ impl AppState {
         else {
             return;
         };
+        // DOC-053, DOC-054: an open doc takes the new text, merged with
+        // edits not yet saved.
+        crate::doc_editor::file_changed(&doc_id, &file, &by, cx);
         self.docs.set(&doc, file);
         let at = crate::parity::now_ms(cx);
         self.docs.changes.insert(doc_id, DocChange { at, by });
@@ -276,6 +282,8 @@ impl AppState {
             crate::board::on_core(&rt, async move { nodus.docs().refresh(&project_id).await }).await;
         })
         .detach();
+        // DOC-052: committed in a terminal meanwhile, perhaps.
+        crate::doc_editor::check_git(cx);
     }
 
     /// DOC-027: the cards go; their files stay as they are.
@@ -292,6 +300,8 @@ impl AppState {
         }
         board.groups.retain(|g| g.members.len() >= 2);
         for id in &ids {
+            // Its edits not yet saved go into the file first (DOC-051).
+            crate::doc_editor::forget(id, cx);
             self.docs.read.remove(id);
             self.docs.changes.remove(id);
             // Its pane closes with it, and the lists drop it (SPLIT-021).
@@ -381,12 +391,14 @@ impl BoardCanvas {
             let open = doc.open_rect();
             self.ensure_visible(Point { x: open.x, y: open.y }, Size { w: open.w, h: open.h }, cx);
         }
-        focus_doc(doc_id, cx);
+        focus_doc(doc_id, !doc.is_open(), cx);
     }
 
-    /// DOC-034: `Collapse`, Esc in it, or `E`: it folds back to its card.
-    /// The caller gives the keyboard back to the board first.
+    /// DOC-034: `Collapse`, Esc in it, or `E`: it folds back to its card,
+    /// any pending save written first (DOC-051). The caller gives the
+    /// keyboard back to the board first.
     pub(crate) fn collapse_doc(&mut self, doc_id: &str, cx: &mut Context<'_, Self>) {
+        crate::doc_editor::flush(doc_id, cx);
         if self.doc(doc_id).is_some_and(BoardDoc::is_open) {
             let patch = DocPatch {
                 expanded: Some(false),

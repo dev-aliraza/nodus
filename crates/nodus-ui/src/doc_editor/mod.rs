@@ -1,24 +1,31 @@
-//! A doc's text as it reads (spec 24, DOC-040…DOC-049, DOC-056): the file's
-//! markdown drawn formatted, read-only for now, in a column at most 640
-//! wide; or as raw markdown (`M↓`, DOC-047). The open doc on the board and
-//! its pane in the session window both draw it, and the editor will draw
-//! its lines with [`lines::line`], all but the caret's.
+//! A doc's editor (spec 24, DOC-040…DOC-056): the file's markdown drawn
+//! formatted as you type, the marks showing only on the caret's lines, in
+//! a column at most 640 wide; or as raw markdown (`M↓`, DOC-047). It saves
+//! itself into the file and follows the file as it changes on disk. One
+//! editor per doc while the app runs ([`editor`]): the open doc on the
+//! board and its pane in the session window both draw it.
 
+pub mod editor;
+pub mod history;
+pub mod keys;
 pub mod lines;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ElementId, FontWeight, Global, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, AppContext as _, ElementId, Entity, FontWeight, Global, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use nodus_domain::DocFile;
-use nodus_domain::markdown::md_lines;
 
+use self::editor::DocEditor;
 use crate::board::units::fu;
+use crate::state::AppState;
 use crate::theme::tokens::Tokens;
+
+pub use self::keys::bind_keys;
 
 /// DOC-040: the text's column: at most this wide, centred.
 pub const COLUMN: f32 = 640.0;
@@ -49,6 +56,115 @@ pub fn toggle_raw(doc_id: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Each doc's editor, by doc id, while the app runs (DOC-046: its history
+/// survives collapsing and reopening).
+#[derive(Default)]
+struct DocEditors(HashMap<String, Entity<DocEditor>>);
+
+impl Global for DocEditors {}
+
+/// The doc's editor, made the first time it's drawn.
+pub fn editor(doc_id: &str, project_id: &str, path: &str, state: &Entity<AppState>, cx: &mut App) -> Entity<DocEditor> {
+    if let Some(editor) = find(doc_id, cx) {
+        return editor;
+    }
+    let (id, project, path, state) = (doc_id.to_owned(), project_id.to_owned(), path.to_owned(), state.clone());
+    let editor = cx.new(|cx| DocEditor::new(id, project, path, state, cx));
+    cx.default_global::<DocEditors>()
+        .0
+        .insert(doc_id.to_owned(), editor.clone());
+    editor
+}
+
+/// The doc's editor, if it has been drawn.
+pub fn find(doc_id: &str, cx: &App) -> Option<Entity<DocEditor>> {
+    cx.try_global::<DocEditors>()?.0.get(doc_id).cloned()
+}
+
+fn all(cx: &App) -> Vec<Entity<DocEditor>> {
+    cx.try_global::<DocEditors>()
+        .map(|e| e.0.values().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// DOC-053: the doc's file changed on disk (or Nodus saved it): its editor
+/// follows.
+pub fn file_changed(doc_id: &str, file: &DocFile, by: &str, cx: &mut App) {
+    if let Some(editor) = find(doc_id, cx) {
+        editor.update(cx, |e, cx| e.file_changed(file, by, cx));
+    }
+}
+
+/// DOC-051: a doc's pending save written now: it collapsed, or its pane
+/// closed.
+pub fn flush(doc_id: &str, cx: &mut App) {
+    if let Some(editor) = find(doc_id, cx) {
+        editor.update(cx, DocEditor::flush);
+    }
+}
+
+/// DOC-051: every pending save written now: the board is closing.
+pub fn flush_all(cx: &mut App) {
+    for editor in all(cx) {
+        editor.update(cx, DocEditor::flush);
+    }
+}
+
+/// DOC-051: the app is quitting: every pending save written before it goes.
+pub fn save_before_quit(cx: &mut App) {
+    for editor in all(cx) {
+        editor.update(cx, |e, _| e.save_before_quit());
+    }
+}
+
+/// DOC-052: the window gained focus: whether each file is committed, again.
+pub fn check_git(cx: &mut App) {
+    for editor in all(cx) {
+        editor.update(cx, DocEditor::check_git);
+    }
+}
+
+/// DOC-027: the doc left the board: its pending save written, and its
+/// editor let go.
+pub fn forget(doc_id: &str, cx: &mut App) {
+    flush(doc_id, cx);
+    if let Some(editors) = cx.try_global::<DocEditors>()
+        && editors.0.contains_key(doc_id)
+    {
+        cx.default_global::<DocEditors>().0.remove(doc_id);
+    }
+}
+
+/// DOC-030: the doc just opened: its editor takes the keyboard, with the
+/// caret at the end of the text (`at_end`), or where it was.
+pub fn focus(doc_id: &str, at_end: bool, window: &mut Window, cx: &mut App) {
+    if let Some(editor) = find(doc_id, cx) {
+        let handle = editor.read(cx).focus.clone();
+        window.focus(&handle, cx);
+        if at_end {
+            editor.update(cx, DocEditor::caret_to_end);
+        }
+    }
+}
+
+/// DOC-052: the save state, 11.5 in `text_tertiary`, or `status_waiting`
+/// when a save failed. Nothing until the file has been read.
+pub fn save_state(editor: Option<&Entity<DocEditor>>, t: &Tokens, cx: &App) -> Option<AnyElement> {
+    let state = editor?.read(cx).save_state()?;
+    let failed = matches!(state, editor::SaveState::Failed(_));
+    Some(
+        div()
+            .flex_none()
+            .min_w_0()
+            .text_size(fu(11.5))
+            .line_height(fu(15.))
+            .text_color(if failed { t.status_waiting } else { t.text_tertiary })
+            .truncate()
+            .child(SharedString::from(state.label()))
+            .into_any_element(),
+    )
+}
+
 /// DOC-049: why a file that's there can't be edited here, if it can't.
 pub fn unreadable(file: &DocFile) -> Option<&'static str> {
     if file.too_large {
@@ -68,21 +184,18 @@ pub fn gone_text(path: &str) -> String {
 /// What to do from the doc's text: take its card off the board (DOC-056).
 pub type OnRemove = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The doc's text, drawn: its file as last read (`None` until it is), as
-/// it reads or as raw markdown, filling its place and scrolling in it.
-/// `on_remove` is the `Remove from board` a doc whose file is gone shows.
+/// A doc whose file can't be edited, drawn read-only: gone (DOC-056), or
+/// too large or not text (DOC-049), whose text wasn't read, with the line
+/// saying why above where it would be. `on_remove` is the `Remove from
+/// board` a doc whose file is gone shows.
 pub fn page(
     id: impl Into<ElementId>,
     path: &str,
-    file: Option<&DocFile>,
-    raw: bool,
+    file: &DocFile,
     on_remove: Option<OnRemove>,
     t: &Tokens,
 ) -> AnyElement {
     let id = id.into();
-    let Some(file) = file else {
-        return div().id(id).size_full().into_any_element();
-    };
     if !file.exists {
         return gone(id, path, on_remove, t);
     }
@@ -95,16 +208,16 @@ pub fn page(
             .text_color(t.text_tertiary)
             .child(why)
     });
-    let text = &file.text;
-    let rows: Vec<AnyElement> = if raw || note.is_some() {
-        // DOC-047: every line as written, a final line break making no line.
-        let body = text.strip_suffix('\n').unwrap_or(text);
-        body.split('\n')
-            .map(|l| lines::raw_line(l.strip_suffix('\r').unwrap_or(l), t))
-            .collect()
-    } else {
-        md_lines(text).iter().map(|l| lines::line(text, l, false, t)).collect()
-    };
+    let body = file.text.strip_suffix('\n').unwrap_or(&file.text);
+    let mut at = 0;
+    let rows: Vec<AnyElement> = body
+        .split('\n')
+        .map(|l| {
+            let row = lines::raw_line(l.strip_suffix('\r').unwrap_or(l), at, t).0;
+            at += l.len() + 1;
+            row
+        })
+        .collect();
     div()
         .id(id)
         .size_full()

@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use nodus_domain::{BoardDoc, DOC_BY_EDITOR, DocFile, Event, EventSink};
+use nodus_domain::{BoardDoc, DOC_BY_EDITOR, DOC_BY_NODUS, DocFile, Event, EventSink, editor_text, file_text};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::DocSave;
 use crate::nodus::lock;
 
 /// DOC-050: how long events are gathered before the files are read.
@@ -165,6 +166,77 @@ impl DocFiles {
         self.check(project_id, None);
     }
 
+    /// DOC-052: the editor's text written into the file in place, keeping
+    /// its permissions, line endings and final line break, unless the file
+    /// isn't what the edit started from any more (`base`, as the editor
+    /// holds it): changed on disk, gone, or no longer text. Then nothing is
+    /// written and `ev:doc-file` brings what it is now, for the editor to
+    /// merge and save again (DOC-054). What's written is the file as last
+    /// read from now on, so the watcher's news of it is none (DOC-055); the
+    /// card hears of it, `by: nodus`.
+    pub(crate) fn save(
+        &self,
+        project_id: &str,
+        folder: &Path,
+        doc: &BoardDoc,
+        text: &str,
+        base: &str,
+    ) -> Result<DocSave, String> {
+        let abs = folder.join(&doc.path);
+        let (saved, change) = {
+            let mut projects = lock(&self.projects);
+            let project = projects.entry(project_id.to_owned()).or_insert_with(|| ProjectFiles {
+                folder: folder.to_owned(),
+                docs: HashMap::new(),
+                watches: HashMap::new(),
+            });
+            let (disk, size) = read_file(&abs);
+            let known = |file: DocFile, size: u64| Known {
+                path: doc.path.clone(),
+                file,
+                size,
+            };
+            if !disk.readable() || editor_text(&disk.text) != base {
+                project.docs.insert(doc.id.clone(), known(disk.clone(), size));
+                let change = Change {
+                    project_id: project_id.to_owned(),
+                    doc_id: doc.id.clone(),
+                    abs,
+                    file: disk,
+                };
+                (DocSave::Changed, change)
+            } else {
+                let out = file_text(text, Some(&disk.text));
+                std::fs::write(&abs, &out).map_err(|e| io_why(&e))?;
+                let meta = std::fs::metadata(&abs).map_err(|e| io_why(&e))?;
+                let file = DocFile {
+                    text: out,
+                    mtime: mtime(&meta),
+                    exists: true,
+                    ..DocFile::default()
+                };
+                project.docs.insert(doc.id.clone(), known(file.clone(), meta.len()));
+                let change = Change {
+                    project_id: project_id.to_owned(),
+                    doc_id: doc.id.clone(),
+                    abs,
+                    file: file.clone(),
+                };
+                (DocSave::Saved { mtime: file.mtime }, change)
+            }
+        };
+        match saved {
+            DocSave::Changed => self.tell(vec![change]),
+            DocSave::Saved { .. } => self.events.emit(Event::DocFile {
+                project_id: change.project_id,
+                doc_id: change.doc_id,
+                file: change.file,
+                by: DOC_BY_NODUS.to_owned(),
+            }),
+        }
+        Ok(saved)
+    }
+
     /// Reads again a project's docs in `dir` (or all of them), and tells of
     /// those that changed.
     fn check(&self, project_id: &str, dir: Option<&Path>) {
@@ -266,6 +338,15 @@ fn reread(known: &mut Known, abs: &Path) -> Option<DocFile> {
     known.file = file.clone();
     known.size = size;
     changed.then_some(file)
+}
+
+/// Why a write failed, in words: the system's, without its error number.
+fn io_why(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    match text.rfind(" (os error ") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
 }
 
 fn mtime(meta: &std::fs::Metadata) -> f64 {
@@ -427,6 +508,81 @@ mod tests {
         fs::write(folder.join("docs/a.md"), "# Back\n").unwrap();
         let events = told_within(&told, 3).await;
         assert!(matches!(&events[2], Event::DocFile { file, .. } if file.exists && file.text == "# Back\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doc_052_doc_055_saves_in_place_and_its_own_save_is_no_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        fs::write(folder.join("a.md"), "# One\r\nold\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(folder.join("a.md"), fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let (files, told) = files(nobody());
+        let docs = [doc("d1", "a.md")];
+        files.follow("p1", &folder, &docs);
+        let saved = files.save("p1", &folder, &docs[0], "# One\nnew", "# One\nold").unwrap();
+        assert!(matches!(saved, DocSave::Saved { mtime } if mtime > 0.0));
+        // Its line endings and final break, in place.
+        assert_eq!(fs::read_to_string(folder.join("a.md")).unwrap(), "# One\r\nnew\r\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(folder.join("a.md")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640, "its permissions stay");
+        }
+        // The card hears of it as Nodus's, and the watcher says nothing more.
+        let events = told_within(&told, 1).await;
+        assert!(
+            matches!(&events[..], [Event::DocFile { by, file, .. }] if by == "nodus" && file.text == "# One\r\nnew\r\n")
+        );
+        tokio::time::sleep(GATHER * 4).await;
+        assert_eq!(told.lock().unwrap().len(), 1, "its own save is no news (DOC-055)");
+        assert_eq!(files.file("p1", &folder, &docs[0]).text, "# One\r\nnew\r\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doc_054_a_save_over_a_change_on_disk_writes_nothing_and_brings_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = fs::canonicalize(dir.path()).unwrap();
+        fs::write(folder.join("a.md"), "a\nb\n").unwrap();
+        let told: Told = Arc::default();
+        let sink = {
+            let told = Arc::clone(&told);
+            Arc::new(move |e: Event| told.lock().unwrap().push(e)) as Arc<dyn EventSink>
+        };
+        let files = DocFiles::with_attach(
+            &tokio::runtime::Handle::current(),
+            sink,
+            nobody(),
+            Arc::new(|_, _, _| None),
+        );
+        let docs = [doc("d1", "a.md")];
+        files.follow("p1", &folder, &docs);
+        // Changed in an editor before the watcher said so.
+        fs::write(folder.join("a.md"), "a\nB\n").unwrap();
+        let saved = files.save("p1", &folder, &docs[0], "A\nb", "a\nb").unwrap();
+        assert_eq!(saved, DocSave::Changed);
+        assert_eq!(
+            fs::read_to_string(folder.join("a.md")).unwrap(),
+            "a\nB\n",
+            "nothing written"
+        );
+        let events = told.lock().unwrap().clone();
+        assert!(matches!(&events[..], [Event::DocFile { by, file, .. }] if by == "editor" && file.text == "a\nB\n"));
+        // Gone: nothing comes back to life.
+        fs::remove_file(folder.join("a.md")).unwrap();
+        assert_eq!(
+            files.save("p1", &folder, &docs[0], "x", "a\nB").unwrap(),
+            DocSave::Changed
+        );
+        assert!(!folder.join("a.md").exists());
+        // A write that fails says why, without the error's number.
+        #[cfg(unix)]
+        assert_eq!(io_why(&std::io::Error::from_raw_os_error(13)), "Permission denied");
+        assert_eq!(io_why(&std::io::Error::other("disk full")), "disk full");
     }
 
     #[tokio::test(flavor = "multi_thread")]
