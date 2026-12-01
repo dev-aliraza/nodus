@@ -186,7 +186,7 @@ impl BoardCanvas {
             {
                 Motion::Size(DOC_GROW_MS)
             }
-            NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } => {
+            NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } | NodeKind::Ticket { .. } => {
                 if self.moving_section {
                     Motion::None
                 } else {
@@ -545,6 +545,9 @@ impl BoardCanvas {
             }
             NodeKind::Rail { index } => {
                 self.render_rail(snapshot, *index, drawn.w, drawn.h, z, node.selected, window, cx)
+            }
+            NodeKind::Ticket { index } => {
+                self.render_loose_ticket(&snapshot.tickets[*index], node.selected, node.dragging, z, window, cx)
             }
             NodeKind::Section { index, count, status } => {
                 let props = SectionProps {

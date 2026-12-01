@@ -62,6 +62,8 @@ pub const MOVES_ALONE: &str =
     "Moves when a ticket goes only this way. Sent along more than one arrow that moves, it’s copied.";
 /// TICKET-028: why a working ticket can't be dragged to another rail.
 pub const STILL_WORKING: &str = "It’s working. Wait for it, or use Mark done.";
+/// TICKET-032: why a loose ticket can't be retried or marked done.
+pub const NOT_ON_A_RAIL: &str = "It isn’t on a rail. Drop it on one first.";
 
 const SIZE: Size = Size {
     w: BoardRail::W,
@@ -273,6 +275,29 @@ pub fn delete_ticket(board: &mut BoardState, ticket_id: &str, now: f64, effects:
     true
 }
 
+/// TICKET-027, TICKET-030: a ticket taken off its rail by hand lets go of a
+/// session still on it (waiting for the user mid-turn, or idle after a
+/// failed try): it's stopped, so two never work in its worktree. A rail's
+/// one session lets go of it and stays, stopped only mid-turn.
+fn let_go(board: &mut BoardState, ticket: &BoardTicket, effects: &mut Effects) {
+    let rails_own = board
+        .rails
+        .get(&ticket.rail)
+        .is_some_and(|r| r.session_id.as_deref() == ticket.latest_session());
+    let mid_turn = order::takes_a_place(ticket);
+    if let Some(session) = ticket.latest_session()
+        && let Some(node) = board.nodes.get_mut(session)
+        && node.ticket().as_deref() == Some(ticket.id.as_str())
+    {
+        if rails_own {
+            node.set_ticket(None);
+        }
+        if mid_turn || !rails_own {
+            effects.stop.push(session.to_owned());
+        }
+    }
+}
+
 /// TICKET-015: whether a card can be put on a rail: a Claude session on the
 /// board that isn't a run, a view's brain, the coordinator, a goal's or
 /// already working for a rail.
@@ -371,6 +396,8 @@ fn put(board: &mut BoardState, rail_id: &str, new: &[NewTicket], now: f64) -> Re
             links: clean_list(&n.links, BoardTicket::LINK_MAX, BoardTicket::LINKS_MAX),
             source: n.source.clone(),
             rail: rail_id.to_owned(),
+            x: None,
+            y: None,
             status: TicketStatus::Waiting,
             since: now,
             looked: false,
@@ -845,6 +872,10 @@ impl Board {
             let Some(ticket) = board.tickets.get(ticket_id).cloned() else {
                 return Err(BoardError::Invalid(TICKET_GONE.into()));
             };
+            // TICKET-032: a loose ticket doesn't run.
+            if ticket.is_loose() {
+                return Err(BoardError::Invalid(NOT_ON_A_RAIL.into()));
+            }
             if ticket.status != TicketStatus::NeedsYou {
                 return Err(BoardError::Invalid("That ticket doesn’t need you".into()));
             }
@@ -889,9 +920,9 @@ impl Board {
     /// moved there as an arrow moves it (RAIL-103), whatever its state but
     /// `working` (TICKET-028). The rail it left keeps its place only when it
     /// was done there (RAIL-048, which `passed` says). A session still on it
-    /// (waiting for the user mid-turn, or idle after a failed try) is
-    /// stopped, so two never work on its worktree; a rail's one session
-    /// lets go of it. The new rail's brain hears it arrived (RAIL-124).
+    /// is let go of ([`let_go`]). The new rail's brain hears it arrived
+    /// (RAIL-124). A loose ticket (TICKET-034) comes onto the rail the same
+    /// way, into its queue.
     pub fn move_ticket(&self, project_id: &str, ticket_id: &str, rail_id: &str) -> Result<BoardTicket, BoardError> {
         let now = self.now();
         let mut effects = Effects::default();
@@ -909,21 +940,9 @@ impl Board {
             if ticket.status == TicketStatus::Working {
                 return Err(BoardError::Invalid(STILL_WORKING.into()));
             }
-            let rails_own = board
-                .rails
-                .get(&ticket.rail)
-                .is_some_and(|r| r.session_id.as_deref() == ticket.latest_session());
-            let mid_turn = order::takes_a_place(&ticket);
-            if let Some(session) = ticket.latest_session()
-                && let Some(node) = board.nodes.get_mut(session)
-                && node.ticket().as_deref() == Some(ticket_id)
-            {
-                if rails_own {
-                    node.set_ticket(None);
-                }
-                if mid_turn || !rails_own {
-                    effects.stop.push(session.to_owned());
-                }
+            // A loose one let go of its session as it left its rail.
+            if !ticket.is_loose() {
+                let_go(board, &ticket, &mut effects);
             }
             outputs::moved_on(&mut ticket, rail_id, now);
             board.tickets.insert(ticket.id.clone(), ticket.clone());
@@ -934,6 +953,35 @@ impl Board {
             self.apply(effects);
             self.rails_changed(project_id);
         }
+        Ok(ticket)
+    }
+
+    /// TICKET-030 `rails:ticket-to-board`: a ticket dragged off its rail and
+    /// let go over open board, loose there with its chip's top-left at `at`
+    /// (rounded); or a loose one moved to `at`. It's the same ticket as it
+    /// was, on no rail: the rail it left keeps its place only when it was
+    /// done there (RAIL-048), and a session still on it is let go of as on
+    /// a move to another rail ([`let_go`]). A working ticket stays where it
+    /// is (TICKET-028).
+    pub fn ticket_to_board(&self, project_id: &str, ticket_id: &str, at: Point) -> Result<BoardTicket, BoardError> {
+        let mut effects = Effects::default();
+        let ticket = self.store.update(|state| {
+            let board = state.board_mut(project_id);
+            let Some(mut ticket) = board.tickets.get(ticket_id).cloned() else {
+                return Err(BoardError::Invalid(TICKET_GONE.into()));
+            };
+            if ticket.status == TicketStatus::Working {
+                return Err(BoardError::Invalid(STILL_WORKING.into()));
+            }
+            if !ticket.is_loose() {
+                let_go(board, &ticket, &mut effects);
+            }
+            outputs::went_loose(&mut ticket, js::round(at.x), js::round(at.y));
+            board.tickets.insert(ticket.id.clone(), ticket.clone());
+            Ok(ticket)
+        })?;
+        self.apply(effects);
+        self.rails_changed(project_id);
         Ok(ticket)
     }
 
@@ -956,6 +1004,10 @@ impl Board {
             };
             if ticket.is_done() {
                 return Ok(ticket);
+            }
+            // TICKET-032: it's done on a rail, which a loose one isn't on.
+            if ticket.is_loose() {
+                return Err(BoardError::Invalid(NOT_ON_A_RAIL.into()));
             }
             let card_prs: Vec<String> = ticket
                 .sessions
@@ -1043,6 +1095,8 @@ pub(crate) mod tests {
             links: Vec::new(),
             source: TicketSource::of(TicketSourceKind::You),
             rail: rail.into(),
+            x: None,
+            y: None,
             status: TicketStatus::Waiting,
             since: f64::from(number) * 10.0,
             looked: false,

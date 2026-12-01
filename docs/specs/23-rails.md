@@ -15,7 +15,7 @@ Sources (new files marked so):
 - `crates/nodus-actions/src/ticket_draft.rs` (new): Claude drafting a ticket, beside `draft.rs`. Also `dialog.rs` (the global action's hint, RAIL-145).
 - `crates/nodus-tools/src/schema.rs`, `server.rs`, `handlers.rs` (`RailTools`), `tests/fixtures/generate.mjs`, `tools.json`.
 - `crates/nodus-capture/src/targets.rs`, `submit.rs`.
-- `crates/nodus-ui/src/board/rails.rs` (new: the canvas's side), `ticket_drag.rs` (new: dragging a ticket to another rail), `rail_dialogs.rs` (new), `cards/rail.rs` (new: drawing a rail), `cards/ticket.rs` (new: a chip and the ticket card), `scene.rs` (`NodeKind::Rail`), `nodes.rs`, `cards/install.rs`, `render.rs`, `input.rs`, `menus.rs`, `mod.rs` (`new_button`), `canvas.rs`, `moments.rs`, `shapes.rs` (`attachable`), `overlays/ink/links.rs` (the transfer chip), `components/icon.rs` (`TrainTrack`), `shell/whats_new/slides.rs`.
+- `crates/nodus-ui/src/board/rails.rs` (new: the canvas's side), `ticket_drag.rs` (new: dragging a ticket to another rail or off onto the board, and where a let-go ticket lands), `rail_dialogs.rs` (new), `cards/rail.rs` (new: drawing a rail), `cards/ticket.rs` (new: a chip, a loose ticket's node and the ticket card), `scene.rs` (`NodeKind::Rail`, `NodeKind::Ticket`), `nodes.rs`, `cards/install.rs`, `render.rs`, `input.rs`, `menus.rs`, `mod.rs` (`new_button`), `canvas.rs`, `moments.rs`, `shapes.rs` (`attachable`), `overlays/ink/links.rs` (the transfer chip), `components/icon.rs` (`TrainTrack`), `shell/whats_new/slides.rs`.
 
 ## Data
 
@@ -31,13 +31,13 @@ Sources (new files marked so):
   - `cleared` is the ids of tickets that moved on whose places `Clear finished` took away (RAIL-033), at most 2000, oldest dropped first.
   - A board keeps at most 50 rails.
 - **RAIL-002** A new rail is `Rail` (`Rail 2`, `Rail 3`… when that name is taken on the board), 286×470, `simple`, pace 2, processor `fresh`.
-- **TICKET-001** A board's `tickets` sit in `state.json` beside `rails`, keyed by id, a lenient record map, left out while empty. `BoardTicket { id, number, title, brief, doneWhen?, needs?, brainNeeds?, links?, source, rail, status, since, looked?, tries?, reason?, report?, results?, sessions?, worktree?, copiedFrom?, passed?, step?, doneAt?, createdAt }`. Lists and optional fields are left out when empty.
+- **TICKET-001** A board's `tickets` sit in `state.json` beside `rails`, keyed by id, a lenient record map, left out while empty. `BoardTicket { id, number, title, brief, doneWhen?, needs?, brainNeeds?, links?, source, rail, x?, y?, status, since, looked?, tries?, reason?, report?, results?, sessions?, worktree?, copiedFrom?, passed?, step?, doneAt?, createdAt }`. Lists and optional fields are left out when empty.
   - `id` is a lowercase v4 UUID. `number` is its number on the board, shown `T-41` (TICKET-002).
   - `title` is a few words, up to 80 units. `brief` is the prompt, up to 8000. `doneWhen` is the checks that say it's done, at most 20 of up to 300 units each.
   - `needs` is the ids of the tickets it waits for, at most 20. `brainNeeds` maps those the brain set to its reason (up to 200 units).
   - `links` is spec IDs and file paths it's about, at most 20 of up to 300 units.
   - `source` is where it came from: `{ kind: you|note|session|rail, id?, title? }`. A session's has its id and title, a rail's (a copy, or a brain's split) the rail's id and name.
-  - `rail` is the rail it's on. `status` is `waiting`, `working`, `done` or `needsYou`. `since` is when it came onto that rail (ms).
+  - `rail` is the rail it's on. It's empty (`""`, still written, so a copy of Nodus from before keeps the ticket) while the ticket is loose on the board (TICKET-030), and then `x`, `y` are where its chip's top-left sits, in board units, rounded; they're left out on a ticket on a rail. `status` is `waiting`, `working`, `done` or `needsYou`. `since` is when it came onto that rail (ms).
   - `looked` is only `true`: on a rail with a brain, the brain has looked at it (RAIL-123).
   - `tries` counts its tries on this rail, 0…2. `reason` says why it needs the user, up to 300 units.
   - `report` is what its session last reported on this rail with `finish_ticket` (RAIL-133): `TicketReport { at, done, summary, checks?: [{ check, passed }], prs?: [url], sendTo?: [rail id] }`, `sendTo` being the rails its session picked for it to go on to (RAIL-148).
@@ -64,7 +64,7 @@ Sources (new files marked so):
   - `rails:change-ticket { ticketId, patch: { title?, brief?, doneWhen?, needs?, links? } }` → the ticket. `rails:remove-ticket { ticketId }`.
   - `rails:note-to-ticket { railId, noteIds }` → the tickets (TICKET-014). `rails:take-session { railId, sessionId, step? }` → the ticket (TICKET-015).
   - `rails:retry { ticketId, note? }`, `rails:mark-done { ticketId }` (RAIL-084).
-  - `rails:move-ticket { ticketId, railId }` → the ticket (TICKET-027).
+  - `rails:move-ticket { ticketId, railId }` → the ticket (TICKET-027, TICKET-034). `rails:ticket-to-board { ticketId, at: { x, y } }` → the ticket (TICKET-030, TICKET-031).
   - `rails:set-transfer { linkId, transfer }` (RAIL-102).
   - Errors: `That rail is gone`, `That ticket is gone`, `That link is gone`, and the ones each item names. On a server's board every one fails with `Rails aren’t on server boards yet` (RAIL-136).
 
@@ -121,7 +121,7 @@ Sources (new files marked so):
 - **RAIL-031** `What it does…` opens a dialog titled `What “<name>” does`, with a field (placeholder `For example: review the pull request, fix what you find, and approve it.`), the line `Each ticket’s session reads this first. Leave it empty and they just do the ticket.`, and `Cancel` and `Save` (⌘Enter, Ctrl+Enter elsewhere). Esc closes it. It saves the rail's `job`.
 - **RAIL-032** `Delete rail…` asks first: titled `Delete “<name>”?`, with `Its <n> tickets go with it. Sessions still working on them stop and go to the archive.` (`Its 1 ticket goes with it. …`; `It has no tickets.` with none), confirm `Delete`, red. ⌫ with one rail selected asks the same; with several, once for them all: `Delete <n> rails?`, with `Their <k> tickets go with them. Sessions still working on them stop and go to the archive.` (`Their 1 ticket goes with them. …`; `They have no tickets.` with none). Deleting it takes away the rail, its tickets (TICKET-025, each as `Delete ticket` does), its one session and its brain (archived, RAIL-142), and the links it held (SHAPE-031).
 - **RAIL-033** `Clear finished` takes off the rail the tickets that are done on it and the places of those that moved on (RAIL-048), as `Delete ticket` does for the done ones. Tickets that moved on stay where they are, and are only taken off this rail's diagram: this rail stays in their `passed`, and the rail's `cleared` keeps their ids so their places aren't drawn again.
-- **RAIL-034** While a sticky note or a session card is dragged and its centre is over a rail, the rail shows its hot style: its lane takes a 6% `accent` tint and a 1.5-unit dashed `accent` outline, as a frame's does (FRAME-015). Other things show nothing over it and land over it as dropped.
+- **RAIL-034** While a sticky note, a session card or a loose ticket (TICKET-034) is dragged and its centre is over a rail, the rail shows its hot style: its lane takes a 6% `accent` tint and a 1.5-unit dashed `accent` outline, as a frame's does (FRAME-015). Other things show nothing over it and land over it as dropped.
 
 ## Tickets
 
@@ -148,11 +148,11 @@ Sources (new files marked so):
   - The rail it left keeps a place (RAIL-048) only if it was done there (its `passed` says so); otherwise it just leaves.
   - A session still on it (waiting for the user mid-turn, or idle after a failed try) is stopped, so two never work in its worktree; a rail's one session lets go of it and stays.
   - The new rail's brain hears it arrived (RAIL-124). The command waits for the step under way, and the board is stepped at once after it (RAIL-053), so the new rail starts it when it's ready.
-- **TICKET-028** A `working` ticket can't be moved. Lifted, it gives only a little, as if held, no rail lights up, and a hint in the tooltip style under it says `It’s working. Wait for it, or use Mark done.`, staying 1.5 s after it's let go; `rails:move-ticket` refuses it with those words. Let go anywhere that isn't another rail (its own rail, the empty board, a card), a ticket springs back to its place with the board's glide (420 ms, ease out).
+- **TICKET-028** A `working` ticket can't be moved. Lifted, it gives only a little, as if held, no rail lights up, and a hint in the tooltip style under it says `It’s working. Wait for it, or use Mark done.`, staying 1.5 s after it's let go; `rails:move-ticket` and `rails:ticket-to-board` refuse it with those words. Let go over its own rail, the archive or the note pad (as a note is, BOARD-061), or anywhere while it works, a ticket springs back to its place with the board's glide (420 ms, ease out). Changed after 1.0.39: let go over open board, it sprang back too; now it lands loose there (TICKET-030).
 - **TICKET-020** Resting the pointer on a ticket for 500 ms shows its card beside it, until the pointer leaves both. The card is 320 wide and at most 420 tall, on `bg_elevated` with 12-unit corners and the large shadow, 14 units in:
   - `T-41` (the chip's stub style) and the title (14, semibold).
   - A line (12, `text_tertiary`): where it came from (`From you`, `From a sticky note`, `From “<session title>”`, `From “<rail>”’s brain`, `From T-38` for a copy), ` · ` and how long ago (`just now`, `5m ago`, `2h ago`, `3d ago`).
-  - Its state (12, `text_secondary`, with its status mark, RAIL-045): `Waiting for T-40` (the first need not met; `Waiting for T-40 and 2 more`), `Waiting for the brain`, `Waiting for its turn`, `Working` (`Working · second try`), `Done`, `Needs you: <reason>` in `status_waiting`, or `Paused at the usage limit`.
+  - Its state (12, `text_secondary`, with its status mark, RAIL-045): `Waiting for T-40` (the first need not met; `Waiting for T-40 and 2 more`), `Waiting for the brain`, `Waiting for its turn`, `Working` (`Working · second try`), `Done`, `Needs you: <reason>` in `status_waiting`, or `Paused at the usage limit`; a loose one that's waiting says `Not on a rail. Drop it on one to queue it.` (TICKET-031).
   - The brief (13/18, `text_primary`, at most 6 lines, cut with `…`).
   - `Done when`, each check with `○`, or `✓` / `✗` as its last report said.
   - `Needs`: a chip per need, `T-40`, with its title as the tooltip; a brain's in the purple words tone, its reason under the row in quotes (12, `text_tertiary`).
@@ -161,10 +161,31 @@ Sources (new files marked so):
   - `Been through`: its `passed` rails' names joined by ` → `, then the one it's on.
   - Empty sections are left out.
 - **TICKET-021** A click on a ticket opens its latest session in the session window (`AppState::open_terminal`), resuming it if it isn't running (SESS-145). A ticket with no session yet opens its card to edit (TICKET-023).
-- **TICKET-022** A right-click on a ticket opens its menu: `Open its session` (`Maximize2`, when it has one), `Edit ticket…` (`Pencil`), then `Retry` and `Retry with a note…` (`RotateCw`, while it needs you), `Mark done` (`Check`, unless done), then a separator and `Delete ticket` (red). A read-only board has none.
+- **TICKET-022** A right-click on a ticket opens its menu: `Open its session` (`Maximize2`, when it has one), `Edit ticket…` (`Pencil`), then `Retry` and `Retry with a note…` (`RotateCw`, while it needs you), `Mark done` (`Check`, unless done), then a separator and `Delete ticket` (red). A read-only board has none. A loose ticket's is shorter (TICKET-031).
 - **TICKET-023** The ticket card, to edit (`Edit ticket…`) or to check a draft, has fields: `Title` (one line), `Brief` (6 rows), `Done when` (one check a line; placeholder `One check a line, like: the export test passes`), `Needs` (TICKET-024) and `Links` (one line, comma-separated; placeholder `Spec IDs or files, like RAIL-061, src/export.rs`). Then a line for errors, and `Cancel` and `Save` (`Add ticket` for a draft), with ⌘Return (Ctrl+Return elsewhere) to save and Esc to close. Saving needs a title and a brief (`Give it a title and a brief`). A working ticket's changes reach its next try, not the turn under way.
 - **TICKET-024** `Needs` shows a chip per need with an `×` that takes it away, and `Add…`, a menu of the board's other tickets, this rail's first, as `T-40 · <title>`. A need that would make a loop is refused, from here and from the tools, with `That would make a loop: T-43 already waits for T-41`. A ticket can't need itself.
 - **TICKET-025** `Delete ticket` takes it off the board at once. Its sessions go to the archive (RAIL-142); one still working is stopped first. Tickets that needed it lose that need. Its worktree goes once its last session is removed from the board (RAIL-076).
+
+### Loose tickets
+
+- **TICKET-030** Let go with its chip's centre over open board (anywhere that isn't a rail, the archive or the note pad; a card, a note or a frame under it is open board too), a ticket leaves its rail and sits **loose** on the board, its chip's top-left where it was let go (`rails:ticket-to-board`, rounded). It's the same ticket as it was: its id, number, title, brief, checks, needs, links, status, results, sessions, worktree and `passed` stay, its `rail` is empty and it has `x`, `y` (TICKET-001).
+  - The rail it left drops it as a move does (TICKET-027): its diagram has no slot and no arrows for it, and keeps a place (RAIL-048) only if it was done there, whose tooltip says `T-41 → the board`.
+  - A session still on it is stopped as TICKET-027 stops one, and a rail's one session lets go of it.
+  - A working ticket can't go (TICKET-028).
+  - It's drawn where it was let go at once, with no glide.
+- **TICKET-031** A loose ticket is a scene node at z 0, with cards, views and docs: its chip (RAIL-044, RAIL-045), 124×44, with the small shadow of a thing on the board, ringed 2 units in `accent` while selected (the ring RAIL-048's click gives, held).
+  - It's a thing on the board like a note: selected by a press or a marquee (BOARD-186, BOARD-187), dragged with the selection, with the large shadow while it's dragged, and saved where it lands (`rails:ticket-to-board`, rounded). Dropped on the archive or the pad it goes back.
+  - ⌫ with loose tickets among the selection deletes them, as `Delete ticket` does (TICKET-025).
+  - Notes, views and drawings placed from then on keep clear of it (NOTE-005), and zoom to fit takes it in (BOARD-032).
+  - A click on it opens it as a click on a chip does (TICKET-021); a click that adds to the selection doesn't. Resting the pointer on it shows its card (TICKET-020).
+  - A right-click opens a ticket's menu (TICKET-022) without `Retry`, `Retry with a note…` and `Mark done`. Its `Delete ticket` takes the selected loose tickets when it's one of them (`Delete 3 tickets`).
+  - For now it isn't put in frames or groups, links don't hold it, and it shows no edge dots (14 SHAPE-060).
+- **TICKET-032** A loose ticket doesn't run: no session starts for it, it takes no rail's place (RAIL-052), and the rails leave its session alone (RAIL-062, RAIL-067). `rails:retry` and `rails:mark-done` refuse it with `It isn’t on a rail. Drop it on one first.`
+- **TICKET-033** Needs and a loose ticket, so no ticket on a rail waits for one that no rail will run:
+  - **To it.** A loose ticket holds nothing up (RAIL-050). Tickets on a rail that need it go on without it. The need stays on them (their card's `Needs` still lists it), and once it's back on a rail, those that haven't started wait for it again.
+  - **From it.** It keeps what it waits for. Its card lists them. Back on a rail, it waits there for them as RAIL-050 says, and the arrows to it are drawn again when they're on that rail.
+  - Its needs can be edited, and loops are refused, as any ticket's (TICKET-024).
+- **TICKET-034** A loose ticket let go with its chip's centre over a rail goes into that rail's queue through `rails:move-ticket` (TICKET-027): the rail it came from or any other, `waiting` there from now, after the ones already there, with its `x`, `y`, `tries`, `report`, `reason`, `looked` and `step` gone. While it's dragged over a rail, the rail shows its hot style (RAIL-034). It glides from where it was let go into its place there. Several let go together each go into the queue; only the one moved last glides.
 
 ## The diagram
 
@@ -176,13 +197,13 @@ Sources (new files marked so):
 - **RAIL-045** The status mark is a 7-unit dot: `text_tertiary` while waiting, `status_working` while working (breathing as a card's status dot does), `status_waiting` while it needs you (pulsing as a waiting card's does); and a 10-unit `Check` in `status_done` once done.
 - **RAIL-046** A waiting ticket whose needs aren't all met (RAIL-050) is drawn at 45% opacity.
 - **RAIL-047** A need's arrow runs from the middle of the bottom of the need's chip (or place) to the top of the ticket's: straight down in one column; else down into the gap under the need's row, across, then down, with 6-unit rounded bends, ending 12 from the middle of the ticket's top on the side it comes from, so it never meets the straight one or an arrow leaving that column. It never runs through another chip: when one is drawn between them in the ticket's column, it goes down, across the gap under the need's row to the 16-unit gap beside the ticket's column (on the need's side; left of it in one column, or right of the first column), down that gap to the gap over the ticket's row, across, and down into the ticket. No two arrows run along each other unless they leave the same need or come into the same point: runs across a row's gap that would overlap (or come within 16 of each other) take tracks 8 apart round the gap's middle, kept 12 from the chips (closer together when there are more), those leaving a need above those coming to one, then left to right; runs down a column's gap take lanes 6 apart the same way, kept 3 from the chips (`diagram::routes`). It's 1.25 units wide in `text_tertiary` at 70%, with a filled 6-unit arrowhead. One the brain set is dashed (4 on, 3 off) in the purple shape edge tone (RAIL-128).
-- **RAIL-048** Where a ticket that moved on to another rail was, a place stays so the diagram still reads, small, as a trace of where it was: the ID pill its chip folded down to (RAIL-110), 40×20 in the middle of its slot, with round ends, no fill and a 1-unit dashed `border_strong` edge (4 on, 3 off), reading `T-41` (11/14, tabular figures, `text_tertiary`). Resting the pointer on it says `T-41 → <rail>` in a tooltip, `<rail>` being where it went from here (the rail after this one in its `passed`, else the one it's on). It keeps its slot in rows and columns, so nothing moves when a ticket leaves, and its arrows, which leave from the pill's bottom. A click on it pans the board to the ticket where it is now and rings its chip in `accent` for a second.
+- **RAIL-048** Where a ticket that moved on to another rail was, a place stays so the diagram still reads, small, as a trace of where it was: the ID pill its chip folded down to (RAIL-110), 40×20 in the middle of its slot, with round ends, no fill and a 1-unit dashed `border_strong` edge (4 on, 3 off), reading `T-41` (11/14, tabular figures, `text_tertiary`). Resting the pointer on it says `T-41 → <rail>` in a tooltip, `<rail>` being where it went from here (the rail after this one in its `passed`, else the one it's on, or `the board` while it's loose there, TICKET-030). It keeps its slot in rows and columns, so nothing moves when a ticket leaves, and its arrows, which leave from the pill's bottom. A click on it pans the board to the ticket where it is now and rings its chip in `accent` for a second.
 
 ## Order
 
-- **RAIL-050** A need is met, for a ticket on a rail, when the needed ticket, or a copy of it (RAIL-104), has been done on that same rail (the rail is in its `passed`); or when it and all its copies are done wherever they are; or when it's no longer on the board. So a ticket runs after what it needs on every rail they both go through: Release merges in the order Code built.
+- **RAIL-050** A need is met, for a ticket on a rail, when the needed ticket, or a copy of it (RAIL-104), has been done on that same rail (the rail is in its `passed`); or when it and all its copies are done, or loose on the board (TICKET-033), wherever they are; or when it's no longer on the board. So a ticket runs after what it needs on every rail they both go through: Release merges in the order Code built.
 - **RAIL-051** A ticket is ready when it's `waiting`, all its needs are met, its rail isn't paused, and on a rail with a brain whose session is on the board, the brain has looked at it (`looked`, RAIL-123).
-- **RAIL-052** Ready tickets start oldest first (`since`, then number), while fewer than `pace` of the rail's tickets take a place. A `working` ticket takes one, and so does one that needs the user because its session is waiting for them mid-turn (RAIL-062); one that needs the user after failing doesn't.
+- **RAIL-052** Ready tickets start oldest first (`since`, then number), while fewer than `pace` of the rail's tickets take a place. A `working` ticket takes one, and so does one that needs the user because its session is waiting for them mid-turn (RAIL-062); one that needs the user after failing doesn't, and a loose one never does (TICKET-032).
 - **RAIL-053** The core steps a board's rails, starting what's ready, right after any change to its rails, tickets or links, after a status change of a session that works for a rail, and every 5 s while the app is open (`follow_rails`, spawned with the other loops in `Nodus::start`). Steps never run two at once, and a ticket is `working` in the store before its session starts, so it never starts twice. Archived projects and server boards aren't stepped.
 - **RAIL-054** A rail that's paused starts nothing; tickets already working go on.
 
@@ -245,6 +266,7 @@ Sources (new files marked so):
   - `Retry` (`rails:retry`) sets `tries` to 1 and makes it `working`, delivering `[Nodus] The user asked you to try T-41 again. Last time: <reason>. Check each “done when” again, then call finish_ticket.` (`Last time: …` left out without a reason). A ticket with no session yet (one that couldn't start) is `waiting` again instead, and starts as any other.
   - `Retry with a note…` opens a one-line field (placeholder `What should it do differently?`) and adds `\n\nThe user says: <note>` to that message.
   - `Mark done` (`rails:mark-done`) makes it done as RAIL-065 does, with what it has, and its rail's arrows act. It works on a waiting or working ticket too; a working one's session is stopped first.
+  - None of these is offered for a loose ticket, and `rails:retry` and `rails:mark-done` refuse one (TICKET-032).
 - **RAIL-085** The app keeps each session's last `StopFailure` (its payload's `error` and `last_assistant_message`) as `PromptInput::hook` (`prompts.rs`) passes it on, before the status machine takes it, so it's there when the turn's `done` reaches `follow_status`. A `Stop` or a `UserPromptSubmit` from the session forgets it. Spec 22's coordinator still reads a failed turn as an ended one.
 
 ## The usage limit
@@ -397,7 +419,9 @@ Code: `crates/nodus-domain/src/rail.rs` (`BoardTicket.view`, `key`, `url`; `Tick
 ## Not covered yet
 
 - Rails on a Nodus server's board (spec 18): `New rail` isn't offered there, and the server neither steps rails nor makes ticket worktrees.
-- ⌘Z for anything about rails and tickets; ⌘C of a rail or a ticket; rails in frames and groups.
+- ⌘Z for anything about rails and tickets; ⌘C of a rail or a ticket; rails and loose tickets in frames and groups.
+- Making a ticket from scratch on the board, and a ▶ on a loose ticket that runs it where it is: a loose ticket only comes from a rail, and runs once it's dropped on one (TICKET-030…TICKET-034).
+- Links to and from a loose ticket, and loose tickets in `list_board`, `list_rails` and `look_at_board`.
 - Reordering a rail by hand: a rail keeps its order (RAIL-041), and a ticket dragged onto one goes after the ones there (TICKET-027).
 - Choosing a rail's base branch: it's always the repository's default (RAIL-073).
 - A ticket's PR stacked on more than one need: it stacks on the last one done and merges the others in, so its pull request shows their changes until they merge (RAIL-072).
