@@ -593,11 +593,17 @@ impl BoardCanvas {
         ]
     }
 
-    /// DOC-025: a doc's menu, as far as the card goes: opening it comes
-    /// with the editor, and its Claude with Part 3. Remove acts on the
-    /// selected docs when this one is among them. A read-only board's has
-    /// `Copy path` only.
+    /// DOC-025: a doc's menu: `Open`, `Open in the session window`, then
+    /// where its file is, then taking it off; its Claude comes with Part 3.
+    /// Remove acts on the selected docs when this one is among them. A
+    /// read-only board's has `Open` and `Copy path` only.
     fn doc_menu(&self, doc: &nodus_domain::BoardDoc, folder: &str, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+        let open_id = doc.id.clone();
+        let open = item(me, "Open", Icon::FileText, move |c, cx| c.open_doc(&open_id, cx)).hint(keys("↩"));
+        let window_id = doc.id.clone();
+        let in_window = item(me, "Open in the session window", Icon::Maximize2, move |c, cx| {
+            c.doc_to_window(&window_id, cx);
+        });
         let copy = doc.path.clone();
         let copy_path = MenuItem::Item {
             label: "Copy path".into(),
@@ -608,7 +614,7 @@ impl BoardCanvas {
             on_select: Rc::new(move |_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))),
         };
         if self.read_only() {
-            return vec![copy_path];
+            return vec![open, copy_path];
         }
         let file = std::path::Path::new(folder).join(&doc.path);
         // Off while the file isn't there (DOC-056).
@@ -632,7 +638,7 @@ impl BoardCanvas {
         } else {
             vec![doc.id.clone()]
         };
-        [reveal, copy_path]
+        [open, in_window, MenuItem::Separator, reveal, copy_path]
             .into_iter()
             .chain(self.thing_items(&doc.id, me))
             .chain([

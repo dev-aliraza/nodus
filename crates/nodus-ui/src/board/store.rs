@@ -13,7 +13,7 @@ use nodus_domain::{
 
 use crate::state::AppState;
 use crate::terminal::actions::{PreviewFind, PreviewFindState};
-use crate::terminal::panes::{Panes, panes_for, remember};
+use crate::terminal::panes::{Panes, doc_pane, pane_doc, panes_for, remember};
 
 /// `unstickNotes`: stickers on cards leaving the board fall off, onto the
 /// board where an active card was, or back where they were from an archived one.
@@ -595,13 +595,37 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    /// A card that can be shown in the session window: on the board and not archived.
+    /// A card that can be shown in the session window: on the board and not
+    /// archived; or a doc on the board, by its pane's id (DOC-036).
     fn openable(&self, session_id: &str) -> bool {
-        self.board.as_ref().is_some_and(|b| {
-            b.cards
+        self.board.as_ref().is_some_and(|b| match pane_doc(session_id) {
+            Some(doc_id) => b.docs.iter().any(|d| d.id == doc_id),
+            None => b
+                .cards
                 .iter()
-                .any(|c| c.node.session_id == session_id && !c.node.archived)
+                .any(|c| c.node.session_id == session_id && !c.node.archived),
         })
+    }
+
+    /// DOC-035: a doc in the session window: its pane focused when it's on
+    /// show, beside the panes on show while there's room, else the window
+    /// on it (and what it was last beside).
+    pub fn open_doc_window(&mut self, doc_id: &str, cx: &mut Context<'_, Self>) {
+        let pane = doc_pane(doc_id);
+        if !self.openable(&pane) {
+            return;
+        }
+        let before = self.session_window.ids().to_vec();
+        // Beside the panes on show, the lists keep it with them (SPLIT-020).
+        let beside = self.session_window.contains(&pane) || self.session_window.has_room();
+        let alone = panes_for(&self.pane_lists(), &pane, |id| self.openable(id));
+        if self.session_window.show(&pane, alone) {
+            if beside {
+                self.remember_panes(&before);
+            }
+            self.preview_session_id = None;
+            cx.notify();
+        }
     }
 
     /// SPLIT-020: keeps what the window shows now, after it showed `before`.

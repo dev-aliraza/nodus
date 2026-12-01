@@ -10,6 +10,20 @@ pub const MAX_PANES: usize = 4;
 /// The narrowest share a column or row can be dragged to (SPLIT-012).
 const MIN_SHARE: f32 = 0.25;
 
+/// DOC-036: what a doc's pane is called among the sessions' ids, in the
+/// window and the lists a board keeps.
+const DOC_PANE: &str = "doc:";
+
+/// A doc's pane id (DOC-036).
+pub fn doc_pane(doc_id: &str) -> String {
+    format!("{DOC_PANE}{doc_id}")
+}
+
+/// The doc a pane shows, if it's a doc's (DOC-036).
+pub fn pane_doc(pane_id: &str) -> Option<&str> {
+    pane_id.strip_prefix(DOC_PANE)
+}
+
 /// The sessions on show in the session window, in order, and the focused one.
 /// Empty while the window is closed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -109,6 +123,18 @@ impl Panes {
     pub fn clear(&mut self) {
         self.ids.clear();
         self.focused = 0;
+    }
+
+    /// DOC-035: `id` shown: its pane focused when it's on show, a pane
+    /// beside the others while the window has room, else the window on
+    /// `alone` (what it was last beside, SPLIT-021). False when nothing
+    /// changed.
+    pub fn show(&mut self, id: &str, alone: Vec<String>) -> bool {
+        if self.contains(id) || self.has_room() {
+            return self.add(id);
+        }
+        *self = Self::open(alone, id);
+        true
     }
 }
 
@@ -248,6 +274,52 @@ mod tests {
         // A focus that didn't fit opens alone.
         let p = Panes::open(ids(&["a", "b", "c", "d", "e"]), "e");
         assert_eq!(p.ids(), ids(&["e"]).as_slice());
+    }
+
+    #[test]
+    fn doc_036_a_docs_pane_has_its_own_id() {
+        assert_eq!(doc_pane("d1"), "doc:d1");
+        assert_eq!(pane_doc("doc:d1"), Some("d1"));
+        assert_eq!(pane_doc("s1"), None, "a session's pane");
+    }
+
+    #[test]
+    fn doc_035_a_doc_opens_beside_the_panes_on_show_or_alone() {
+        // The window closed: on the doc, and what it was last beside.
+        let mut p = Panes::default();
+        assert!(p.show("doc:d", ids(&["s1", "doc:d"])));
+        assert_eq!(
+            (p.ids(), p.focused()),
+            (ids(&["s1", "doc:d"]).as_slice(), Some("doc:d"))
+        );
+        // Open with room: beside the others, focused.
+        let mut p = Panes::open(ids(&["s1", "s2"]), "s1");
+        assert!(p.show("doc:d", ids(&["doc:d"])));
+        assert_eq!(
+            (p.ids(), p.focused()),
+            (ids(&["s1", "s2", "doc:d"]).as_slice(), Some("doc:d"))
+        );
+        // On show: its pane is focused.
+        assert!(!p.show("doc:d", ids(&["doc:d"])), "in front already");
+        p.focus("s1");
+        assert!(p.show("doc:d", ids(&["doc:d"])));
+        assert_eq!(p.focused(), Some("doc:d"));
+        assert_eq!(p.len(), 3);
+        // Full: the window on the doc alone.
+        let mut p = Panes::open(ids(&["a", "b", "c", "d"]), "a");
+        assert!(p.show("doc:d", ids(&["doc:d"])));
+        assert_eq!(p.ids(), ids(&["doc:d"]).as_slice());
+    }
+
+    #[test]
+    fn doc_036_lists_keep_docs_beside_sessions() {
+        let openable = |id: &str| id != "gone";
+        let lists = remember(&[], &[], &ids(&["s1", "doc:d"]), openable);
+        assert_eq!(lists, vec![ids(&["s1", "doc:d"])]);
+        assert_eq!(panes_for(&lists, "doc:d", openable), ids(&["s1", "doc:d"]));
+        // A copy of Nodus that doesn't know the doc drops it.
+        let before_docs = |id: &str| pane_doc(id).is_none();
+        assert_eq!(panes_for(&lists, "s1", before_docs), ids(&["s1"]));
     }
 
     #[test]
