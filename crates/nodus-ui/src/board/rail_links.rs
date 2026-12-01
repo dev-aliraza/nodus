@@ -83,17 +83,15 @@ fn chip_measure(window: &Window) -> impl Fn(&str) -> f64 + use<> {
 }
 
 impl BoardCanvas {
-    /// RAIL-102: the transfer chip at a board point, and whether it can be
-    /// switched.
-    pub(crate) fn transfer_chip_at(&self, p: Point, window: &Window) -> Option<(String, bool)> {
+    /// RAIL-102: the arrow whose transfer chip is at a board point.
+    pub(crate) fn transfer_chip_at(&self, p: Point, window: &Window) -> Option<String> {
         let board = self.board.as_ref()?;
         let measure = chip_measure(window);
         board.links.iter().rev().find_map(|l| {
             let transfer = super::rails::transfer_of(board, l)?;
             let line = self.link_line(l)?;
             let r = chip_rect(chip_point(&line), measure(transfer_word(transfer)));
-            (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h)
-                .then(|| (l.id.clone(), BoardCanvas::transfer_switchable(board, l)))
+            (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h).then(|| l.id.clone())
         })
     }
 
@@ -117,7 +115,7 @@ impl BoardCanvas {
                 let line = self.link_line(l)?;
                 let word = transfer_word(transfer);
                 let r = chip_rect(chip_point(&line), measure(word));
-                let switchable = BoardCanvas::transfer_switchable(board, l);
+                let moves_alone = BoardCanvas::moves_alone(board, l);
                 Some(
                     div()
                         .id(gpui::ElementId::Name(format!("transfer-{}", l.id).into()))
@@ -139,13 +137,9 @@ impl BoardCanvas {
                         .line_height(px((16.0 * z) as f32))
                         .text_color(t.text_secondary)
                         .whitespace_nowrap()
-                        .cursor(if switchable {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .when(!switchable, |d| {
-                            d.tooltip(native_tooltip(nodus_board::rails::MUST_COPY.into()))
+                        .cursor(CursorStyle::PointingHand)
+                        .when(moves_alone, |d| {
+                            d.tooltip(native_tooltip(nodus_board::rails::MOVES_ALONE.into()))
                         })
                         .child(word)
                         .into_any_element(),

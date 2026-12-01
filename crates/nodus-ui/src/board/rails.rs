@@ -1435,10 +1435,10 @@ impl BoardCanvas {
         );
     }
 
-    /// RAIL-102: whether an arrow's chip can be switched: `copies` can't be
-    /// while its rail has other arrows to rails.
-    pub(crate) fn transfer_switchable(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> bool {
-        rails_after(board, link) <= 1
+    /// RAIL-102, RAIL-149: whether an arrow's chip says when it moves: a
+    /// `moves` one while its rail has other arrows to rails.
+    pub(crate) fn moves_alone(board: &BoardSnapshot, link: &nodus_domain::BoardLink) -> bool {
+        transfer_of(board, link) == Some(Transfer::Move) && rails_after(board, link) > 1
     }
 }
 
@@ -1556,10 +1556,16 @@ mod tests {
             None,
             "a new arrow's chip waits for the core to settle it"
         );
-        assert!(BoardCanvas::transfer_switchable(&board, &board.links[0]));
-        // A second arrow after `a`: `copies` can't be switched back.
+        assert!(
+            !BoardCanvas::moves_alone(&board, &board.links[0]),
+            "its rail's only arrow"
+        );
+        // RAIL-149: a second arrow after `a` leaves both as they are, and
+        // only the `moves` one says when it moves.
         board.links.push(link("ac", "a", "c", Some("copy")));
-        assert!(!BoardCanvas::transfer_switchable(&board, &board.links[0]));
+        assert_eq!(transfer_of(&board, &board.links[0]), Some(Transfer::Move));
+        assert!(BoardCanvas::moves_alone(&board, &board.links[0]));
+        assert!(!BoardCanvas::moves_alone(&board, &board.links[3]));
     }
 
     #[test]

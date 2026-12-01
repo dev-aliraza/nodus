@@ -1975,20 +1975,22 @@ async fn rails_send_finished_tickets_along_their_arrows() {
     );
     assert_eq!(kept.passed, vec![code.id.clone(), review.id.clone()]);
 
-    // RAIL-101, RAIL-102: a second rail after Code makes both arrows copy,
-    // and `move` is refused while it's there.
+    // RAIL-101, RAIL-102: a second rail after Code moves too, and either
+    // arrow switches.
     let release = named_rail(&nodus, &project.id, "Release", 2.0, RailProcessor::None).await;
     arrow(&nodus, &project.id, "code-release", &code.id, &release.id).await;
-    let err = rails
-        .set_transfer(&project.id, "code-review", Transfer::Move)
-        .await
-        .unwrap_err();
+    let board = nodus.board().load(&project.id).await.unwrap();
+    let transfer = |id: &str| board.links.iter().find(|l| l.id == id).unwrap().transfer;
     assert_eq!(
-        err.message(),
-        "A ticket can’t be in two places: with more than one rail after this one, every arrow copies."
+        (transfer("code-review"), transfer("code-release")),
+        (Some(Transfer::Move), Some(Transfer::Move))
     );
-    // RAIL-104: a ticket done on Code is copied to both, with the board's
-    // next numbers; the original stays done on Code.
+    for t in [Transfer::Copy, Transfer::Move] {
+        rails.set_transfer(&project.id, "code-review", t).await.unwrap();
+    }
+    // RAIL-149, RAIL-104: a ticket done on Code and sent along both arrows
+    // that move is copied to both, with the board's next numbers; the
+    // original stays done on Code.
     let three = rails
         .add_ticket(
             &project.id,
