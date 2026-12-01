@@ -115,7 +115,7 @@ impl BoardCanvas {
         let (links, target) = self.link_paints(&t);
         // SHAPE-060: the dots out from a thing's sides, and where a new
         // shape would go.
-        let edge_paint = self.edge_paint();
+        let edge_paint = self.edge_paint(window, cx);
         let dot_fill = t.bg_elevated;
         let drawing_shape = match &ink.gesture {
             Some(InkGesture::Shape {
