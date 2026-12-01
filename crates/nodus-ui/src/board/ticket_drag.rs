@@ -100,10 +100,11 @@ pub(crate) enum Landing {
 /// TICKET-027, TICKET-028, TICKET-030, TICKET-034: where a ticket let go
 /// with its chip at `chip`, its centre over `under`, lands: on another rail
 /// (any rail, for a loose one), loose where it is over open board (rounded),
-/// or back from its own rail, the archive or the pad. A working one
-/// always goes back.
+/// or back from its own rail, the archive or the pad. A working one goes
+/// back, unless it's loose, working where it is: that one moves on the
+/// board, and only onto a rail goes back (TICKET-038).
 pub(crate) fn landing(ticket: &BoardTicket, chip: Rect, under: Under) -> Landing {
-    if ticket.status == TicketStatus::Working {
+    if ticket.status == TicketStatus::Working && !(ticket.is_loose() && under == Under::Board) {
         return Landing::Back;
     }
     match under {
@@ -572,6 +573,18 @@ mod tests {
     fn ticket_028_a_working_ticket_always_goes_back() {
         let t = ticket("code", "working");
         for under in [Under::Board, Under::Away, Under::Rail("review".into())] {
+            assert_eq!(landing(&t, CHIP, under), Landing::Back);
+        }
+    }
+
+    #[test]
+    fn ticket_038_a_loose_ticket_working_where_it_is_moves_only_on_the_board() {
+        let t = ticket("", "working");
+        assert_eq!(
+            landing(&t, CHIP, Under::Board),
+            Landing::Board(Point { x: 612.0, y: -41.0 })
+        );
+        for under in [Under::Away, Under::Rail("code".into())] {
             assert_eq!(landing(&t, CHIP, under), Landing::Back);
         }
     }

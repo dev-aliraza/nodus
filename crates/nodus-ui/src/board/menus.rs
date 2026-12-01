@@ -97,6 +97,7 @@ impl BoardCanvas {
         let p = self.to_flow(at);
         let in_archive = self.in_dock(p);
         let in_section = self.in_section(p);
+        let on_server = self.on_server(cx);
         let me = cx.entity().downgrade();
         let mut items = vec![
             disabled(
@@ -154,9 +155,17 @@ impl BoardCanvas {
                 in_archive || self.read_only(),
             ),
         ];
-        // DOC-061: the New doc dialog, the card's top left at p. Docs aren't
-        // on a server's board yet (DOC-006).
-        if !self.on_server(cx) {
+        if !on_server {
+            // TICKET-035: a ticket made here, loose, through its card; not
+            // on a server's board, which has no rails (RAIL-136).
+            items.push(disabled(
+                item(&me, "New ticket here…", Icon::Ticket, move |c, cx| {
+                    c.new_ticket_here(p, cx);
+                }),
+                in_archive || self.read_only(),
+            ));
+            // DOC-061: the New doc dialog, the card's top left at p. Docs
+            // aren't on a server's board yet (DOC-006).
             items.push(disabled(
                 item(&me, "New doc here…", Icon::FileText, move |c, cx| {
                     c.open_doc_dialog(Some(p), cx);
