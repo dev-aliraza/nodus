@@ -13,7 +13,7 @@ use super::{
     BoardEnv, CardActions, Resized, StackView, TerminalHost, Z, archive_zone, note, note_pad, session_card, shape, tile,
 };
 use crate::board::nodes::{
-    self, ArchiveNode, BoardActions, BoardCx, CardNode, GoalNode, NodeRenderers, NoteNode, PadNode, ShapeNode,
+    self, ArchiveNode, BoardActions, BoardCx, CardNode, DocNode, GoalNode, NodeRenderers, NoteNode, PadNode, ShapeNode,
     StackPlace, TileNode,
 };
 use crate::parity;
@@ -448,6 +448,11 @@ impl NodeRenderers for CardRenderers {
     fn goal(&self, node: GoalNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
         let env = env(board, node.node.zoom, window, cx);
         super::goal::render(&env, &node, window, cx)
+    }
+
+    fn doc(&self, node: DocNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
+        let env = env(board, node.node.zoom, window, cx);
+        super::doc::render(&env, &node, window, cx)
     }
 
     fn wake(&self, session_id: &str, cx: &mut App) {

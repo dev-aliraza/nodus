@@ -316,6 +316,7 @@ impl Moments {
         ids.extend(board.links.iter().map(|l| l.id.clone()));
         ids.extend(board.notes.iter().map(|n| n.id.clone()));
         ids.extend(board.views.iter().map(|v| v.id.clone()));
+        ids.extend(board.docs.iter().map(|d| d.id.clone()));
         let first = !self.seeded;
         self.seeded = true;
         if !first && !still {
@@ -456,6 +457,9 @@ impl Moments {
                 _ => {}
             }
         }
+        // DOC-026: a doc pops in. One a session puts up is put down as a
+        // note is, with the tools that put it up (Part 4).
+        pops.extend(board.docs.iter().filter(|d| is_new(&d.id)).map(|d| d.id.clone()));
         for c in board
             .cards
             .iter()
@@ -854,6 +858,7 @@ mod tests {
             coordinator: None,
             rails: vec![],
             tickets: vec![],
+            docs: vec![],
             viewport: None,
             offline: false,
         }

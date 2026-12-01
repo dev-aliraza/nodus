@@ -140,6 +140,15 @@ pub struct GoalNode<'a> {
     pub running: Option<nodus_domain::SessionStatus>,
 }
 
+/// A doc card (spec 24): the doc, what its face says once its file has
+/// been read, and its status line with whether the file is gone (DOC-022).
+pub struct DocNode<'a> {
+    pub node: NodeState,
+    pub doc: &'a nodus_domain::BoardDoc,
+    pub face: Option<nodus_domain::DocFace>,
+    pub status: (String, bool),
+}
+
 /// The archive frame: the folded stack, or the open panel.
 pub struct ArchiveNode {
     pub node: NodeState,
@@ -508,6 +517,12 @@ pub trait NodeRenderers: 'static {
     fn goal(&self, node: GoalNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
         let _ = (board, window);
         placeholder(&node.node, node.goal.title.clone(), cx)
+    }
+
+    /// A doc card (spec 24).
+    fn doc(&self, node: DocNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
+        let _ = (board, window);
+        placeholder(&node.node, node.doc.path.clone(), cx)
     }
 
     /// `ViewNode` (spec 04): the views' own renderer ([`ViewRenderer`])

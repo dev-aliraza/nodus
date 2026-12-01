@@ -106,6 +106,8 @@ impl AppState {
                         state.selection.clear();
                     }
                     state.board = Some(board);
+                    // DOC-050: and its docs' files.
+                    state.read_doc_files(cx);
                 }
                 state.board_loading = false;
                 cx.notify();

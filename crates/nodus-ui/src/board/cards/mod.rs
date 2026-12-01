@@ -26,6 +26,7 @@ pub mod anim;
 pub mod archive_zone;
 pub mod border;
 pub mod coordinator;
+pub mod doc;
 pub mod drawer;
 pub mod expanded_card;
 pub mod goal;

@@ -67,6 +67,10 @@ pub enum NodeKind {
     Goal {
         index: usize,
     },
+    /// Index into the board's docs (DOC-020).
+    Doc {
+        index: usize,
+    },
     /// Index into the board's rails (RAIL-020): an area under the cards,
     /// drawn as tall as its diagram needs (RAIL-029).
     Rail {
@@ -278,7 +282,8 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
                 .iter()
                 .filter(|v| inside(super::layout::rect_at(Point { x: v.x, y: v.y }, view_size(v))))
                 .count()
-            + board.shapes.iter().filter(|s| inside(s.rect())).count();
+            + board.shapes.iter().filter(|s| inside(s.rect())).count()
+            + board.docs.iter().filter(|d| inside(d.rect())).count();
         out.push(FlowNode {
             kind: NodeKind::Section { index, count, status },
             position: match (live, p) {
@@ -562,6 +567,30 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             clip: None,
         });
     }
+    // DOC-020: doc cards, with cards, notes and views at z 0.
+    for (index, doc) in board.docs.iter().enumerate() {
+        let p = prev_by_id.get(doc.id.as_str());
+        let held_here = p.is_some_and(|p| p.dragging || busy.contains(&doc.id));
+        out.push(FlowNode {
+            id: doc.id.clone(),
+            kind: NodeKind::Doc { index },
+            position: match p {
+                Some(p) if held_here => p.position,
+                _ => Point { x: doc.x, y: doc.y },
+            },
+            size: Size {
+                w: nodus_domain::BoardDoc::W,
+                h: nodus_domain::BoardDoc::H,
+            },
+            hidden: false,
+            z: 0,
+            draggable: true,
+            selectable: true,
+            selected: selected_of(&doc.id),
+            dragging: dragging_of(&doc.id),
+            clip: None,
+        });
+    }
     // SHAPE-001: shapes, oldest first, over the views and under the notes;
     // stickers with the notes, so one stuck on a card shows over it.
     for (index, shape) in board.shapes.iter().enumerate() {
@@ -724,6 +753,7 @@ mod tests {
             coordinator: None,
             rails: vec![],
             tickets: vec![],
+            docs: vec![],
             viewport: None,
             offline: false,
         }
@@ -788,6 +818,35 @@ mod tests {
         assert_eq!(get(&nodes, NOTEPAD_ID).position, Point { x: 0.0, y: 386.0 });
         assert_eq!(get(&nodes, "draft").position, Point { x: 64.0, y: 438.0 });
         assert_eq!(get(&nodes, "s").z, -2);
+    }
+
+    #[test]
+    fn doc_020_doc_023_a_doc_is_a_thing_on_the_board_at_z_0() {
+        let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
+        b.docs.push(nodus_domain::BoardDoc {
+            id: "d".into(),
+            path: "docs/intent.md".into(),
+            x: 900.0,
+            y: 40.0,
+            expanded: None,
+            w: None,
+            h: None,
+            session_id: None,
+            from: None,
+            created_at: 1.0,
+            extra: Map::new(),
+        });
+        let stack = closed_stack(&b);
+        let nodes = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        let d = get(&nodes, "d");
+        assert_eq!(d.kind, NodeKind::Doc { index: 0 });
+        assert_eq!(d.position, Point { x: 900.0, y: 40.0 });
+        assert_eq!(d.size, Size { w: 214.0, h: 160.0 });
+        assert_eq!(d.z, 0);
+        assert!(d.draggable && d.selectable);
+        // Frames and groups take it, and links hold it (DOC-023).
+        assert!(crate::board::frames::groupable(d));
+        assert!(crate::board::shapes::attachable(d));
     }
 
     #[test]
