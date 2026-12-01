@@ -2692,6 +2692,232 @@ async fn rails_pass_tickets_on_or_take_them_in_one_session() {
     world.stop(nodus).await;
 }
 
+/// Waits until a session's queue holds `count` prompts.
+async fn queued(events: &mut Events, session_id: &str, count: usize) {
+    events
+        .until(|e| matches!(e, Event::Queue { session_id: s, items } if s == session_id && items.len() == count))
+        .await;
+}
+
+/// A session's turn ends on a Stop hook that asks for a reply (16
+/// QUEUE-008): the prompt the host hands over, if it hands one.
+async fn stop_for_reply(world: &World, session_id: &str) -> Option<String> {
+    let (port, token) = hook_target(&world.env_of(session_id));
+    let (status, body) = post(
+        port,
+        &format!("/hook?evt=Stop&sid={session_id}&reply=1"),
+        &[("Authorization", &format!("Bearer {token}"))],
+        "{}",
+    )
+    .await;
+    if status != 200 {
+        return None;
+    }
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    answer["reason"].as_str().map(str::to_owned)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_one_session_keeps_a_late_report_off_the_ticket_handed_over_after_it() {
+    use nodus_core::domain::{RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let release = named_rail(&nodus, &project.id, "Release", 2.0, RailProcessor::Session).await;
+    let merge = rails
+        .add_ticket(
+            &project.id,
+            &release.id,
+            &new_ticket("Merge #88", "Merge it.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let cut = rails
+        .add_ticket(
+            &project.id,
+            &release.id,
+            &new_ticket("Release v1.0.39", "Cut it.", &[], &[&merge.id]),
+        )
+        .await
+        .unwrap();
+    let session = ticket_until(&nodus, &project.id, &merge.id, |t| !t.sessions.is_empty())
+        .await
+        .sessions[0]
+        .clone();
+    events.printed(&session, "stand-in ready").await;
+    let (port, token) = hook_target(&world.env_of(&session));
+
+    // RAIL-062: T-1's turn waits for the user, who marks it done (RAIL-084).
+    // It wasn't `working`, so its session goes on.
+    hook(port, &token, &session, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    hook(
+        port,
+        &token,
+        &session,
+        "PermissionRequest",
+        &json!({ "tool_name": "Bash" }),
+    )
+    .await;
+    ticket_until(&nodus, &project.id, &merge.id, |t| t.status == TicketStatus::NeedsYou).await;
+    rails.mark_done(&project.id, &merge.id).await.unwrap();
+    // RAIL-068: T-2 is ready, and handed to the session mid-turn: its prompt
+    // waits in the session's queue (16 QUEUE-013).
+    let handed = ticket_until(&nodus, &project.id, &cut.id, |t| !t.sessions.is_empty()).await;
+    assert_eq!(
+        (handed.status, handed.sessions),
+        (TicketStatus::Working, vec![session.clone()])
+    );
+    queued(&mut events, &session, 1).await;
+
+    // T-1's turn goes on and reports late: never on T-2.
+    hook(port, &token, &session, "PostToolUse", &json!({ "tool_name": "Bash" })).await;
+    let late = tool(
+        port,
+        &token,
+        &session,
+        "finish_ticket",
+        json!({ "done": true, "summary": "Merged #88." }),
+    )
+    .await;
+    assert_eq!(
+        late,
+        Err("finish_ticket is only for a session working on a ticket".to_owned())
+    );
+    let waiting = ticket_now(&nodus, &project.id, &cut.id).await.unwrap();
+    assert_eq!((waiting.status, waiting.report), (TicketStatus::Working, None));
+
+    // T-1's turn ends, and the Stop hook hands T-2's prompt over (QUEUE-005).
+    let handed_over = stop_for_reply(&world, &session).await.unwrap_or_default();
+    assert!(
+        handed_over.contains("[Nodus] Ticket T-2 on the rail “Release”: Release v1.0.39"),
+        "{handed_over}"
+    );
+    // RAIL-064: T-2 is judged by its own turn, which ends with no report: a
+    // failed try, so its second is delivered (RAIL-081).
+    hook(port, &token, &session, "Stop", &json!({})).await;
+    events.status(&session, SessionStatus::Done, true).await;
+    events.printed(&session, "[Nodus] T-2 isn’t finished").await;
+    let retried = ticket_until(&nodus, &project.id, &cut.id, |t| t.tries == 2).await;
+    assert_eq!(
+        (retried.status, retried.report, retried.results.summary),
+        (TicketStatus::Working, None, None)
+    );
+
+    // Its second turn reports on T-2, and makes it done.
+    hook(port, &token, &session, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    let finished = tool(
+        port,
+        &token,
+        &session,
+        "finish_ticket",
+        json!({ "done": true, "summary": "Cut v1.0.39." }),
+    )
+    .await;
+    assert_eq!(finished, Ok(json!({ "ok": true, "ticket": "T-2" })));
+    hook(port, &token, &session, "Stop", &json!({})).await;
+    let done = ticket_until(&nodus, &project.id, &cut.id, |t| t.status == TicketStatus::Done).await;
+    assert_eq!(done.results.summary.as_deref(), Some("Cut v1.0.39."));
+    let merged = ticket_now(&nodus, &project.id, &merge.id).await.unwrap();
+    assert_eq!((merged.status, merged.results.summary), (TicketStatus::Done, None));
+
+    world.stop(nodus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rails_one_session_gives_a_ticket_the_stop_hook_hands_over_its_own_turn() {
+    use nodus_core::domain::{RailProcessor, TicketStatus};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let mut events = Events::new(&nodus);
+    let rails = nodus.rails();
+    let release = named_rail(&nodus, &project.id, "Release", 2.0, RailProcessor::Session).await;
+    let stuck = rails
+        .add_ticket(
+            &project.id,
+            &release.id,
+            &new_ticket("Fix the stuck card", "Fix it.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let docs = rails
+        .add_ticket(
+            &project.id,
+            &release.id,
+            &new_ticket("Open doc cards", "Open them.", &[], &[]),
+        )
+        .await
+        .unwrap();
+    let session = ticket_until(&nodus, &project.id, &stuck.id, |t| !t.sessions.is_empty())
+        .await
+        .sessions[0]
+        .clone();
+    events.printed(&session, "stand-in ready").await;
+    let (port, token) = hook_target(&world.env_of(&session));
+
+    // RAIL-081, RAIL-082: T-1's two tries end with no report, so it needs the
+    // user, and T-2 is delivered into the session between turns.
+    turn(&world, &mut events, &session, "Stop", json!({})).await;
+    events.printed(&session, "[Nodus] T-1 isn’t finished").await;
+    turn(&world, &mut events, &session, "Stop", json!({})).await;
+    events
+        .printed(&session, "[Nodus] Ticket T-2 on the rail “Release”: Open doc cards")
+        .await;
+    ticket_until(&nodus, &project.id, &stuck.id, |t| t.status == TicketStatus::NeedsYou).await;
+    hook(port, &token, &session, "UserPromptSubmit", &json!({ "prompt": "go" })).await;
+    events.status(&session, SessionStatus::Working, true).await;
+    // RAIL-084: the user retries T-1 while T-2's turn runs: its prompt waits
+    // in the session's queue (16 QUEUE-013).
+    rails.retry(&project.id, &stuck.id, None).await.unwrap();
+    queued(&mut events, &session, 1).await;
+
+    // RAIL-068: T-2's turn reports on T-2.
+    let finished = tool(
+        port,
+        &token,
+        &session,
+        "finish_ticket",
+        json!({ "done": true, "summary": "Opened doc cards." }),
+    )
+    .await;
+    assert_eq!(finished, Ok(json!({ "ok": true, "ticket": "T-2" })));
+    // T-2's turn ends as the Stop hook hands T-1's retry over (QUEUE-005),
+    // with no `done` between them: T-2 is done.
+    let handed_over = stop_for_reply(&world, &session).await.unwrap_or_default();
+    assert!(
+        handed_over.contains("[Nodus] The user asked you to try T-1 again."),
+        "{handed_over}"
+    );
+    let done = ticket_until(&nodus, &project.id, &docs.id, |t| t.status == TicketStatus::Done).await;
+    assert_eq!(done.results.summary.as_deref(), Some("Opened doc cards."));
+
+    // The turn the Stop hook handed over is T-1's: its report is taken, and
+    // T-1 is done at its end. No ticket is left working.
+    let finished = tool(
+        port,
+        &token,
+        &session,
+        "finish_ticket",
+        json!({ "done": true, "summary": "Fixed the stuck card." }),
+    )
+    .await;
+    assert_eq!(finished, Ok(json!({ "ok": true, "ticket": "T-1" })));
+    hook(port, &token, &session, "Stop", &json!({})).await;
+    events.status(&session, SessionStatus::Done, true).await;
+    let fixed = ticket_until(&nodus, &project.id, &stuck.id, |t| t.status == TicketStatus::Done).await;
+    assert_eq!(fixed.results.summary.as_deref(), Some("Fixed the stuck card."));
+    let board = nodus.board().load(&project.id).await.unwrap();
+    assert!(
+        board.tickets.iter().all(|t| t.status == TicketStatus::Done),
+        "{:#?}",
+        board.tickets
+    );
+
+    world.stop(nodus).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
     let world = World::new().await;

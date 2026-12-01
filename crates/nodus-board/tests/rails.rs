@@ -715,6 +715,52 @@ async fn rail_084_retry_and_mark_done() {
     );
 }
 
+#[tokio::test]
+async fn rail_068_a_rails_session_works_on_a_ticket_from_the_turn_its_prompt_starts() {
+    let f = Fixture::new();
+    let r = rail(&f);
+    let one = add(&f, &r.id, "Merge it");
+    let two = add(&f, &r.id, "Cut the release");
+    f.put(node(A, json!({ "rail": r.id, "ticket": one.id, "createdByApp": true })));
+    f.store.update(|s| {
+        let board = s.board_mut("p");
+        for id in [&one.id, &two.id] {
+            let t = board.tickets.get_mut(id).unwrap();
+            t.status = TicketStatus::Working;
+            t.sessions = vec![A.into()];
+        }
+    });
+    let works_on = |f: &Fixture| f.node(A).unwrap().ticket();
+    // A prompt of no ticket, or of the one it works on, changes nothing.
+    assert_eq!(f.board.turn_started(A, "go"), None);
+    let retry = "[Nodus] T-1 isn’t finished: you said it isn’t done: x. Have one more go";
+    assert_eq!(f.board.turn_started(A, retry), None);
+    // T-2's prompt: the turn is T-2's, after T-1's.
+    let prompt = "[Nodus] Ticket T-2 on the rail “Rail”: Cut the release\n\nCut the release";
+    assert_eq!(
+        f.board.turn_started(A, prompt),
+        Some(("p".to_owned(), Some(one.id.clone())))
+    );
+    assert_eq!(works_on(&f), Some(two.id.clone()));
+    // A ticket that no longer takes a place isn't taken up again.
+    f.store
+        .update(|s| s.board_mut("p").tickets.get_mut(&one.id).unwrap().status = TicketStatus::Done);
+    let again = "[Nodus] The user asked you to try T-1 again. Check each “done when” again, then call finish_ticket.";
+    assert_eq!(
+        f.board.turn_started(A, again),
+        Some(("p".to_owned(), Some(two.id.clone())))
+    );
+    assert_eq!(works_on(&f), Some(two.id.clone()));
+    // Handed over between turns, it's the ticket at once; a session that
+    // doesn't work for a rail takes none.
+    f.board.hand_ticket_to("p", A, &one.id);
+    assert_eq!(works_on(&f), Some(one.id.clone()));
+    f.put(node(B, json!({ "createdByApp": true })));
+    f.board.hand_ticket_to("p", B, &two.id);
+    assert_eq!(f.board.turn_started(B, prompt), None);
+    assert_eq!(f.node(B).unwrap().ticket(), None);
+}
+
 /// A rail with a brain: `B`, a session on the board working for it.
 fn brain_rail(f: &Fixture) -> BoardRail {
     let r = rail(f);
