@@ -32,13 +32,13 @@
 //!                                                  middle without x, y), or its card shown
 //!                                                  when the file has one: {docId, card, x, y}
 //! {"cmd":"node","id":"…"}                        a node's box in the window as placed now
-//!                                                  (points): {x, y, w, h, z, open}
+//!                                                  (points): {x, y, w, h, z, open, selected}
 //! {"cmd":"doc-editor","id":"…"}                  a doc's editor as last drawn: {text, sel,
 //!                                                  rows: [{start, end, marks, x, y, w, h}], save,
 //!                                                  message, focused, raw, ask: {kind: bar |
 //!                                                  selection | write, x, y} (what floats over the
 //!                                                  text), claude (its turn under way), claudeId}
-//! {"cmd":"pick","label":"Restore to board"}       the open context menu's row, chosen
+//! {"cmd":"pick","label":"Restore to board"}       the open context menu's row or tile, chosen
 //! {"cmd":"wait","ms":300}
 //! {"cmd":"idle"}                                    until the window stops drawing
 //! {"cmd":"screenshot","path":"/…/scene.light.rust.png"}
@@ -620,7 +620,8 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     .as_ref()
                     .and_then(|b| b.docs.iter().find(|d| d.id == id))
                     .map(nodus_domain::BoardDoc::is_open);
-                Some(json!({ "x": x, "y": y, "w": w, "h": h, "z": z, "open": open }))
+                let selected = canvas.node(&id).is_some_and(|n| n.selected);
+                Some(json!({ "x": x, "y": y, "w": w, "h": h, "z": z, "open": open, "selected": selected }))
             })
             .ok_or_else(|| format!("no node {id}"))
         }
@@ -681,7 +682,7 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                 }))
             })?
         }
-        // The open context menu's row with this label, chosen as a click
+        // The open context menu's row or tile with this label, chosen as a click
         // chooses it (closes, then runs); the labels when there's none.
         "pick" => {
             let want = command
@@ -698,22 +699,25 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     .as_ref()
                     .map(|m| m.items.clone())
                     .unwrap_or_default();
-                let mut labels = Vec::new();
-                for item in items {
-                    if let crate::components::context_menu::MenuItem::Item {
+                use crate::components::context_menu::MenuItem;
+                let choices = items.into_iter().flat_map(|item| match item {
+                    MenuItem::Item {
                         label,
                         disabled,
                         on_select,
                         ..
-                    } = item
-                    {
-                        if label.as_ref() == want && !disabled {
-                            layer.update(cx, |l, cx| l.close(window, cx));
-                            on_select(window, cx);
-                            return Ok(Value::Null);
-                        }
-                        labels.push(label.to_string());
+                    } => vec![(label, (!disabled).then_some(on_select))],
+                    MenuItem::Tiles(tiles) => tiles.into_iter().map(|t| (t.label, Some(t.on_select))).collect(),
+                    MenuItem::Separator | MenuItem::Custom(_) => Vec::new(),
+                });
+                let mut labels = Vec::new();
+                for (label, on_select) in choices {
+                    if let Some(on_select) = on_select.filter(|_| label.as_ref() == want) {
+                        layer.update(cx, |l, cx| l.close(window, cx));
+                        on_select(window, cx);
+                        return Ok(Value::Null);
                     }
+                    labels.push(label.to_string());
                 }
                 Err(format!("no item {want:?} in {labels:?}"))
             })?

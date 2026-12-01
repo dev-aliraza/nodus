@@ -115,7 +115,7 @@ impl BoardCanvas {
         let (links, target) = self.link_paints(&t);
         // SHAPE-060: the dots out from a thing's sides, and where a new
         // shape would go.
-        let edge_paint = self.edge_paint();
+        let edge_paint = self.edge_paint(window, cx);
         let dot_fill = t.bg_elevated;
         let drawing_shape = match &ink.gesture {
             Some(InkGesture::Shape {
@@ -209,7 +209,7 @@ impl BoardCanvas {
         let input = self.render_label_input(&t, window, cx);
         let link_labels = self.render_link_labels(&t, window, cx);
         // RAIL-102, RAIL-110: arrows' transfer chips, and tickets riding them.
-        let transfers = self.render_link_transfers(&t, window);
+        let transfers = self.render_link_transfers(&t, window, cx);
         let pills = self.render_transit_pills(&t);
         div()
             .absolute()
