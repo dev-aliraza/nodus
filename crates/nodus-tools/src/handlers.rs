@@ -73,10 +73,11 @@ pub trait CoordinatorTools: Send + Sync {
 }
 
 /// What the rail tools ask of nodus-core (RAIL-053): a step of the board's
-/// rails once tickets were put on one, so they start at once; and a rail's
-/// brain's tools (RAIL-134), which step it too, and deliver a retry.
+/// rails once tickets were put on one or taken off, so the ready ones start
+/// at once; and a rail's brain's tools (RAIL-134), which step it too, and
+/// deliver a retry.
 pub trait RailTools: Send + Sync {
-    fn tickets_added(&self, project_id: &str);
+    fn tickets_changed(&self, project_id: &str);
     fn brain_tool<'a>(&'a self, brain: &'a str, tool: &'a str, args: &'a Value)
     -> BoxFuture<'a, Result<Value, String>>;
 }
@@ -355,9 +356,21 @@ impl BoardToolHandlers for StoreHandlers {
         }
         let added = self.board.add_tickets_from(project_id, self_id, args)?;
         if let Some(rails) = &self.rails {
-            rails.tickets_added(project_id);
+            rails.tickets_changed(project_id);
         }
         Ok(added)
+    }
+
+    /// RAIL-150, RAIL-136: as `Delete ticket` does, so the rail steps on.
+    fn delete_ticket(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Err(nodus_board::rails::NOT_ON_SERVERS.into());
+        }
+        let deleted = self.board.delete_ticket_from(project_id, self_id, args)?;
+        if let Some(rails) = &self.rails {
+            rails.tickets_changed(project_id);
+        }
+        Ok(deleted)
     }
 
     /// RAIL-133

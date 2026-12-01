@@ -287,6 +287,8 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
         // RAIL-130: rails, after the drawing tools.
         "list_rails",
         "add_tickets",
+        // RAIL-150
+        "delete_ticket",
         "create_view",
         "update_view",
         "get_view",
@@ -354,6 +356,12 @@ async fn tools_keep_finish_ticket_to_a_ticket_session() {
     );
     let reply = call(&server, "s1", "add_tickets", Some(json!({ "tickets": [] }))).await;
     assert_eq!(text(&reply), "Rails aren’t on server boards yet");
+    // RAIL-150: nor can it delete one, from any session.
+    for session in ["s1", TICKET, BRAIN] {
+        let reply = call(&server, session, "delete_ticket", Some(json!({ "ticket": "T-1" }))).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(text(&reply), "Rails aren’t on server boards yet");
+    }
 }
 
 #[test]
@@ -374,6 +382,7 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__erase_from_board",
             "mcp__nodus__list_rails",
             "mcp__nodus__add_tickets",
+            "mcp__nodus__delete_ticket",
             "mcp__nodus__create_view",
             "mcp__nodus__update_view",
             "mcp__nodus__get_view",
@@ -642,7 +651,7 @@ async fn tools_say_the_board_isnt_there_before_handlers_are_given() {
     let reply = call_none(&server).await;
     assert_eq!(reply["result"]["content"][0]["text"], "The board is not available");
     let tools = server.answer(RUN, &json!({ "id": 1, "method": "tools/list" })).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
 }
 
 async fn call_none(server: &McpServer<Mock>) -> Value {
@@ -830,7 +839,7 @@ fn fixtures() -> Value {
 fn the_config_and_rules_are_0_9_4s() {
     let fixtures = fixtures();
     assert_eq!(fixtures["mcpConfig"], BOARD_MCP_CONFIG);
-    assert_eq!(fixtures["toolRules"], json!(BOARD_TOOL_RULES));
+    assert_eq!(fixtures["toolRules"], json!(BOARD_TOOL_RULES.as_slice()));
 }
 
 #[tokio::test]

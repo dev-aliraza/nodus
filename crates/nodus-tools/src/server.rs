@@ -91,6 +91,10 @@ pub trait BoardToolHandlers: Send + Sync {
     fn add_tickets(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
         Err(nodus_board::rails::NOT_ON_SERVERS.into())
     }
+    /// RAIL-150: `delete_ticket`.
+    fn delete_ticket(&self, _project_id: &str, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
+        Err(nodus_board::rails::NOT_ON_SERVERS.into())
+    }
     /// RAIL-133: `finish_ticket`.
     fn finish_ticket(&self, _self_id: &str, _args: &Value) -> Result<Value, ToolError> {
         Err(nodus_board::rails::NOT_ON_A_TICKET.into())
@@ -190,6 +194,9 @@ impl<H: BoardToolHandlers + ?Sized> BoardToolHandlers for Arc<H> {
     }
     fn add_tickets(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         (**self).add_tickets(project_id, self_id, args)
+    }
+    fn delete_ticket(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        (**self).delete_ticket(project_id, self_id, args)
     }
     fn finish_ticket(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         (**self).finish_ticket(self_id, args)
@@ -475,9 +482,10 @@ impl<H: BoardToolHandlers> McpServer<H> {
             "draw_on_board" => handlers.draw_on_board(&project_id, session_id, args),
             "update_drawing" => handlers.update_drawing(&project_id, session_id, args),
             "erase_from_board" => handlers.erase_from_board(&project_id, session_id, args),
-            // RAIL-131, RAIL-132: rails on this session's own board.
+            // RAIL-131, RAIL-132, RAIL-150: rails on this session's own board.
             "list_rails" => handlers.list_rails(&project_id),
             "add_tickets" => handlers.add_tickets(&project_id, session_id, args),
+            "delete_ticket" => handlers.delete_ticket(&project_id, session_id, args),
             // RAIL-133
             "finish_ticket" => {
                 if !handlers.is_ticket_session(session_id) {

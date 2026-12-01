@@ -47,8 +47,8 @@ pub const COMMON_TOOL_NAMES: [&str; 11] = [
     "erase_from_board",
 ];
 
-/// Every session's rail tools, after the drawing tools (RAIL-130).
-pub const RAIL_TOOL_NAMES: [&str; 2] = ["list_rails", "add_tickets"];
+/// Every session's rail tools, after the drawing tools (RAIL-130, RAIL-150).
+pub const RAIL_TOOL_NAMES: [&str; 3] = ["list_rails", "add_tickets", "delete_ticket"];
 
 /// A ticket's session's own tool, at the end of its list (RAIL-130).
 pub const TICKET_TOOL_NAMES: [&str; 1] = ["finish_ticket"];
@@ -74,7 +74,7 @@ pub const COORDINATOR_TOOL_NAMES: [&str; 2] = ["start_session", "message_session
 /// Allow rules that let a session use every board tool it has without asking
 /// (TOOL-003): `--allowedTools`, one argument each, in the order the tools
 /// are listed.
-pub const BOARD_TOOL_RULES: [&str; 32] = [
+pub const BOARD_TOOL_RULES: [&str; 33] = [
     "mcp__nodus__create_note",
     "mcp__nodus__update_note",
     "mcp__nodus__list_notes",
@@ -88,6 +88,7 @@ pub const BOARD_TOOL_RULES: [&str; 32] = [
     "mcp__nodus__erase_from_board",
     "mcp__nodus__list_rails",
     "mcp__nodus__add_tickets",
+    "mcp__nodus__delete_ticket",
     "mcp__nodus__create_view",
     "mcp__nodus__update_view",
     "mcp__nodus__get_view",
@@ -717,7 +718,7 @@ fn coordinator_tools() -> Vec<Value> {
     ]
 }
 
-/// Every session's rail tools (RAIL-131, RAIL-132).
+/// Every session's rail tools (RAIL-131, RAIL-132, RAIL-150).
 fn rail_tools() -> Vec<Value> {
     vec![
         json!({
@@ -750,6 +751,18 @@ fn rail_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["tickets"]
+            }
+        }),
+        json!({
+            "name": "delete_ticket",
+            "description": "Takes a ticket off a rail on this session’s Nodus board, at once and for good: a duplicate, one that’s no longer needed, or one added by mistake. A session working on it is stopped and goes to the archive, and tickets that waited for it no longer do. Not for the ticket you’re working on: report on that one instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rail": { "type": "string", "description": "The rail’s id or name, from list_rails. Leave out when the board has one rail." },
+                    "ticket": { "type": "string", "description": "The ticket on that rail, as T-41, by its id, or by its title." }
+                },
+                "required": ["ticket"]
             }
         }),
     ]

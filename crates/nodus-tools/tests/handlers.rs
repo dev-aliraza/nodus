@@ -2313,6 +2313,111 @@ async fn finish_ticket_sends_a_ticket_only_to_rails_its_rail_leads_to() {
     assert_eq!(sent_to(), Some(Vec::new()));
 }
 
+/// RAIL-150: delete_ticket, called through the server as a session calls
+/// it, takes a ticket off its rail as Delete ticket does; one that isn't
+/// there, or is on another rail, is a tool error and stays.
+#[tokio::test]
+async fn delete_ticket_takes_a_ticket_off_its_rail_through_the_server() {
+    let f = Fixture::new();
+    put_rail(&f, "code", "Code", 1.0);
+    put_rail(&f, "review", "Review", 2.0);
+    let new = |title: &str, needs: Vec<String>| nodus_board::rails::NewTicket {
+        title: Some(title.into()),
+        needs,
+        ..nodus_board::rails::NewTicket::from_you("Do it.")
+    };
+    let export = f
+        .board
+        .add_ticket("p1", "code", &new("Add the export", vec![]))
+        .unwrap();
+    let docs = f
+        .board
+        .add_ticket("p1", "code", &new("Document the export", vec![export.id.clone()]))
+        .unwrap();
+    let footer = f
+        .board
+        .add_ticket("p1", "review", &new("Fix the footer", vec![]))
+        .unwrap();
+    let mut worker = node("worker", 0.0);
+    worker.set_rail(Some("code"));
+    worker.set_ticket(Some(&export.id));
+    f.add("p1", worker);
+    f.store.update(|s| {
+        let t = s.board_mut("p1").tickets.get_mut(&export.id).unwrap();
+        t.status = nodus_domain::TicketStatus::Working;
+        t.sessions = vec!["worker".into()];
+    });
+    f.events.take();
+    let server = McpServer::new("1.0.41", Some(f.handlers));
+    let delete = |session: &'static str, args: Value| {
+        let server = &server;
+        async move {
+            server
+                .answer(
+                    session,
+                    &json!({ "id": 1, "method": "tools/call", "params": { "name": "delete_ticket", "arguments": args } }),
+                )
+                .await
+        }
+    };
+
+    // Not there, or on another rail: refused, and nothing goes.
+    for (args, said) in [
+        (
+            json!({ "rail": "Code", "ticket": "T-99" }),
+            "There’s no ticket T-99 on this board",
+        ),
+        (
+            json!({ "rail": "Code", "ticket": "T-3" }),
+            "T-3 isn’t on “Code”. It’s on “Review”.",
+        ),
+        (
+            json!({ "rail": "Code", "ticket": "Fix the footer" }),
+            "There’s no ticket “Fix the footer” on “Code”. Name it as list_rails gives it: T-41, its id or its title.",
+        ),
+        (json!({ "rail": "Code" }), nodus_board::rails::SAY_WHICH_TICKET),
+    ] {
+        let reply = delete("s1", args).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], said);
+    }
+    // Its own ticket's session can't delete the ticket under it.
+    let reply = delete("worker", json!({ "rail": "code", "ticket": "T-1" })).await;
+    assert_eq!(
+        reply["result"]["content"][0]["text"],
+        "T-1 is the ticket you’re working on. Report on it instead of deleting it."
+    );
+    assert_eq!(f.board.rails_and_tickets("p1").1.len(), 3);
+    assert!(f.sessions.log.lock().unwrap().is_empty());
+    assert!(f.events.take().is_empty());
+
+    // Another session takes T-1 off: its session stops and goes to the
+    // archive, and T-2 no longer waits for it.
+    let reply = delete("s1", json!({ "rail": "code", "ticket": "T-1" })).await;
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    let answer: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        answer,
+        json!({ "ok": true, "rail": "Code", "ticket": "T-1", "title": "Add the export" })
+    );
+    assert!(f.board.ticket("p1", &export.id).is_none());
+    assert!(f.board.ticket("p1", &docs.id).unwrap().needs.is_empty());
+    let archived = f
+        .store
+        .read(|s| s.board("p1").unwrap().nodes.get("worker").unwrap().archived);
+    assert!(archived);
+    assert_eq!(*f.sessions.log.lock().unwrap(), ["stop:worker"]);
+    assert_eq!(
+        f.events.take(),
+        [Event::BoardChanged {
+            project_id: "p1".into()
+        }]
+    );
+    // The other rail's, by its title.
+    delete("s1", json!({ "rail": "Review", "ticket": "fix the footer" })).await;
+    assert!(f.board.ticket("p1", &footer.id).is_none());
+}
+
 /// RAIL-136: a server's board has no rails yet.
 #[tokio::test]
 async fn a_server_lists_no_rails_and_adds_no_tickets() {
@@ -2324,4 +2429,13 @@ async fn a_server_lists_no_rails_and_adds_no_tickets() {
         err(f.handlers.add_tickets("p1", "s1", &args)),
         "Rails aren’t on server boards yet"
     );
+    let ticket = f
+        .board
+        .add_ticket("p1", "code", &nodus_board::rails::NewTicket::from_you("Add the export"))
+        .unwrap();
+    assert_eq!(
+        err(f.handlers.delete_ticket("p1", "s1", &json!({ "ticket": "T-1" }))),
+        "Rails aren’t on server boards yet"
+    );
+    assert!(f.board.ticket("p1", &ticket.id).is_some());
 }
