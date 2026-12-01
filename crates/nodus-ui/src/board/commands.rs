@@ -650,12 +650,7 @@ impl BoardCanvas {
             .as_ref()
             .map(|b| b.sections.iter().map(|s| s.color).collect())
             .unwrap_or_default();
-        let distinct_count = FolderColor::ALL.iter().filter(|c| used.contains(c)).count();
-        let color = FolderColor::ALL
-            .iter()
-            .copied()
-            .find(|c| !used.contains(c))
-            .unwrap_or(FolderColor::ALL[distinct_count % FolderColor::ALL.len()]);
+        let color = nodus_board::frames::next_frame_color(&used);
         let section = BoardSection {
             id: uuid::Uuid::new_v4().to_string(),
             name: String::new(),
@@ -855,14 +850,13 @@ impl BoardCanvas {
         obstacles.extend(self.notes_in_the_way());
         let spot = spot_in_section(group.frame, &obstacles, Some(self.dock()), NEW_CARD_SIZE);
         let f = group.frame;
-        let w = f.w.max(spot.x - f.x + NEW_CARD_SIZE.w + layout::SECTION_PAD);
-        let h = f.h.max(spot.y - f.y + NEW_CARD_SIZE.h + layout::SECTION_PAD);
-        if w > f.w || h > f.h {
+        let grown = nodus_board::frames::grown_to_hold(f, layout::rect_at(spot, NEW_CARD_SIZE));
+        if grown.w > f.w || grown.h > f.h {
             let section = BoardSection {
                 x: f.x,
                 y: f.y,
-                w: Some(js::round(w)),
-                h: Some(js::round(h)),
+                w: Some(js::round(grown.w)),
+                h: Some(js::round(grown.h)),
                 ..group.section.clone()
             };
             self.state.update(cx, |s, cx| s.save_section(section, cx));

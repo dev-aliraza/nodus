@@ -28,6 +28,7 @@
 
 mod chat;
 mod drawing;
+mod frames;
 mod handlers;
 mod look;
 mod schema;
