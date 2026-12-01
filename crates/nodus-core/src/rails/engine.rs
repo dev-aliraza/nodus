@@ -77,6 +77,10 @@ impl Nodus {
     /// archived project's, or a server's, isn't stepped.
     pub(crate) async fn step_rails(&self, project_id: &str) {
         let _step = self.inner.rails.step.lock().await;
+        // A step that waited for one under way when the app began quitting.
+        if self.inner.rails_closed() {
+            return;
+        }
         let signals = self.inner.take_signals(project_id);
         let local = self.inner.store.read(|state| {
             state.project(project_id).is_ok_and(|p| p.archived != Some(true))

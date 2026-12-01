@@ -583,6 +583,7 @@ impl Nodus {
     pub fn shutdown(&self) {
         // Step 1: capture's key hook and permission poll (CAP-039).
         self.inner.capture.stop();
+        self.inner.close_rails();
         self.inner.remotes.close_all();
         self.inner.host.disconnect();
         self.inner.board.watcher().unwatch_all();

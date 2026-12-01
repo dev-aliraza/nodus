@@ -69,6 +69,10 @@ pub(crate) struct Rails {
     /// 8): until then, a ticket's session isn't live because it isn't known
     /// yet (RAIL-067), so nothing is stepped.
     launched: AtomicBool,
+    /// Whether the app is quitting (PLAT-034): from then on nothing is
+    /// stepped, so sessions stopped on the way out aren't taken for failed
+    /// tries and started again.
+    closed: AtomicBool,
     /// Boards waiting for a step, and whether a stepper is taking them.
     wanted: Mutex<(HashSet<String>, bool)>,
     /// What tickets' sessions did since their boards' last step.
@@ -120,10 +124,20 @@ impl Inner {
         }
     }
 
+    /// The app is quitting: rails are stepped no more.
+    pub(crate) fn close_rails(&self) {
+        self.rails.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the app is quitting, so rails are stepped no more.
+    pub(crate) fn rails_closed(&self) -> bool {
+        self.rails.closed.load(Ordering::SeqCst)
+    }
+
     /// RAIL-053: a step of a board's rails, soon: after the one under way.
     /// Pokes that come meanwhile are one step. A server steps none.
     pub(crate) fn poke_rails(self: &Arc<Self>, project_id: &str) {
-        if self.hosted().is_some() || !self.rails.launched.load(Ordering::SeqCst) {
+        if self.hosted().is_some() || !self.rails.launched.load(Ordering::SeqCst) || self.rails_closed() {
             return;
         }
         let start = {
