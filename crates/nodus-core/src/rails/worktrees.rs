@@ -279,14 +279,18 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::Arc;
 
     use nodus_domain::{BoardNode, CardPr};
+    #[cfg(unix)]
     use nodus_platform::runner::LocalRunner;
     use serde_json::json;
 
     use super::*;
 
+    // Git runs in a temp repository; like the other git tests here, only on unix.
+    #[cfg(unix)]
     /// Git as a test runs it: the test's own PATH (so git is found on every
     /// platform), none of the caller's `GIT_*` settings, an empty config in
     /// place of the user's and the system's, and a fixed author.
@@ -311,6 +315,7 @@ mod tests {
         env
     }
 
+    #[cfg(unix)]
     struct Repo {
         _dir: tempfile::TempDir,
         root: PathBuf,
@@ -318,6 +323,7 @@ mod tests {
         env: EnvMap,
     }
 
+    #[cfg(unix)]
     impl Repo {
         /// A repository on `main` with one commit, cloned from a bare
         /// `origin` when `remote`.
@@ -400,8 +406,10 @@ mod tests {
         t
     }
 
+    #[cfg(unix)]
     const SESSION: &str = "0123abcd-0000-4000-8000-000000000001";
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rail_073_the_base_is_origins_default_branch() {
         let repo = Repo::new(true).await;
@@ -410,6 +418,7 @@ mod tests {
         assert_eq!((start.point.as_str(), start.base.as_str()), ("origin/main", "main"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rail_073_without_a_remote_the_base_is_the_checkouts_branch() {
         let repo = Repo::new(false).await;
@@ -418,6 +427,7 @@ mod tests {
         assert_eq!((start.point.as_str(), start.base.as_str()), ("trunk", "trunk"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rail_071_a_ticket_gets_a_branch_of_its_own_where_claude_code_looks() {
         let repo = Repo::new(true).await;
@@ -503,6 +513,7 @@ mod tests {
         assert_eq!(stacking(&board, &ticket("u", 5, "u")), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rail_072_needs_branches_are_stacked_and_merged() {
         let repo = Repo::new(true).await;
@@ -522,6 +533,7 @@ mod tests {
         assert!(folder.join("a.txt").exists() && folder.join("b.txt").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn rail_072_a_conflict_is_aborted_and_leaves_no_worktree() {
         let repo = Repo::new(true).await;
