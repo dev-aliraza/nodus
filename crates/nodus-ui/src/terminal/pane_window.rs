@@ -10,7 +10,8 @@ use gpui::{
 };
 
 use super::actions;
-use super::panes::{Shares, clamp_share, columns, window_size};
+use super::doc_pane::DocPane;
+use super::panes::{Shares, clamp_share, columns, pane_doc, window_size};
 use super::session_window::SessionWindow;
 use crate::components::modal::Modal;
 use crate::state::AppState;
@@ -29,10 +30,27 @@ enum Drag {
     Rows(usize),
 }
 
+/// A pane of the window: a session's, or a doc's (DOC-036).
+#[derive(Clone)]
+pub enum Pane {
+    Session(Entity<SessionWindow>),
+    Doc(Entity<DocPane>),
+}
+
+impl Pane {
+    /// Its id among the window's: the session's, or `doc:<id>`.
+    pub fn id(&self, cx: &App) -> String {
+        match self {
+            Self::Session(w) => w.read(cx).session_id.clone(),
+            Self::Doc(d) => d.read(cx).pane_id.clone(),
+        }
+    }
+}
+
 pub struct PaneWindow {
     state: Entity<AppState>,
     project_id: String,
-    panes: Vec<Entity<SessionWindow>>,
+    panes: Vec<Pane>,
     shares: Shares,
     drag: Option<Drag>,
     /// Where the panes were drawn last, for turning the pointer into shares.
@@ -60,26 +78,34 @@ impl PaneWindow {
         &self.project_id
     }
 
-    /// A pane per session on show: kept while its session stays, built for
-    /// one that's new, the focused one taking the keyboard (MODAL-007).
+    /// A pane per session or doc on show: kept while it stays, built for one
+    /// that's new, the focused one taking the keyboard (MODAL-007).
     fn sync(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let (ids, focused) = {
             let panes = &self.state.read(cx).session_window;
             (panes.ids().to_vec(), panes.focused().map(str::to_owned))
         };
-        let current: Vec<String> = self.panes.iter().map(|p| p.read(cx).session_id.clone()).collect();
+        let current: Vec<String> = self.panes.iter().map(|p| p.id(cx)).collect();
         if ids == current {
             return;
         }
         let mut old = std::mem::take(&mut self.panes);
         for id in &ids {
-            if let Some(at) = old.iter().position(|p| p.read(cx).session_id == *id) {
+            if let Some(at) = old.iter().position(|p| p.id(cx) == *id) {
                 self.panes.push(old.remove(at));
             } else {
-                let (state, project, id) = (self.state.clone(), self.project_id.clone(), id.clone());
                 let focus = focused.as_deref() == Some(id.as_str());
-                self.panes
-                    .push(cx.new(|cx| SessionWindow::new(state, id, project, focus, window, cx)));
+                let state = self.state.clone();
+                self.panes.push(match pane_doc(id) {
+                    Some(doc) => {
+                        let doc = doc.to_owned();
+                        Pane::Doc(cx.new(|cx| DocPane::new(state, doc, focus, window, cx)))
+                    }
+                    None => {
+                        let (project, id) = (self.project_id.clone(), id.clone());
+                        Pane::Session(cx.new(|cx| SessionWindow::new(state, id, project, focus, window, cx)))
+                    }
+                });
             }
         }
         // SPLIT-012: the lines start even again when a pane comes or goes.
@@ -88,14 +114,17 @@ impl PaneWindow {
         }
     }
 
-    pub fn panes(&self) -> &[Entity<SessionWindow>] {
+    pub fn panes(&self) -> &[Pane] {
         &self.panes
     }
 
-    /// The pane the keyboard is in.
+    /// The session pane the keyboard is in (none while it's in a doc's).
     pub fn focused(&self, cx: &App) -> Option<Entity<SessionWindow>> {
         let focused = self.state.read(cx).session_window.focused()?.to_owned();
-        self.panes.iter().find(|p| p.read(cx).session_id == focused).cloned()
+        self.panes.iter().find_map(|p| match p {
+            Pane::Session(w) if w.read(cx).session_id == focused => Some(w.clone()),
+            _ => None,
+        })
     }
 
     fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<'_, Self>) {
@@ -219,7 +248,7 @@ impl Render for PaneWindow {
                     ));
                 }
                 let entity = self.panes[pane].clone();
-                let (state, id) = (self.state.clone(), entity.read(cx).session_id.clone());
+                let (state, id) = (self.state.clone(), entity.id(cx));
                 column = column.child(
                     div()
                         .flex_none()
@@ -229,7 +258,10 @@ impl Render for PaneWindow {
                         .capture_any_mouse_down(move |_, _, cx| {
                             state.update(cx, |s, cx| s.focus_pane(&id, cx));
                         })
-                        .child(entity),
+                        .map(|d| match entity {
+                            Pane::Session(w) => d.child(w),
+                            Pane::Doc(doc) => d.child(doc),
+                        }),
                 );
             }
             grid = grid.child(column);

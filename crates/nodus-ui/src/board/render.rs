@@ -56,13 +56,14 @@ struct NodeMoment {
 }
 
 impl NodeMoment {
-    /// The node's box, moved for its moment: a pop (MOTION-010), a note or
-    /// view Claude put down (MOTION-023), a card raised (MOTION-013).
+    /// The node's box, moved for its moment: a pop (MOTION-010), a note,
+    /// view or doc Claude put down (MOTION-023, DOC-026), a card raised
+    /// (MOTION-013).
     fn apply<E: Styled>(self, el: E, kind: &NodeKind, z: f32) -> E {
         let (mut ty, mut scale, mut turn, mut opacity) = (self.lift, 1.0, 0.0, 1.0);
         match (self.arrival, kind) {
             (Some(Arrival::Pop(p)), _) => (scale, opacity) = moments::pop_at(p),
-            (Some(Arrival::Drawing(p)), NodeKind::Note { .. } | NodeKind::View { .. }) => {
+            (Some(Arrival::Drawing(p)), NodeKind::Note { .. } | NodeKind::View { .. } | NodeKind::Doc { .. }) => {
                 let (down, placed) = (motion::ease_out(p), motion::ease_spring(p));
                 ty += -14.0 * (1.0 - down);
                 scale = 1.08 - 0.08 * placed;
@@ -114,6 +115,9 @@ fn card_glow(angle: f64, opacity: f32, w: f32, h: f32, z: f32) -> AnyElement {
         .children(ai::glow_layers(angle, 14.0 * z + out, z))
         .into_any_element()
 }
+
+/// DOC-030: how long a doc takes to open in place or fold back.
+pub const DOC_GROW_MS: u64 = 300;
 
 /// How a node's drawn box follows its place (`transition` in board.css).
 enum Motion {
@@ -170,6 +174,18 @@ impl BoardCanvas {
                 }
             }
             NodeKind::Pad | NodeKind::View { .. } => Motion::None,
+            // DOC-030, DOC-034: opening grows it from its card's box to the
+            // open doc's over 300 ms, its top left staying put, and folding
+            // shrinks it back; it follows the pointer while it's resized.
+            NodeKind::Doc { .. } if self.held.contains_key(&node.id) => Motion::None,
+            NodeKind::Doc { .. }
+                if self
+                    .glides
+                    .get(&node.id)
+                    .is_some_and(|g| (g.to.w, g.to.h) != (node.size.w, node.size.h)) =>
+            {
+                Motion::Size(DOC_GROW_MS)
+            }
             NodeKind::Tile { .. } | NodeKind::Goal { .. } | NodeKind::Doc { .. } | NodeKind::Ticket { .. } => {
                 if self.moving_section {
                     Motion::None
@@ -488,9 +504,11 @@ impl BoardCanvas {
             }
             NodeKind::Doc { index } => {
                 let doc = &snapshot.docs[*index];
-                let (face, status) = {
+                // DOC-030, DOC-035: open in place unless it's in a pane.
+                let open = doc.is_open() && !self.last_in_modal.contains(&crate::terminal::panes::doc_pane(&doc.id));
+                let (read, status, message) = {
                     let s = self.state.read(cx);
-                    let read = s.docs.read.get(&doc.id);
+                    let read = s.docs.read.get(&doc.id).cloned();
                     let change = s.docs.changes.get(&doc.id);
                     let title = |id: &str| {
                         snapshot
@@ -499,24 +517,35 @@ impl BoardCanvas {
                             .find(|c| c.node.session_id == id)
                             .map(super::layout::card_title)
                     };
-                    (
-                        read.map(|r| r.face.clone()),
-                        super::cards::doc::status_line(read, change, crate::parity::now_ms(cx), title),
-                    )
+                    let now = crate::parity::now_ms(cx);
+                    let status = super::cards::doc::status_line(read.as_deref(), change, now, title);
+                    let message = open
+                        .then(|| super::docs::doc_message(&s.docs, doc, now, title))
+                        .flatten();
+                    (read, status, message)
                 };
+                // DOC-040: the doc's editor, once it's open.
+                let editor =
+                    open.then(|| crate::doc_editor::editor(&doc.id, &self.project_id, &doc.path, &self.state, cx));
                 renderers.doc(
                     DocNode {
                         node: state,
                         doc,
-                        face,
+                        read,
                         status,
+                        open,
+                        message,
+                        editor,
+                        read_only: self.read_only(),
                     },
                     board,
                     window,
                     cx,
                 )
             }
-            NodeKind::Rail { index } => self.render_rail(snapshot, *index, drawn.w, drawn.h, z, window, cx),
+            NodeKind::Rail { index } => {
+                self.render_rail(snapshot, *index, drawn.w, drawn.h, z, node.selected, window, cx)
+            }
             NodeKind::Ticket { index } => {
                 self.render_loose_ticket(&snapshot.tickets[*index], node.selected, node.dragging, z, window, cx)
             }
@@ -1338,8 +1367,10 @@ impl Render for BoardCanvas {
         // SRV-181, SRV-182: others' pointers, and whom this window follows.
         let cursors = self.render_cursors(window, cx);
         let following = self.render_following(cx);
-        // SHAPE-008: pictures dropped from Finder go up where they land,
-        // over the nodes too (which hide the board's own box from a drop).
+        // SHAPE-008, DOC-070: pictures and markdown files dropped from
+        // Finder go up where they land, over the nodes too (which hide the
+        // board's own box from a drop). DOC-072: and a file dragged out of
+        // the Changes window, which stays closed.
         let drop_layer = div()
             .id("board-drop")
             .absolute()
@@ -1349,8 +1380,16 @@ impl Render for BoardCanvas {
             .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
                 let at = window.mouse_position();
                 let at = this.bounds.contains(&at).then(|| this.to_flow(at));
-                this.add_images(paths.paths().to_vec(), at, cx);
-            }));
+                this.drop_files(paths.paths().to_vec(), at, cx);
+            }))
+            .on_drop::<crate::git::diff_modal::DraggedFile>(cx.listener(
+                |this, file: &crate::git::diff_modal::DraggedFile, window, cx| {
+                    let at = window.mouse_position();
+                    let at = this.bounds.contains(&at).then(|| this.to_flow(at));
+                    crate::git::close_diff(&this.state, cx);
+                    this.add_docs(vec![file.abs.clone()], at, false, cx);
+                },
+            ));
         // TICKET-020: the card of the ticket the pointer rests on.
         let ticket_card = self.render_ticket_card(window, cx);
         // TICKET-026…TICKET-028: a ticket lifted off its rail, over the board.
@@ -1373,6 +1412,8 @@ impl Render for BoardCanvas {
         let mut views_layer = crate::views::board_layer(self, window, cx);
         // GOAL-010: and the New goal dialog.
         views_layer.extend(super::goal_dialog::render(self, window, cx));
+        // DOC-062: and the New doc dialog.
+        views_layer.extend(super::doc_dialog::render(self, window, cx));
         views_layer.extend(super::coordinator_dialog::render(self, window, cx));
         // Spec 23: rails' dialogs.
         views_layer.extend(super::rail_dialogs::render(self, window, cx));

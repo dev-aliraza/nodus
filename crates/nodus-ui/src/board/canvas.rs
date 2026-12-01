@@ -276,6 +276,8 @@ pub struct BoardCanvas {
     pub view_dialog: Option<Option<Point>>,
     /// GOAL-010: the New goal dialog, while it's up.
     pub goal_dialog: Option<super::goals::GoalAsk>,
+    /// DOC-062: the New doc dialog, while it's up.
+    pub doc_dialog: Option<super::docs::NewDocAsk>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
     /// Rails' fields, cards and dialogs (spec 23).
@@ -347,6 +349,7 @@ impl BoardCanvas {
                 StateEvent::Toast(message) => this.show_toast(message.clone(), cx),
                 StateEvent::SettingsChanged => {}
                 StateEvent::ShowNode(id) => this.show_node(id, cx),
+                StateEvent::JumpToNode(id) => this.jump_to_node(id, cx),
                 StateEvent::Fork(from) => this.fork_session(from, cx),
             }),
         ];
@@ -399,6 +402,7 @@ impl BoardCanvas {
             search_query: String::new(),
             view_dialog: None,
             goal_dialog: None,
+            doc_dialog: None,
             coordinator_dialog: false,
             rails: super::rails::RailsUi::default(),
             flash: None,
@@ -520,8 +524,14 @@ impl BoardCanvas {
             // SPLIT-022: the board pans to the card the keyboard was in, so to it last.
             closed.sort_by_key(|id| self.last_focused.as_ref() == Some(id));
             for id in closed {
-                self.expand_after_modal(&id, cx);
+                if crate::terminal::panes::pane_doc(&id).is_some() {
+                    self.open_after_pane(&id, cx);
+                } else {
+                    self.expand_after_modal(&id, cx);
+                }
             }
+            // DOC-035: a doc in a pane is drawn compact on the board.
+            self.rebuild(cx);
         }
         self.last_focused = focused;
         cx.notify();
@@ -638,6 +648,7 @@ impl BoardCanvas {
             flights: &mut self.flights,
             now,
             draft_id: &self.draft_id,
+            in_window: &self.last_in_modal,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {
@@ -756,6 +767,19 @@ impl BoardCanvas {
     }
 
     /// `screenToFlowPosition`.
+    /// A node's box in the window as it's placed now (the test driver's
+    /// `node`): x, y, w, h in points, and its z as drawn.
+    pub fn node_on_screen(&self, id: &str) -> Option<(f64, f64, f64, f64, i32)> {
+        let n = self.node(id)?;
+        let (x, y) = viewport::to_screen(self.viewport, n.position.x, n.position.y);
+        let (ox, oy) = (
+            f64::from(f32::from(self.bounds.origin.x)),
+            f64::from(f32::from(self.bounds.origin.y)),
+        );
+        let zoom = self.viewport.zoom;
+        Some((ox + x, oy + y, n.size.w * zoom, n.size.h * zoom, n.z_drawn()))
+    }
+
     pub(crate) fn to_flow(&self, p: GPoint<Pixels>) -> Point {
         let (x, y) = self.local(p);
         let (fx, fy) = viewport::to_flow(self.viewport, x, y);
@@ -1140,6 +1164,7 @@ impl BoardCanvas {
             || self.merge.is_some()
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
+            || self.doc_dialog.is_some()
             || self.coordinator_dialog
             || self.rails.dialog_open()
             || self.search_open

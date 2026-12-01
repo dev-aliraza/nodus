@@ -498,10 +498,17 @@ impl BoardCanvas {
         } else {
             self.selection_rect = false;
         }
-        // RAIL-020: a rail isn't selected; a click on its lane is one on the pane.
+        // RAIL-020: a click on a rail only selects it.
         if let NodeKind::Rail { .. } = node.kind {
             self.close_menu(cx);
-            self.clear_selection(cx);
+            return;
+        }
+        // DOC-024: a click on a doc's card opens it; on an open doc's title
+        // bar, it takes the keyboard (as BOARD-042 has a card's terminal).
+        if let NodeKind::Doc { .. } = node.kind {
+            if !modifier {
+                self.open_doc(id, cx);
+            }
             return;
         }
         // TICKET-031: a click on a loose ticket opens it as a chip's does
@@ -960,15 +967,18 @@ impl BoardCanvas {
                 .any(|t| t.id == id && t.status == nodus_domain::TicketStatus::Working)
         };
         let rail = if node.is_ticket() {
-            match self.under(&node.id, node.rect()) {
+            match self.under(&node.id, node.rect(), &drag.items) {
                 super::ticket_drag::Under::Rail(rail) if !working(&node.id) => Some(rail),
                 _ => None,
             }
         } else if lights {
-            self.rail_at(Point {
-                x: node.position.x + node.size.w / 2.0,
-                y: node.position.y + node.size.h / 2.0,
-            })
+            self.rail_at(
+                Point {
+                    x: node.position.x + node.size.w / 2.0,
+                    y: node.position.y + node.size.h / 2.0,
+                },
+                &drag.items,
+            )
         } else {
             None
         };
@@ -1098,7 +1108,7 @@ impl BoardCanvas {
             let Some(ticket) = board.tickets.get(index) else {
                 continue;
             };
-            match landing(ticket, n.rect(), self.under(&n.id, n.rect())) {
+            match landing(ticket, n.rect(), self.under(&n.id, n.rect(), &drag.items)) {
                 Landing::Back => tickets_back.push((
                     n.id.clone(),
                     Point {
@@ -1121,7 +1131,9 @@ impl BoardCanvas {
                 x: n.position.x + n.size.w / 2.0,
                 y: n.position.y + n.size.h / 2.0,
             };
-            let Some(rail) = self.rail_at(centre) else { continue };
+            let Some(rail) = self.rail_at(centre, &drag.items) else {
+                continue;
+            };
             if js::trim(&board.notes[i].text).is_empty() {
                 blank_on_rail.push(n.id.clone());
                 continue;
@@ -1145,7 +1157,9 @@ impl BoardCanvas {
                 x: n.position.x + n.size.w / 2.0,
                 y: n.position.y + n.size.h / 2.0,
             };
-            let Some(rail) = self.rail_at(centre) else { continue };
+            let Some(rail) = self.rail_at(centre, &drag.items) else {
+                continue;
+            };
             if take.is_none() && n.id == lead && nodus_board::rails::takes_card(&board, &n.id) {
                 let card = &board.cards[n.card_index().unwrap_or(0)];
                 let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
@@ -1591,12 +1605,14 @@ impl BoardCanvas {
         let shape_sel = self.selected_shapes();
         let doc_sel = self.selected_docs();
         let ticket_sel = self.selected_tickets();
+        let rail_sel = self.selected_ids(|k| matches!(k, NodeKind::Rail { .. }));
         let any = !sel.is_empty()
             || !note_sel.is_empty()
             || !view_sel.is_empty()
             || !shape_sel.is_empty()
             || !doc_sel.is_empty()
-            || !ticket_sel.is_empty();
+            || !ticket_sel.is_empty()
+            || !rail_sel.is_empty();
         let plain = !m.platform && !m.control && !m.alt;
         match key.as_str() {
             // BOARD-160.
@@ -1653,24 +1669,31 @@ impl BoardCanvas {
                 if !any {
                     return false;
                 }
-                // BOARD-121: the rest waits for the notes' answer, if they ask.
+                // BOARD-121: the rest waits for the notes' answer, if they ask,
+                // then for the rails' (RAIL-032).
                 self.delete_notes_then(
                     &note_sel,
                     move |c, cx| {
-                        // SHAPE-020.
-                        if !shape_sel.is_empty() {
-                            c.delete_shapes(&shape_sel, cx);
-                        }
-                        c.archive_cards(&sel, cx);
-                        c.delete_views(&view_sel, cx);
-                        // DOC-027: the cards go; their files stay.
-                        if !doc_sel.is_empty() {
-                            c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
-                        }
-                        // TICKET-031: as `Delete ticket` takes them.
-                        if !ticket_sel.is_empty() {
-                            c.delete_tickets(&ticket_sel, cx);
-                        }
+                        c.delete_rails_then(
+                            &rail_sel,
+                            move |c, cx| {
+                                // SHAPE-020.
+                                if !shape_sel.is_empty() {
+                                    c.delete_shapes(&shape_sel, cx);
+                                }
+                                c.archive_cards(&sel, cx);
+                                c.delete_views(&view_sel, cx);
+                                // DOC-027: the cards go; their files stay.
+                                if !doc_sel.is_empty() {
+                                    c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
+                                }
+                                // TICKET-031: as `Delete ticket` takes them.
+                                if !ticket_sel.is_empty() {
+                                    c.delete_tickets(&ticket_sel, cx);
+                                }
+                            },
+                            cx,
+                        );
                     },
                     cx,
                 );
@@ -1691,6 +1714,16 @@ impl BoardCanvas {
                 {
                     // SHAPE-012: Return writes in the one selected shape.
                     self.set_renaming(Some(one.clone()), cx);
+                    true
+                } else if let [one] = doc_sel.as_slice()
+                    && sel.is_empty()
+                    && note_sel.is_empty()
+                    && shape_sel.is_empty()
+                    && view_sel.is_empty()
+                {
+                    // DOC-024: Return opens the one thing selected, a doc.
+                    let one = one.clone();
+                    self.open_doc(&one, cx);
                     true
                 } else {
                     false
@@ -1761,7 +1794,8 @@ impl BoardCanvas {
                         })
                         .unwrap_or_default();
                     if active.is_empty() {
-                        return false;
+                        // DOC-024, DOC-034: or opens or folds the docs.
+                        return self.toggle_docs(&doc_sel, cx);
                     }
                     let expand = active.iter().any(|e| !e);
                     self.expand_cards(&sel, expand, cx);

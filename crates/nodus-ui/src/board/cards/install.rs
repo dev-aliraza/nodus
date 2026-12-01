@@ -148,7 +148,7 @@ impl CardActions for CanvasActions {
     fn resize(&self, node: &Resized, rect: (f32, f32, f32, f32), done: bool, cx: &mut App) {
         let (x, y, w, h) = rect;
         let id = match node {
-            Resized::Card(id) | Resized::Shape(id) => id.clone(),
+            Resized::Card(id) | Resized::Shape(id) | Resized::Doc(id) => id.clone(),
             Resized::Note(note) => note.id.clone(),
         };
         if !done {
@@ -185,6 +185,8 @@ impl CardActions for CanvasActions {
                 cx,
             ),
             Resized::Shape(id) => self.0.resize_shape(id, Rect { x, y, w, h }, cx),
+            // It lets go of its live box itself, once the board has its new one.
+            Resized::Doc(id) => return self.0.resize_doc(id, Rect { x, y, w, h }, cx),
         }
         self.0.hold_rect(&id, None, cx);
     }
@@ -452,7 +454,14 @@ impl NodeRenderers for CardRenderers {
 
     fn doc(&self, node: DocNode<'_>, board: &BoardCx, window: &mut Window, cx: &mut App) -> AnyElement {
         let env = env(board, node.node.zoom, window, cx);
-        super::doc::render(&env, &node, window, cx)
+        // DOC-071, DOC-130, DOC-132: a doc a drop or a session asked for
+        // again flashes as a search jump's card does (BOARD-036).
+        let flash = board
+            .flash
+            .as_ref()
+            .filter(|(id, _)| id.as_ref() == node.doc.id)
+            .map(|(_, at)| *at);
+        super::doc::render(&env, &node, &board.actions, flash, window, cx)
     }
 
     fn wake(&self, session_id: &str, cx: &mut App) {
