@@ -72,6 +72,12 @@ impl BoardDoc {
             h: Self::H,
         }
     }
+
+    /// How many comment threads it has (DOC-110, DOC-134), as `comments`
+    /// holds them.
+    pub fn comment_count(&self) -> usize {
+        self.extra.get("comments").and_then(Value::as_array).map_or(0, Vec::len)
+    }
 }
 
 /// A doc's file as the core last read it (DOC-003), in memory only.

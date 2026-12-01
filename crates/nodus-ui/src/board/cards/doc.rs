@@ -4,6 +4,7 @@
 //! Opening it in place comes with the editor.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -67,8 +68,15 @@ pub fn unread_face(path: &str) -> DocFace {
     DocFace::read(path, &DocFile::missing())
 }
 
-/// A doc card, closed.
-pub fn render(env: &Rc<BoardEnv>, node: &DocNode<'_>, window: &mut Window, cx: &mut App) -> AnyElement {
+/// A doc card, closed, flashing from `flash` when the board just moved to
+/// it (DOC-130, DOC-132).
+pub fn render(
+    env: &Rc<BoardEnv>,
+    node: &DocNode<'_>,
+    flash: Option<Instant>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let _ = env;
     let t = theme::tokens(cx);
     let z = node.node.zoom;
@@ -89,6 +97,9 @@ pub fn render(env: &Rc<BoardEnv>, node: &DocNode<'_>, window: &mut Window, cx: &
     let mut shadows = crate::views::card::shadows(layers, z);
     if node.node.selected || node.node.dragging {
         shadows.push(shadow(0.0, 0.0, 0.0, 2.0 * z, t.accent));
+    }
+    if let Some(flash) = super::session_card::flash_shadow(&t, flash, window) {
+        shadows = flash.gpui(super::Z(z));
     }
     let edge = if hovered { t.border_strong } else { t.border };
 
