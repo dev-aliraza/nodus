@@ -4,7 +4,7 @@
 //! get (RAIL-060, RAIL-071).
 
 use nodus_domain::js::{slice_utf16, trim};
-use nodus_domain::{BoardRail, BoardTicket, TicketReport, branch_slug};
+use nodus_domain::{BoardRail, BoardTicket, TicketReport, branch_slug, parse_label};
 
 /// RAIL-060: a ticket's session's name, at most.
 const SESSION_NAME_MAX: usize = 60;
@@ -176,6 +176,21 @@ pub fn user_retry_prompt(ticket: &BoardTicket, note: Option<&str>) -> String {
         out.push_str(&format!("\n\nThe user says: {note}"));
     }
     out
+}
+
+/// RAIL-068: the number of the ticket a prompt is for, when it's one of a
+/// ticket's prompts: its first or a step (RAIL-061, RAIL-137), a second try
+/// (RAIL-081) or the user's retry (RAIL-084). None for any other words.
+pub fn prompt_ticket(prompt: &str) -> Option<u32> {
+    let rest = prompt.trim_start().strip_prefix("[Nodus] ")?;
+    let label = if let Some(lead) = rest.strip_prefix("Ticket ") {
+        lead.split_once(" on the rail “")?.0
+    } else if let Some(retry) = rest.strip_prefix("The user asked you to try ") {
+        retry.split_once(" again.")?.0
+    } else {
+        rest.split_once(" isn’t finished: ")?.0
+    };
+    parse_label(label)
 }
 
 /// RAIL-105: what a rail's arrow sends a Claude card when a ticket is done.
@@ -432,6 +447,36 @@ mod tests {
             user_retry_prompt(&t, Some("Use the fixture.")),
             "[Nodus] The user asked you to try T-41 again. Last time: Not done: the tests fail. Check each “done when” again, then call finish_ticket.\n\nThe user says: Use the fixture."
         );
+    }
+
+    #[test]
+    fn rail_068_a_tickets_prompts_say_which_ticket() {
+        let mut t = t41();
+        let first = first_prompt(&t, &code(), None, &[], Checkout::OneSession);
+        assert_eq!(prompt_ticket(&first), Some(41));
+        assert_eq!(prompt_ticket(&step_prompt(&t, &code(), "Go on")), Some(41));
+        let why = TryFailure::NoReport.for_claude();
+        assert_eq!(prompt_ticket(&retry_prompt(&t, &why, Some("Run it."))), Some(41));
+        t.reason = Some("Not done: the tests fail.".into());
+        assert_eq!(prompt_ticket(&user_retry_prompt(&t, Some("Use it."))), Some(41));
+        // A ticket's title naming another, as the rail's name may.
+        t.title = "Fix T-12's footer".into();
+        let rail = BoardRail {
+            name: "T-9".into(),
+            ..code()
+        };
+        assert_eq!(
+            prompt_ticket(&first_prompt(&t, &rail, None, &[], Checkout::OneSession)),
+            Some(41)
+        );
+        // Anything else isn't a ticket's.
+        assert_eq!(prompt_ticket("go"), None);
+        assert_eq!(prompt_ticket(&rail_message(&code(), &t)), None);
+        assert_eq!(
+            prompt_ticket("[Nodus] Rail report\n- 10:46 · T-8 · “New menu” arrived"),
+            None
+        );
+        assert_eq!(prompt_ticket("[Nodus] Ticket T-x on the rail “Code”: a"), None);
     }
 
     #[test]
