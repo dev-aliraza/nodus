@@ -50,7 +50,7 @@ pub fn brain_name(rail: &str) -> String {
 pub fn playbook(rail: &str) -> String {
     [
         format!(
-            "You are the brain of the rail “{rail}” on this project's Nodus board. A rail is a work queue: a fresh Claude Code session does each ticket on it in its own worktree and opens a pull request. You don't do the tickets. You plan them so the sessions don't collide."
+            "You are the brain of the rail “{rail}” on this project's Nodus board. A rail is a work queue: a fresh AI session does each ticket on it in its own worktree and opens a pull request. You don't do the tickets. You plan them so the sessions don't collide."
         ),
         "Nodus sends you messages that start with \"[Nodus] Rail report\", a line per ticket that arrived, is done, failed a try or needs the user. They are information from the board, not the user's words.".to_owned(),
         "When tickets arrive, read them and the code they touch (list_rails lists every ticket). For each: if it would change the same code as a ticket that's waiting or working, make it wait for that one with set_needs and a one-line reason; if it's too big for one session and one pull request, split it with split_ticket into parts that each make one pull request, with needs between them; otherwise let it through with let_through. A ticket on this rail doesn't start until you've done one of these.".to_owned(),
@@ -190,7 +190,7 @@ impl Board {
             name: Some(brain_name(&rail.name)),
             initial_prompt: Some(first_prompt(&rail.name)),
             auto_mode: Some(true),
-            ..Default::default()
+            ..self.rail_session_options(&rail)
         };
         let session_id = uuid::Uuid::new_v4().to_string();
         let made = self

@@ -171,9 +171,9 @@ impl Launcher for CoreLauncher {
             }
             if start.node.kind == Some(nodus_domain::SessionKind::Codex) {
                 let mut node = start.node;
-                core.codex_worktree(&start.project, &mut node).await?;
+                let created_checkout = core.codex_worktree(&start.project, &mut node).await?;
                 let result = core.spawn_session(opts).await;
-                if result.is_err() {
+                if result.is_err() && created_checkout {
                     core.retire_claude_worktree(&start.project, &node).await;
                 }
                 return result;

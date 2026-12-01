@@ -39,6 +39,8 @@ Install and sign in to the CLI you want to use. For Claude, put `claude` on your
 
 On a local board, choose the provider, model, effort and permission in **Settings → Board**, the prompt bar, or when creating a session, view, automation, goal or coordinator. Nodus remembers your last provider and its selections. For Codex, **Ask for approval** opens the card terminal when a decision is needed. **Approve for me** sends requests to Codex for review. **Full access** runs without the Codex sandbox or approval prompts. Saved automations keep their choices for manual and scheduled runs. Click any of the five most recent runs on an automation tile to open its result. Existing sessions keep their provider when reopened. Hosted projects and message-level forks use Claude Code.
 
+To set a rail’s provider, click the provider name in its header and choose **Claude Code** or **OpenAI Codex**. You can also right-click the rail and choose **Provider**. New rails start with your last selected provider. Each rail remembers its own choice for drafting tickets and starting workers or brains. Existing conversations keep their provider.
+
 Local sessions and automations have network access by default, subject to the provider’s permission policies.
 
 ## ✨ Features
@@ -79,10 +81,10 @@ sudo apt install build-essential cmake pkg-config libwebkit2gtk-4.1-dev libfontc
 cargo run --locked -p nodus
 ```
 
-To launch Nodus from the applications menu or pin it to your dock, register the binary you built and its icon once for your user. Rebuilds at the same path also use this launcher.
+A debug build registers its dock icon on first launch. You can pin **Nodus (Debug)** from the dock. If you already registered that binary as **Nodus**, your existing launcher and pin are used. To register a source-built release binary manually, run the following command.
 
 ```sh
-python3 packaging/linux/install-desktop.py target/debug/nodus
+python3 packaging/linux/install-desktop.py target/release/nodus
 ```
 
 Choose **New Project** and select a local folder. Terminal cards work with your shell. Agent cards use the selected provider’s CLI from your `PATH`. The folder picker uses your desktop’s file chooser portal, and saving server credentials uses your desktop’s Secret Service keyring. The Linux build currently omits the global double-Shift shortcut, system screen capture, microphone recording, desktop notifications and automatic desktop updates.

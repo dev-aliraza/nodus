@@ -475,6 +475,9 @@ impl BoardCanvas {
                 if let Some(job) = &here.job {
                     r.job = Some(js::trim(job).to_owned()).filter(|j| !j.is_empty());
                 }
+                if let Some(provider) = here.provider {
+                    r.provider = provider;
+                }
                 if let Some(processor) = here.processor {
                     r.processor = processor;
                 }
@@ -685,7 +688,12 @@ impl BoardCanvas {
     // ---- menus (RAIL-023, RAIL-030) --------------------------------------------------
 
     /// RAIL-030: a rail's menu.
-    pub(crate) fn rail_menu(&self, rail: &BoardRail, me: &WeakEntity<BoardCanvas>) -> Vec<MenuItem> {
+    pub(crate) fn rail_menu(
+        &self,
+        rail: &BoardRail,
+        me: &WeakEntity<BoardCanvas>,
+        at: GPoint<Pixels>,
+    ) -> Vec<MenuItem> {
         if self.read_only() {
             return Vec::new();
         }
@@ -716,6 +724,15 @@ impl BoardCanvas {
             }));
         }
         items.push(MenuItem::Separator);
+        {
+            let id = id.clone();
+            items.push(
+                item(me, "Provider", Icon::Bot, move |c, cx| {
+                    c.open_rail_providers(&id, at, cx);
+                })
+                .hint(rail.provider.label()),
+            );
+        }
         // RAIL-030, RAIL-120, RAIL-127, RAIL-129: its brain.
         match rail.mode {
             RailMode::Simple => {
@@ -771,6 +788,42 @@ impl BoardCanvas {
         items.push(MenuItem::Separator);
         items.push(item(me, "Delete rail…", Icon::Trash2, move |c, cx| c.delete_rail(&id, cx)).danger());
         items
+    }
+
+    pub(crate) fn open_rail_providers(&mut self, id: &str, at: GPoint<Pixels>, cx: &mut Context<'_, Self>) {
+        let Some(rail) = self.rail(id) else { return };
+        let me = cx.entity().downgrade();
+        let items = nodus_domain::SessionProvider::ALL
+            .iter()
+            .map(|&provider| {
+                let id = id.to_owned();
+                choice(
+                    &me,
+                    provider.label().to_owned(),
+                    rail.provider == provider,
+                    move |canvas, cx| {
+                        canvas.change_rail(
+                            &id,
+                            RailPatch {
+                                provider: Some(provider),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        canvas.state.update(cx, |s, cx| {
+                            s.update_settings(
+                                nodus_domain::SettingsPatch {
+                                    session_provider: Some(provider),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+            })
+            .collect();
+        self.open_menu(at, items, cx);
     }
 
     /// RAIL-023: the pace button's menu, at a window point.

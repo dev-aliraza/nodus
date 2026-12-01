@@ -120,7 +120,7 @@ impl Board {
             name: Some(text::session_name(&ticket)),
             initial_prompt: Some(prompt),
             auto_mode: Some(true),
-            ..Default::default()
+            ..self.rail_session_options(&rail)
         };
         let worktree = ticket.worktree.as_ref().map(|w| Worktree {
             path: w.path.clone(),
@@ -154,18 +154,23 @@ impl Board {
         ticket_id: &str,
         launcher: &dyn Launcher,
     ) -> Result<Option<Retry>, BoardError> {
+        let now = self.now();
+        let mut effects = crate::Effects::default();
         let now_in = self.store.update(|state| {
             let board = state.board_mut(project_id);
             let (_, rail, prompt, _) = ticket_start(board, ticket_id, Checkout::OneSession)?;
-            let session_id = rail.session_id.clone().filter(|s| {
-                board
-                    .nodes
-                    .get(s)
-                    .is_some_and(|n| !n.archived && n.rail().as_deref() == Some(rail.id.as_str()))
-            })?;
-            if let Some(node) = board.nodes.get_mut(&session_id) {
-                node.set_ticket(Some(ticket_id));
+            let session_id = rail.session_id?;
+            let node = board
+                .nodes
+                .get_mut(&session_id)
+                .filter(|node| !node.archived && node.rail().as_deref() == Some(rail.id.as_str()))?;
+            if nodus_domain::SessionProvider::for_kind(node.kind) != Some(rail.provider) {
+                // The previous ticket has yielded its place. Keep the old conversation in the archive.
+                super::archive_node(board, &session_id, now, &mut effects);
+                board.rails.get_mut(&rail.id)?.session_id = None;
+                return None;
             }
+            node.set_ticket(Some(ticket_id));
             if let Some(t) = board.tickets.get_mut(ticket_id)
                 && t.latest_session() != Some(session_id.as_str())
             {
@@ -173,6 +178,7 @@ impl Board {
             }
             Some(Retry { session_id, prompt })
         });
+        self.apply(effects);
         if let Some(delivery) = now_in {
             self.rails_changed(project_id);
             return Ok(Some(delivery));
@@ -189,7 +195,7 @@ impl Board {
             name: Some(slice_utf16(&rail.name, 0, BoardRail::NAME_MAX)),
             initial_prompt: Some(prompt),
             auto_mode: Some(true),
-            ..Default::default()
+            ..self.rail_session_options(&rail)
         };
         let session_id = uuid::Uuid::new_v4().to_string();
         let made = self
@@ -353,11 +359,14 @@ impl Board {
     /// RAIL-090, RAIL-092: a board's rails paused at the usage limit until
     /// `until` (ms). A rail the user paused stays theirs, and one paused at
     /// the limit already only goes on later, never sooner.
-    pub fn pause_at_limit(&self, project_id: &str, until: f64) {
+    pub fn pause_at_limit(&self, project_id: &str, until: f64, stopped_rail: &str) {
         let changed = self.store.update(|state| {
             let board = state.board_mut(project_id);
             let mut changed = false;
             for rail in board.rails.values_mut() {
+                if rail.provider != nodus_domain::SessionProvider::Claude && rail.id != stopped_rail {
+                    continue;
+                }
                 let later = match &rail.paused {
                     None => until,
                     Some(RailPause {

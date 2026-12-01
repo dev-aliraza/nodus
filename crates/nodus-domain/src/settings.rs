@@ -70,7 +70,9 @@ impl Default for AppSettings {
 
 string_enum! {
     /// The CLI to use for new interactive board sessions.
+    #[derive(Default)]
     pub enum SessionProvider {
+        #[default]
         Claude = "claude",
         Codex = "codex",
     }

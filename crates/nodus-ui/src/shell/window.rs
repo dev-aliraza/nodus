@@ -49,7 +49,7 @@ pub fn quiet() -> bool {
 /// Keep the desktop launcher, main window, and capture panel grouped together.
 pub(crate) fn app_window_options() -> WindowOptions {
     WindowOptions {
-        app_id: Some(nodus_platform::app::APP_ID.into()),
+        app_id: Some(crate::app::desktop_app_id().into()),
         #[cfg(target_os = "linux")]
         icon: Some(Arc::clone(&LINUX_ICON)),
         ..WindowOptions::default()

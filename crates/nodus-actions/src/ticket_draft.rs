@@ -1,13 +1,10 @@
-//! Claude drafting a ticket for a rail from the user's sentence (spec 23,
-//! TICKET-011): the same quick headless `claude -p` on Sonnet as an
-//! action's draft (ACT-019…ACT-024: its arguments, environment and
-//! 2-minute timeout), with a ticket's schema and prompts, its answer
-//! clipped to what a ticket keeps (TICKET-001).
+//! Drafting a ticket from a sentence with the rail's provider (TICKET-011).
+//! Both CLIs run read-only in the project and return the same ticket schema.
 
 use std::path::Path;
 
-use nodus_domain::BoardTicket;
 use nodus_domain::js::{slice_utf16, trim};
+use nodus_domain::{BoardTicket, SessionChoice, SessionProvider};
 use nodus_platform::env::EnvMap;
 use nodus_platform::process::{Signal, SpawnError};
 use nodus_platform::runner::{Program, RunRequest, Runner};
@@ -22,7 +19,7 @@ pub const TICKET_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type
 
 /// TICKET-011: what the drafting session is told (`--append-system-prompt`,
 /// verbatim).
-pub const TICKET_SYSTEM_PROMPT: &str = "You write tickets for a rail on Nodus, a board of Claude Code sessions for one project. A fresh Claude Code session does each ticket in its own worktree and opens a pull request. Nobody watches it while it works, so the ticket has to stand on its own.
+pub const TICKET_SYSTEM_PROMPT: &str = "You write tickets for a rail on Nodus, a board of AI sessions for one project. A fresh AI session does each ticket in its own worktree and opens a pull request. Nobody watches it while it works, so the ticket has to stand on its own.
 
 From the user's sentence, write:
 - title: 3 to 8 words that say what gets done.
@@ -120,22 +117,70 @@ fn title_of(text: &str) -> String {
 /// is none; one with no title takes the brief's first line.
 pub fn read_ticket_draft(stdout: &str, stderr: &str, code: Option<i32>) -> Result<TicketDraft, TicketDraftError> {
     let (object, draft) = read_output(stdout);
-    if let Some(draft) = draft {
-        let brief = text(&draft, "brief", BoardTicket::BRIEF_MAX);
-        if !brief.is_empty() {
-            let title = match title_of(&text(&draft, "title", BoardTicket::BRIEF_MAX)) {
-                title if title.is_empty() => title_of(&brief),
-                title => title,
-            };
-            return Ok(TicketDraft {
-                title,
-                brief,
-                done_when: list(&draft, "doneWhen", BoardTicket::CHECK_MAX, BoardTicket::CHECKS_MAX),
-                links: list(&draft, "links", BoardTicket::LINK_MAX, BoardTicket::LINKS_MAX),
-            });
-        }
+    if let Some(draft) = draft.as_ref().and_then(parse_ticket_draft) {
+        return Ok(draft);
     }
     Err(TicketDraftError::Failed(failure_reason(object.as_ref(), stderr, code)))
+}
+
+fn parse_ticket_draft(draft: &Map<String, Value>) -> Option<TicketDraft> {
+    let brief = text(draft, "brief", BoardTicket::BRIEF_MAX);
+    if !brief.is_empty() {
+        let title = match title_of(&text(draft, "title", BoardTicket::BRIEF_MAX)) {
+            title if title.is_empty() => title_of(&brief),
+            title => title,
+        };
+        return Some(TicketDraft {
+            title,
+            brief,
+            done_when: list(draft, "doneWhen", BoardTicket::CHECK_MAX, BoardTicket::CHECKS_MAX),
+            links: list(draft, "links", BoardTicket::LINK_MAX, BoardTicket::LINKS_MAX),
+        });
+    }
+    None
+}
+
+pub async fn draft_ticket_with_choice(
+    runner: &dyn Runner,
+    env: &Env,
+    repo: &Path,
+    rail: &str,
+    job: Option<&str>,
+    sentence: &str,
+    choice: &SessionChoice,
+) -> Result<TicketDraft, TicketDraftError> {
+    let sentence = slice_utf16(trim(sentence), 0, BoardTicket::BRIEF_MAX);
+    if sentence.is_empty() {
+        return Err(TicketDraftError::NoSentence);
+    }
+    let mut choice = choice.clone();
+    if choice.provider == SessionProvider::Claude {
+        choice.model.get_or_insert_with(|| "sonnet".to_owned());
+        choice.effort.get_or_insert_with(|| "low".to_owned());
+    }
+    let output = crate::draft::run_draft(
+        runner,
+        env,
+        repo,
+        &choice,
+        TICKET_SCHEMA,
+        TICKET_SYSTEM_PROMPT,
+        &ticket_prompt(rail, &sentence, job),
+    )
+    .await
+    .map_err(|err| match err {
+        crate::DraftError::TookTooLong => TicketDraftError::TookTooLong,
+        crate::DraftError::NoClaude(e) => TicketDraftError::NoClaude(e),
+        crate::DraftError::Spawn(e) => TicketDraftError::Spawn(e),
+        err => TicketDraftError::Failed(err.to_string()),
+    })?;
+    match choice.provider {
+        SessionProvider::Claude => read_ticket_draft(&output.stdout_text(), &output.stderr_text(), output.code()),
+        SessionProvider::Codex => {
+            crate::draft::read_codex_draft(&output, parse_ticket_draft, "Codex returned no valid ticket draft")
+                .map_err(TicketDraftError::Failed)
+        }
+    }
 }
 
 /// `rails:draft-ticket` once the login-shell env is ready (TICKET-011):
@@ -149,16 +194,8 @@ pub async fn draft_ticket(
     job: Option<&str>,
     sentence: &str,
 ) -> Result<TicketDraft, TicketDraftError> {
-    draft_ticket_with(
-        runner,
-        runner.claude(env).ok(),
-        env.spawn_env(),
-        repo_path,
-        rail,
-        job,
-        sentence,
-    )
-    .await
+    let choice = nodus_domain::AppSettings::default().session_choice();
+    draft_ticket_with_choice(runner, env, repo_path, rail, job, sentence, &choice).await
 }
 
 /// [`draft_ticket`] with the `claude` program and `spawnEnv()` given, for
@@ -207,7 +244,7 @@ mod tests {
     #[test]
     fn ticket_011_tells_claude_what_a_ticket_is() {
         assert!(TICKET_SYSTEM_PROMPT.starts_with(
-            "You write tickets for a rail on Nodus, a board of Claude Code sessions for one project. A fresh Claude Code session does each ticket in its own worktree and opens a pull request. Nobody watches it while it works, so the ticket has to stand on its own.\n\nFrom the user's sentence, write:\n- title: 3 to 8 words that say what gets done.\n"
+            "You write tickets for a rail on Nodus, a board of AI sessions for one project. A fresh AI session does each ticket in its own worktree and opens a pull request. Nobody watches it while it works, so the ticket has to stand on its own.\n\nFrom the user's sentence, write:\n- title: 3 to 8 words that say what gets done.\n"
         ));
         assert!(TICKET_SYSTEM_PROMPT.contains(
             "\n- links: the spec IDs and file paths the brief names, if any.\n\nYou can read the repository to find the real files and test commands, but be quick about it."

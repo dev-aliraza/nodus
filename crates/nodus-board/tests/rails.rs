@@ -51,6 +51,85 @@ fn link(id: &str, from: &str, to: &str) -> nodus_domain::BoardLink {
 }
 
 #[tokio::test]
+async fn rail_workers_and_brain_use_the_saved_provider() {
+    use nodus_domain::{SessionKind, SessionProvider, SettingsPatch};
+    let f = Fixture::new();
+    let launcher = FakeLauncher::new(&f.store, None);
+    f.store.update(|s| {
+        s.settings.merge_session_choice(&SettingsPatch {
+            session_provider: Some(SessionProvider::Codex),
+            codex_model: Some("fixture-model".into()),
+            ..Default::default()
+        });
+    });
+    let r = rail(&f);
+    assert_eq!(r.provider, SessionProvider::Codex);
+    f.store.update(|s| {
+        s.settings.merge_session_choice(&SettingsPatch {
+            session_provider: Some(SessionProvider::Claude),
+            ..Default::default()
+        });
+    });
+    let brain = f.board.start_brain("p", &r.id, &launcher).await.unwrap();
+    assert_eq!(brain.node.kind, Some(SessionKind::Codex));
+    let ticket = add(&f, &r.id, "Run tests");
+    f.board.claim_ticket("p", &ticket.id).unwrap();
+    let card = f.board.start_ticket("p", &ticket.id, A, None, &launcher).await.unwrap();
+    assert_eq!(card.node.kind, Some(SessionKind::Codex));
+    assert_eq!(card.node.model(), Some("fixture-model"));
+    f.board.ticket_finished("p", &ticket.id).unwrap();
+
+    f.board
+        .change_rail(
+            "p",
+            &r.id,
+            &RailPatch {
+                processor: Some(nodus_domain::RailProcessor::Session),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let first = add(&f, &r.id, "Review");
+    f.board.claim_ticket("p", &first.id).unwrap();
+    assert!(
+        f.board
+            .start_in_one_session("p", &first.id, &launcher)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let original = f.board.rail("p", &r.id).unwrap().session_id.unwrap();
+    assert_eq!(f.node(&original).unwrap().kind, Some(SessionKind::Codex));
+    f.board
+        .change_rail(
+            "p",
+            &r.id,
+            &RailPatch {
+                provider: Some(SessionProvider::Claude),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!f.node(&original).unwrap().archived);
+    f.board.ticket_finished("p", &first.id).unwrap();
+    let next = add(&f, &r.id, "Review again");
+    f.board.claim_ticket("p", &next.id).unwrap();
+    assert!(
+        f.board
+            .start_in_one_session("p", &next.id, &launcher)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replacement = f.board.rail("p", &r.id).unwrap().session_id.unwrap();
+    assert!(f.node(&original).unwrap().archived);
+    assert_eq!(
+        SessionProvider::for_kind(f.node(&replacement).unwrap().kind),
+        Some(SessionProvider::Claude)
+    );
+}
+
+#[tokio::test]
 async fn rail_012_a_new_rail_goes_to_a_free_spot_with_the_next_name() {
     let f = Fixture::new();
     f.put(node(A, json!({ "x": 3000, "y": 0, "createdByApp": true })));
@@ -1031,8 +1110,19 @@ async fn rail_090_rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
             },
         )
         .unwrap();
+    let codex = rail(&f);
+    f.board
+        .change_rail(
+            "p",
+            &codex.id,
+            &RailPatch {
+                provider: Some(nodus_domain::SessionProvider::Codex),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let pause = |id: &str| f.board.rail("p", id).unwrap().paused;
-    f.board.pause_at_limit("p", NOW + 60_000.0);
+    f.board.pause_at_limit("p", NOW + 60_000.0, &code.id);
     let limited = |until: f64| {
         Some(nodus_domain::RailPause {
             why: PauseWhy::Limit,
@@ -1040,12 +1130,13 @@ async fn rail_090_rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
         })
     };
     assert_eq!(pause(&code.id), limited(NOW + 60_000.0));
+    assert!(pause(&codex.id).is_none());
     // RAIL-090: a rail the user paused stays theirs.
     assert_eq!(pause(&held.id).map(|p| p.why), Some(PauseWhy::You));
     // RAIL-092: only later, never sooner.
-    f.board.pause_at_limit("p", NOW + 30_000.0);
+    f.board.pause_at_limit("p", NOW + 30_000.0, &code.id);
     assert_eq!(pause(&code.id), limited(NOW + 60_000.0));
-    f.board.pause_at_limit("p", NOW + 90_000.0);
+    f.board.pause_at_limit("p", NOW + 90_000.0, &code.id);
     assert_eq!(pause(&code.id), limited(NOW + 90_000.0));
     // RAIL-093: it goes on once `until` has come, or at once with none.
     assert!(f.board.lift_limit("p", Some(NOW + 89_999.0)).is_empty());
@@ -1054,7 +1145,7 @@ async fn rail_090_rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
         std::slice::from_ref(&code.id)
     );
     assert_eq!(pause(&code.id), None);
-    f.board.pause_at_limit("p", NOW + 90_000.0);
+    f.board.pause_at_limit("p", NOW + 90_000.0, &code.id);
     assert_eq!(f.board.lift_limit("p", None), std::slice::from_ref(&code.id));
     assert_eq!(pause(&held.id).map(|p| p.why), Some(PauseWhy::You));
 }

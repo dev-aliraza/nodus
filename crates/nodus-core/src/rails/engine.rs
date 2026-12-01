@@ -138,7 +138,7 @@ impl Nodus {
             self.inner.not_stopped_at_limit(&ticket.id);
         }
         match outcome {
-            Outcome::Limit => self.inner.limit_reached(Some((&ticket.id, session_id))),
+            Outcome::Limit => self.inner.limit_reached(session_id, Some(&ticket.id)),
             Outcome::Done => {
                 // RAIL-137: a dropped session's summary is its last words.
                 if ticket.step.is_some() && ticket.report.is_none() {
@@ -256,10 +256,10 @@ impl Nodus {
                     order::to_start(&tickets, rail, brain_on_board(b, rail))
                         .into_iter()
                         .find(|t| !tried.contains(&t.id))
-                        .map(|t| (rail.processor, t.clone()))
+                        .map(|t| (rail.processor, rail.provider, t.clone()))
                 })
             });
-            let Some((processor, ticket)) = next else {
+            let Some((processor, provider, ticket)) = next else {
                 return;
             };
             tried.insert(ticket.id.clone());
@@ -268,7 +268,7 @@ impl Nodus {
                 // act straight away.
                 RailProcessor::None => self.ticket_done(project_id, &ticket.id).await,
                 RailProcessor::Session => self.start_in_one_session(project_id, &ticket).await,
-                RailProcessor::Fresh => self.start_fresh(project_id, &ticket).await,
+                RailProcessor::Fresh => self.start_fresh(project_id, &ticket, provider).await,
             }
         }
     }
@@ -309,7 +309,7 @@ impl Nodus {
     /// It's `working` before anything else, so it never starts twice; then
     /// it gets its worktree (one it has already, from an earlier rail or
     /// try, it keeps), then its session on its first prompt.
-    async fn start_fresh(&self, project_id: &str, ticket: &BoardTicket) {
+    async fn start_fresh(&self, project_id: &str, ticket: &BoardTicket, provider: nodus_domain::SessionProvider) {
         let board = &self.inner.board;
         let Some(ticket) = board.claim_ticket(project_id, &ticket.id) else {
             return;
@@ -324,7 +324,11 @@ impl Nodus {
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut start = None;
         if ticket.worktree.is_none() {
-            match self.inner.ticket_worktree(&project, &ticket, &session_id).await {
+            match self
+                .inner
+                .ticket_worktree(&project, &ticket, &session_id, provider)
+                .await
+            {
                 Ok(Some((worktree, from))) => {
                     board.set_ticket_worktree(project_id, &ticket.id, &worktree);
                     start = Some(from);

@@ -2695,6 +2695,53 @@ async fn rails_pass_tickets_on_or_take_them_in_one_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rail_drafts_with_codex_in_a_project_without_claude() {
+    use nodus_core::domain::SessionProvider;
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new().await;
+    let bin = world.root().join("bin");
+    std::fs::remove_file(bin.join("claude")).unwrap();
+    let cli = bin.join("codex");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+[ "$1" = exec ] || exit 1
+cat > draft-input
+echo '{"title":"CSV export","brief":"Export orders","doneWhen":["Test passes"],"links":[]}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let nodus = world.start().await;
+    let project = plain_project(&world, &nodus, "shop").await;
+    let rails = nodus.rails();
+    let rail = rails.create(&project.id, None, None).await.unwrap();
+    rails
+        .change(
+            &project.id,
+            &rail.id,
+            &nodus_board::rails::RailPatch {
+                provider: Some(SessionProvider::Codex),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let draft = rails
+        .draft_ticket(&project.id, &rail.id, "Export orders as CSV")
+        .await
+        .unwrap();
+    assert_eq!(draft.title, "CSV export");
+    assert_eq!(draft.done_when, ["Test passes"]);
+    assert!(
+        std::fs::read_to_string(Path::new(&project.repo_path).join("draft-input"))
+            .unwrap()
+            .contains("Export orders as CSV")
+    );
+    world.stop(nodus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
     let world = World::new().await;
     let nodus = world.start().await;
@@ -2706,7 +2753,10 @@ async fn rails_draft_a_ticket_with_claude_and_say_why_when_they_cant() {
         .draft_ticket(&project.id, &rail.id, "Add a CSV export")
         .await
         .unwrap_err();
-    assert_eq!(err.message(), "Claude couldn’t draft it: claude exited with code 0");
+    assert_eq!(
+        err.message(),
+        "Claude Code couldn’t draft it: claude exited with code 0"
+    );
     let err = rails.draft_ticket(&project.id, "gone", "x").await.unwrap_err();
     assert_eq!(err.message(), "That rail is gone");
     world.stop(nodus).await;

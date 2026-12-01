@@ -55,12 +55,20 @@ impl Inner {
 
     /// Codex exec runs in its working directory. Make the checkout before
     /// launch and record it so all later turns use the same branch.
-    pub(crate) async fn codex_worktree(&self, project: &Project, node: &mut BoardNode) -> Result<(), String> {
-        if project.worktrees != Some(true) {
-            return Ok(());
+    /// Returns whether this launch created a checkout that it must clean up if it fails.
+    pub(crate) async fn codex_worktree(&self, project: &Project, node: &mut BoardNode) -> Result<bool, String> {
+        let rail = node.rail().is_some();
+        if project.worktrees != Some(true) || node.worktree().is_some() || (rail && node.ticket().is_none()) {
+            return Ok(false);
         }
-        let root = worktree::git_root(Path::new(&project.repo_path))
-            .ok_or("A Codex card worktree requires a Git repository.")?;
+        let Some(root) = worktree::git_root(Path::new(&project.repo_path)) else {
+            // Rails also process tickets in ordinary project folders.
+            return if rail {
+                Ok(false)
+            } else {
+                Err("A Codex card worktree requires a Git repository.".into())
+            };
+        };
         let made = worktree::for_card(&root, &node.session_id);
         self.git_ok(
             &self.env().await.spawn_env(),
@@ -75,7 +83,7 @@ impl Inner {
                 card.set_worktree(Some(&made));
             }
         });
-        Ok(())
+        Ok(true)
     }
 
     /// SESS-220: a card that left the board takes the worktree Claude Code

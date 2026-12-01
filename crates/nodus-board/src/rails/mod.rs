@@ -197,6 +197,7 @@ pub struct RailPatch {
     pub h: Option<f64>,
     pub pace: Option<f64>,
     pub processor: Option<RailProcessor>,
+    pub provider: Option<nodus_domain::SessionProvider>,
     pub job: Option<String>,
     pub mode: Option<RailMode>,
     /// The user's pause, or going on, also from the usage limit (RAIL-093).
@@ -431,6 +432,10 @@ impl Board {
         })
     }
 
+    fn rail_session_options(&self, rail: &BoardRail) -> nodus_domain::CreateSessionOptions {
+        self.store.read(|s| s.settings.choice_for(rail.provider).options())
+    }
+
     /// RAIL-003: the ticket a session works on now, and its project.
     pub fn ticket_of_session(&self, session_id: &str) -> Option<(String, BoardTicket)> {
         self.store.read(|state| {
@@ -452,6 +457,7 @@ impl Board {
     ) -> Result<BoardRail, BoardError> {
         let now = self.now();
         let rail = self.store.update(|state| {
+            let provider = state.settings.session_provider();
             let board = state.board_mut(project_id);
             if board.rails.values().count() >= BoardRail::MAX {
                 return Err(BoardError::Invalid(format!(
@@ -495,13 +501,14 @@ impl Board {
                 Some(dock),
                 SIZE,
             );
-            let rail = BoardRail::new(
+            let mut rail = BoardRail::new(
                 &uuid::Uuid::new_v4().to_string(),
                 &new_rail_name(board),
                 js::round(spot.x),
                 js::round(spot.y),
                 now,
             );
+            rail.provider = provider;
             board.rails.insert(rail.id.clone(), rail.clone());
             Ok(rail)
         })?;
@@ -547,6 +554,9 @@ impl Board {
             }
             if let Some(pace) = pace {
                 rail.pace = pace;
+            }
+            if let Some(provider) = patch.provider {
+                rail.provider = provider;
             }
             if let Some(processor) = patch.processor {
                 rail.processor = processor;

@@ -111,6 +111,9 @@ pub struct BoardRail {
     /// How many tickets run at once, 1…8.
     pub pace: u32,
     pub processor: RailProcessor,
+    /// The provider for drafts and new sessions. Rails saved before this field used Claude.
+    #[serde(default, skip_serializing_if = "is_claude")]
+    pub provider: crate::SessionProvider,
     /// What it does with each ticket, in the user's words (RAIL-031).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
@@ -136,6 +139,10 @@ pub struct BoardRail {
     /// Fields this version doesn't know, written back as they were read.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn is_claude(provider: &crate::SessionProvider) -> bool {
+    *provider == crate::SessionProvider::Claude
 }
 
 impl BoardRail {
@@ -173,6 +180,7 @@ impl BoardRail {
             mode: RailMode::Simple,
             pace: Self::PACE,
             processor: RailProcessor::Fresh,
+            provider: crate::SessionProvider::default(),
             job: None,
             session_id: None,
             brain_id: None,

@@ -220,13 +220,16 @@ impl Inner {
         project: &Project,
         ticket: &BoardTicket,
         session_id: &str,
+        provider: nodus_domain::SessionProvider,
     ) -> Result<Option<(TicketWorktree, String)>, String> {
         let folder = PathBuf::from(&project.repo_path);
         let Some(root) = worktree::git_root(&folder) else {
             return Ok(None);
         };
         let env = self.env().await;
-        if !crate::worktrees::claude_trusts(&env, &folder, &root).await {
+        if provider == nodus_domain::SessionProvider::Claude
+            && !crate::worktrees::claude_trusts(&env, &folder, &root).await
+        {
             return Err(UNTRUSTED.to_owned());
         }
         let git = GitIn::new(self.runner.as_ref(), env.spawn_env());

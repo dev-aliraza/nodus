@@ -36,7 +36,7 @@ pub use normalize::{MAX_DESCRIPTION_CHARS, MAX_NAME_CHARS, MAX_PROMPT_CHARS, cli
 pub use run::{run_args, run_system_prompt};
 pub use ticket_draft::{
     TICKET_SCHEMA, TICKET_SYSTEM_PROMPT, TicketDraft, TicketDraftError, draft_ticket, draft_ticket_with,
-    read_ticket_draft, ticket_draft_args, ticket_prompt,
+    draft_ticket_with_choice, read_ticket_draft, ticket_draft_args, ticket_prompt,
 };
 
 /// Why saving or removing an action failed; the text is 0.9.4's.

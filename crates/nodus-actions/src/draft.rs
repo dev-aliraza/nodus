@@ -239,13 +239,40 @@ pub async fn draft_action_with_choice(
     if what.is_empty() {
         return Err(DraftError::NoDescription);
     }
+    let output = run_draft(
+        runner,
+        env,
+        repo,
+        choice,
+        &draft_schema_json(),
+        DRAFT_SYSTEM_PROMPT,
+        &draft_prompt(&what, global),
+    )
+    .await?;
+    if choice.provider == SessionProvider::Codex {
+        return read_codex_draft(&output, parse_draft, "Codex returned no valid action draft")
+            .map_err(DraftError::Failed);
+    }
+    read_draft(&output.stdout_text(), &output.stderr_text(), output.code())
+}
+
+/// Run a read-only structured draft with the selected CLI.
+pub(crate) async fn run_draft(
+    runner: &dyn Runner,
+    env: &Env,
+    repo: &Path,
+    choice: &SessionChoice,
+    schema: &str,
+    system: &str,
+    prompt: &str,
+) -> Result<nodus_platform::runner::RunOutput, DraftError> {
     let spawn_env = env.spawn_env();
     let mut schema_file;
     let request = match choice.provider {
         SessionProvider::Claude => RunRequest::new(runner.claude(env)?).args(headless_args(
-            &draft_schema_json(),
-            DRAFT_SYSTEM_PROMPT,
-            &draft_prompt(&what, global),
+            schema,
+            system,
+            prompt,
             choice.model.as_deref(),
             choice.effort.as_deref(),
         )),
@@ -254,7 +281,7 @@ pub async fn draft_action_with_choice(
             let cli = nodus_platform::env::require_codex(&spawn_env).map_err(|e| DraftError::Failed(e.into()))?;
             schema_file = tempfile::NamedTempFile::new().map_err(|e| DraftError::Failed(e.to_string()))?;
             schema_file
-                .write_all(draft_schema_json().as_bytes())
+                .write_all(schema.as_bytes())
                 .map_err(|e| DraftError::Failed(e.to_string()))?;
             let mut request = RunRequest::new(cli.file)
                 .args(cli.args)
@@ -275,9 +302,7 @@ pub async fn draft_action_with_choice(
                     .arg("-c")
                     .arg(format!("model_reasoning_effort={}", serde_json::json!(e)));
             }
-            request
-                .arg("-")
-                .stdin(format!("{DRAFT_SYSTEM_PROMPT}\n\n{}", draft_prompt(&what, global)))
+            request.arg("-").stdin(format!("{system}\n\n{prompt}"))
         }
     };
     let output = runner
@@ -292,22 +317,23 @@ pub async fn draft_action_with_choice(
     if output.timed_out {
         return Err(DraftError::TookTooLong);
     }
-    if choice.provider == SessionProvider::Codex {
-        let result = serde_json::from_str::<Value>(&output.stdout_text()).ok();
-        if output.code() == Some(0) {
-            if let Some(draft) = result.as_ref().and_then(Value::as_object).and_then(parse_draft) {
-                return Ok(draft);
-            }
-        }
-        let stderr = output.stderr_text();
-        let reason = stderr
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .next_back()
-            .unwrap_or("Codex returned no valid action draft");
-        return Err(DraftError::Failed(reason.into()));
+    Ok(output)
+}
+
+pub(crate) fn read_codex_draft<T>(
+    output: &nodus_platform::runner::RunOutput,
+    parse: impl FnOnce(&Object) -> Option<T>,
+    no_draft: &str,
+) -> Result<T, String> {
+    let result = serde_json::from_str::<Value>(&output.stdout_text()).ok();
+    if output.code() == Some(0)
+        && let Some(draft) = result.as_ref().and_then(Value::as_object).and_then(parse)
+    {
+        return Ok(draft);
     }
-    read_draft(&output.stdout_text(), &output.stderr_text(), output.code())
+    let stderr = output.stderr_text();
+    let reason = stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(no_draft);
+    Err(reason.to_owned())
 }
 
 /// [`draft_action`] with the `claude` program and `spawnEnv()` given, for

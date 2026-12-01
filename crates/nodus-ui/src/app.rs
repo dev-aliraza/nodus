@@ -2,6 +2,9 @@
 //! theme before the window, the menu, the main window, reopening it from the
 //! Dock, and flushing state on quit.
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+mod linux_launcher;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +15,14 @@ use crate::components::icon::Assets;
 use crate::shell::core_shell::{self, Flags, UiShell, WindowFlags};
 use crate::shell::{menus, window};
 use crate::theme;
+
+pub(crate) fn desktop_app_id() -> &'static str {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if !nodus_platform::app::is_packaged() {
+        return &linux_launcher::APP_CLASS;
+    }
+    nodus_platform::app::APP_ID
+}
 
 /// The windowed dialogs the core asks for: the folder picker runs on the
 /// main thread, as a sheet on the main window.
@@ -40,8 +51,8 @@ pub fn run(user_data: PathBuf) -> anyhow::Result<()> {
         // Wry embeds its WebKitGTK child in an X window, including on XWayland.
         gtk::gdk::set_allowed_backends("x11");
         gtk::init().map_err(|err| anyhow::anyhow!("Open Nodus in an X11 or XWayland desktop session: {err}"))?;
-        gtk::gdk::set_program_class(nodus_platform::app::APP_ID);
-        gtk::Window::set_default_icon_name(nodus_platform::app::APP_ID);
+        gtk::gdk::set_program_class(desktop_app_id());
+        gtk::Window::set_default_icon_name(desktop_app_id());
     }
     // PLAT-007: off a Mac, one app per data folder; a second launch tells
     // the first and leaves with 0, before anything of its own starts.

@@ -1,6 +1,5 @@
-//! The usage limit (RAIL-090…RAIL-094). Local sessions share the user's
-//! Claude account, so a rail session's turn stopped at its limit pauses
-//! every rail on every local board until the limit resets, as the last
+//! The usage limit (RAIL-090…RAIL-094). A Claude turn stopped at the account
+//! limit pauses its own rail and other Claude rails until the reset, as the last
 //! status lines say (`nodus_sessions::usage`). A ticket stopped there keeps
 //! working: that try doesn't count. When the reset comes, or on `Go on
 //! now`, the rails go on, and each ticket stopped at the limit is sent
@@ -41,16 +40,19 @@ impl Inner {
     }
 
     /// RAIL-090…RAIL-092: a rail session's turn stopped at the usage limit
-    /// (a ticket's, with its session, or a brain's): every rail on every
-    /// local board pauses until the limit resets. `until` only moves later,
+    /// (a ticket's, with its session, or a brain's): the affected rails on all
+    /// local boards pause until the limit resets. `until` only moves later,
     /// and a rail the user paused stays theirs.
-    pub(crate) fn limit_reached(self: &Arc<Self>, ticket: Option<(&str, &str)>) {
-        if let Some((ticket_id, session_id)) = ticket {
+    pub(crate) fn limit_reached(self: &Arc<Self>, session_id: &str, ticket: Option<&str>) {
+        if let Some(ticket_id) = ticket {
             lock(&self.rails.limits.stopped).insert(ticket_id.to_owned(), session_id.to_owned());
         }
         let until = lock(&self.rails.limits.windows).limited_until(self.board.now());
+        let Some((_, rail)) = self.board.rail_of_session(session_id) else {
+            return;
+        };
         for project_id in self.boards_with_rails() {
-            self.board.pause_at_limit(&project_id, until);
+            self.board.pause_at_limit(&project_id, until, &rail.id);
         }
     }
 

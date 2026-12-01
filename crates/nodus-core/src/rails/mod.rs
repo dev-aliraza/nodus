@@ -190,7 +190,7 @@ impl Inner {
                     .take_failure(session_id)
                     .is_some_and(|f| f.error == limits::RATE_LIMIT);
             if limited {
-                self.limit_reached(None);
+                self.limit_reached(session_id, None);
             }
             return;
         }
@@ -364,10 +364,7 @@ impl RailsApi<'_> {
         Ok(ticket)
     }
 
-    /// `rails:draft-ticket` (TICKET-011): Claude's draft of a ticket from the
-    /// user's sentence, a quick headless `claude -p` in the project's folder
-    /// once the login shell's environment is in, as an action's draft. A
-    /// failure says `Claude couldn’t draft it: <why>`.
+    /// Draft a rail ticket in the project folder using the rail's provider.
     pub async fn draft_ticket(&self, project_id: &str, rail_id: &str, sentence: &str) -> CommandResult<TicketDraft> {
         const CHANNEL: &str = "rails:draft-ticket";
         self.local(CHANNEL, project_id)?;
@@ -383,9 +380,20 @@ impl RailsApi<'_> {
                     .rail(project_id, rail_id)
                     .ok_or_else(|| CommandError::new(CHANNEL, RAIL_GONE))?;
                 let env = self.nodus.env().await;
-                nodus_actions::draft_ticket(&*inner.runner, &env, &repo, &rail.name, rail.job.as_deref(), sentence)
-                    .await
-                    .map_err(|err| CommandError::new(CHANNEL, format!("Claude couldn’t draft it: {err}")))
+                let choice = inner.store.read(|s| s.settings.choice_for(rail.provider));
+                nodus_actions::draft_ticket_with_choice(
+                    &*inner.runner,
+                    &env,
+                    &repo,
+                    &rail.name,
+                    rail.job.as_deref(),
+                    sentence,
+                    &choice,
+                )
+                .await
+                .map_err(|err| {
+                    CommandError::new(CHANNEL, format!("{} couldn’t draft it: {err}", rail.provider.label()))
+                })
             })
             .await
     }

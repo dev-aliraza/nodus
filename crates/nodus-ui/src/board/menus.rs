@@ -209,7 +209,7 @@ impl BoardCanvas {
             NodeKind::Doc { index } => self.doc_menu(&board.docs[*index], &board.project.repo_path, &me),
             // RAIL-030: a rail's menu; a read-only board's has none.
             NodeKind::Rail { index } => {
-                let items = self.rail_menu(&board.rails[*index], &me);
+                let items = self.rail_menu(&board.rails[*index], &me, at);
                 if items.is_empty() {
                     return;
                 }

@@ -39,7 +39,12 @@ def main():
     entry = data / "applications" / f"{APP_ID}.desktop"
     entry.parent.mkdir(parents=True, exist_ok=True)
     template = Path(__file__).with_name(entry.name).read_text(encoding="utf-8")
-    entry.write_text(template.replace("Exec=/usr/bin/nodus", f"Exec={desktop_exec(binary)}"), encoding="utf-8")
+    icon_path = str(icon.resolve()).replace("\\", "\\\\")
+    command = desktop_exec(binary)
+    if "%" in str(binary):
+        command = "/usr/bin/env -- " + command
+    launcher = template.replace("Exec=/usr/bin/nodus", f"Exec={command}")
+    entry.write_text(launcher.replace(f"\nIcon={APP_ID}\n", f"\nIcon={icon_path}\n"), encoding="utf-8")
     print(f"Installed {entry}")
 
 

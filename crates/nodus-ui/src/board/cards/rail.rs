@@ -331,6 +331,7 @@ impl BoardCanvas {
         } else {
             let pressed = self.title_pressed.clone();
             div()
+                .flex_1()
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -378,6 +379,26 @@ impl BoardCanvas {
                         this.open_pace_menu(&id, point(at.x, at.y + px(10. * zoom)), cx);
                     }))
             });
+        let provider = div()
+            .id(ElementId::Name(format!("rail-provider-{rid}").into()))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(fu(3.))
+            .text_size(fu(12.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(t.text_secondary)
+            .child(rail.provider.label())
+            .child(icon(Icon::ChevronDown, 10.0 * zoom, 2.0, t.text_secondary))
+            .when(interactive, |d| {
+                let id = rid.clone();
+                d.cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                        let at = e.position();
+                        this.open_rail_providers(&id, point(at.x, at.y + px(10. * zoom)), cx);
+                    }))
+            });
         let header = div()
             .absolute()
             .left(fu(INSET as f32))
@@ -394,7 +415,9 @@ impl BoardCanvas {
                     .line_height(fu(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_primary)
-                    .child(name),
+                    .gap(fu(6.))
+                    .child(name)
+                    .child(provider),
             )
             .child(
                 div()
