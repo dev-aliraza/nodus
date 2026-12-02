@@ -200,17 +200,24 @@ fn render_open(
         .read
         .as_ref()
         .map_or_else(|| unread_face(&doc.path), |r| r.face.clone());
-    // DOC-031, DOC-084: its Claude's column at the text's right.
+    // DOC-031, DOC-084: its Claude's column at the text's right, after its
+    // comment margin (DOC-111).
     let column = if node.shows_claude {
         BoardDoc::CLAUDE_W as f32
     } else {
         0.0
     };
+    let beside = column
+        + if node.margin.is_some() {
+            nodus_domain::MARGIN_W as f32
+        } else {
+            0.0
+        };
     let (w, h) = if resizing(&id, window, cx) {
         (node.node.size.width, node.node.size.height)
     } else {
         let (w, h) = doc.open_size();
-        (w as f32 + column, h as f32)
+        (w as f32 + beside, h as f32)
     };
     let claude_now = node
         .claude
@@ -325,7 +332,8 @@ fn render_open(
         .id(anim::key(&id, "doc-body"))
         .relative()
         .flex_1()
-        .min_h_0()
+        .min_w_0()
+        .h_full()
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             if let Some(focus) = &pressed {
@@ -417,7 +425,15 @@ fn render_open(
                                 .flex()
                                 .flex_col()
                                 .child(title_bar)
-                                .child(body)
+                                // DOC-111: the comment margin beside the text.
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .child(body)
+                                        .children(node.margin.clone()),
+                                )
                                 .child(doc_editor::message_line(
                                     message.as_ref(),
                                     Some(show_claude),
@@ -434,7 +450,7 @@ fn render_open(
         &id,
         Resized::Doc(id.clone()),
         (doc.x as f32, doc.y as f32, node.node.size.width, node.node.size.height),
-        (BoardDoc::OPEN_MIN_W as f32, BoardDoc::OPEN_MIN_H as f32),
+        (BoardDoc::OPEN_MIN_W as f32 + beside, BoardDoc::OPEN_MIN_H as f32),
         18.0,
         None,
         window,
@@ -681,6 +697,7 @@ fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, 
     let status = match claude_now {
         Some(now) => now.render(&doc.id, 11., z, &t, window, cx),
         None => div()
+            .min_w_0()
             .text_size(fu(11.))
             .line_height(fu(14.))
             .text_color(t.text_tertiary)
@@ -688,6 +705,33 @@ fn render_card(node: &DocNode<'_>, flash: Option<Instant>, window: &mut Window, 
             .child(status)
             .into_any_element(),
     };
+    // DOC-021, DOC-116: then, with comments, ` · `, the bubble and how many
+    // threads it has.
+    let threads = doc.comment_count();
+    let status = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .child(status)
+        .when(threads > 0, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(fu(3.))
+                    .text_size(fu(11.))
+                    .line_height(fu(14.))
+                    .text_color(t.text_tertiary)
+                    .child(" · ")
+                    .child(
+                        icon(Icon::MessageSquare, 11., 2., t.text_tertiary)
+                            .size(fu(11.))
+                            .flex_none(),
+                    )
+                    .child(SharedString::from(threads.to_string())),
+            )
+        });
 
     let hs = hover.clone();
     // DOC-056: the face fades, not the page under it, or the ring's fill

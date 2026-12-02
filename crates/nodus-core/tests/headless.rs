@@ -3394,3 +3394,151 @@ async fn a_session_writes_a_doc_and_its_card_goes_up_beside_it() {
     );
     world.stop(nodus).await;
 }
+
+/// DOC-110…DOC-116: comments are kept with the board, never in the file; one
+/// that mentions @Claude sends its doc's Claude the thread, which answers
+/// with reply_to_comment, or with its last words when its turn ends without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comment_that_mentions_claude_gets_its_reply_in_the_thread() {
+    use nodus_core::domain::{DocAnchor, DocAsk, DocBy};
+    let world = World::new().await;
+    let nodus = world.start().await;
+    let repo = world.repo("billing").await;
+    let project = nodus
+        .projects()
+        .add(Some(repo.to_string_lossy().into_owned()))
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let text = "# Billing\n\n## Goals\n\nCharge teams by seat.";
+    std::fs::write(repo.join("docs/billing.md"), format!("{text}\n")).unwrap();
+    let docs = nodus.docs();
+    let doc = docs
+        .put(&project.id, "docs/billing.md", 900.0, 900.0, None)
+        .await
+        .unwrap()
+        .doc;
+    nodus.board().load(&project.id).await.unwrap();
+    let mut events = Events::new(&nodus);
+
+    // DOC-110, DOC-112: kept with the board, not in the file.
+    let at = text.find("teams").unwrap();
+    let anchor = DocAnchor::of_selection(text, at..at + "teams".len()).unwrap();
+    let comment = docs
+        .comment(&project.id, &doc.id, &anchor, "@Claude per seat or per team?")
+        .await
+        .unwrap();
+    let board = nodus.board().load(&project.id).await.unwrap();
+    assert_eq!(board.docs[0].comments, std::slice::from_ref(&comment));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("docs/billing.md")).unwrap(),
+        format!("{text}\n")
+    );
+    let err = docs.comment(&project.id, "gone", &anchor, "x").await.unwrap_err();
+    assert_eq!(err.message(), "That doc is gone");
+
+    // DOC-113: the thread goes to its Claude, which starts on it.
+    let ask = DocAsk::Comment {
+        comment_id: comment.id.clone(),
+    };
+    let asked = docs.ask(&project.id, &doc.id, &ask, text).await.unwrap();
+    let id = asked.session_id.clone();
+    assert_eq!(docs.awaiting(&project.id, &doc.id), std::slice::from_ref(&comment.id));
+    events.printed(&id, "stand-in ready").await;
+    let argv = &runs(&world, &id, 1).await[0];
+    assert_eq!(
+        argv[argv.len() - 1],
+        format!(
+            "[Nodus] A comment on docs/billing.md, id {}, on “teams” (line 5):\n\nYou: @Claude per seat or per team?\n\nAnswer it with reply_to_comment. Change the doc only if it asks you to.",
+            comment.id
+        )
+    );
+    let system = &argv[argv.iter().position(|a| a == "--append-system-prompt").unwrap() + 1];
+    assert!(system.contains("Answer a comment with reply_to_comment."));
+
+    // DOC-115: it has the tool, and answers in the thread.
+    let (port, token) = hook_target(&world.env_of(&id));
+    let listed = mcp(
+        port,
+        &token,
+        &id,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names.last(), Some(&"reply_to_comment"));
+    let replied = tool(
+        port,
+        &token,
+        &id,
+        "reply_to_comment",
+        json!({ "comment_id": comment.id, "text": "Per seat: line 5 says so." }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replied, json!({ "ok": true }));
+    assert!(docs.awaiting(&project.id, &doc.id).is_empty(), "answered");
+    hook(port, &token, &id, "Stop", &json!({})).await;
+    events.status(&id, SessionStatus::Done, true).await;
+
+    // A reply that asks again, whose turn ends without reply_to_comment: its
+    // last words become the reply. The board tells the time in whole
+    // milliseconds: past the one Claude replied in, as a person's reply is.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    docs.reply(&project.id, &doc.id, &comment.id, "@Claude say so up top")
+        .await
+        .unwrap();
+    assert!(!docs.ask(&project.id, &doc.id, &ask, text).await.unwrap().queued);
+    events.printed(&id, "You: @Claude say so up top").await;
+    hook(port, &token, &id, "UserPromptSubmit", &json!({ "prompt": "x" })).await;
+    events.status(&id, SessionStatus::Working, true).await;
+    write_transcript(
+        &world.home,
+        &project,
+        &id,
+        &[
+            transcript_line("user", "[Nodus] A comment on docs/billing.md", 1),
+            transcript_line("assistant", "Added a line on seats to the intro.", 2),
+        ],
+    );
+    hook(port, &token, &id, "Stop", &json!({})).await;
+    events.status(&id, SessionStatus::Done, true).await;
+    events
+        .until(|e| matches!(e, Event::BoardChanged { project_id } if *project_id == project.id))
+        .await;
+    let thread = nodus.board().load(&project.id).await.unwrap().docs[0].comments[0].clone();
+    let said: Vec<(DocBy, &str)> = thread.replies.iter().map(|r| (r.by, r.text.as_str())).collect();
+    assert_eq!(
+        said,
+        [
+            (DocBy::Claude, "Per seat: line 5 says so."),
+            (DocBy::You, "@Claude say so up top"),
+            (DocBy::Claude, "Added a line on seats to the intro."),
+        ]
+    );
+    assert!(docs.awaiting(&project.id, &doc.id).is_empty());
+
+    // DOC-114: saved, a thread's line follows its words.
+    let moved = format!("# Billing\n\nIntro.\n\n{}", &text["# Billing\n\n".len()..]);
+    docs.save(&project.id, &doc.id, &moved, text).await.unwrap();
+    let thread = nodus.board().load(&project.id).await.unwrap().docs[0].comments[0].clone();
+    assert_eq!(thread.anchor.line, 7);
+
+    // DOC-116: resolved, it goes.
+    docs.resolve(&project.id, &doc.id, &comment.id).await.unwrap();
+    assert!(
+        nodus.board().load(&project.id).await.unwrap().docs[0]
+            .comments
+            .is_empty()
+    );
+    let err = docs.resolve(&project.id, &doc.id, &comment.id).await.unwrap_err();
+    assert_eq!(err.message(), "That comment is gone");
+
+    world.stop(nodus).await;
+}

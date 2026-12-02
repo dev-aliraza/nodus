@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 const RUN: &str = "run-session";
 const TICKET: &str = "ticket-session";
 const BRAIN: &str = "brain-session";
+const DOC_CLAUDE: &str = "doc-claude-session";
 
 /// Every call the server made, as `[name, args…]`, and what to answer.
 #[derive(Default)]
@@ -57,6 +58,13 @@ impl BoardToolHandlers for Mock {
     }
     fn is_rail_brain(&self, session_id: &str) -> bool {
         session_id == BRAIN
+    }
+    fn is_doc_claude(&self, session_id: &str) -> bool {
+        session_id == DOC_CLAUDE
+    }
+    fn reply_to_comment(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        self.record(json!(["replyToComment", self_id, args]));
+        Ok(json!({ "ok": true }))
     }
     fn create_doc(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
         self.record(json!(["createDoc", project_id, self_id, args]));
@@ -329,6 +337,45 @@ async fn protocol_gives_every_session_the_note_and_view_tools_and_action_runs_th
     let mut brain = common.to_vec();
     brain.extend(["set_needs", "split_ticket", "let_through", "set_pace", "retry_ticket"]);
     assert_eq!(tool_names(&server, BRAIN).await, brain);
+    // DOC-115: a doc's Claude answers comments, last.
+    let mut doc_claude = common.to_vec();
+    doc_claude.push("reply_to_comment");
+    assert_eq!(tool_names(&server, DOC_CLAUDE).await, doc_claude);
+}
+
+#[tokio::test]
+async fn tools_keep_reply_to_comment_to_a_docs_claude() {
+    // DOC-115
+    let server = server(Mock::default());
+    let args = json!({ "comment_id": "c1", "text": "Per seat." });
+    for other in ["s1", TICKET, BRAIN, RUN] {
+        let reply = call(&server, other, "reply_to_comment", Some(args.clone())).await;
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(text(&reply), "reply_to_comment is only for a doc’s Claude");
+    }
+    assert!(mock(&server).called("replyToComment").is_empty());
+    let reply = call(&server, DOC_CLAUDE, "reply_to_comment", Some(args.clone())).await;
+    assert_eq!(parsed(&reply), json!({ "ok": true }));
+    assert_eq!(
+        mock(&server).called("replyToComment"),
+        vec![json!(["replyToComment", DOC_CLAUDE, args])]
+    );
+    // Its description, word for word.
+    let listed = server
+        .answer(DOC_CLAUDE, &json!({ "id": 1, "method": "tools/list" }))
+        .await;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "reply_to_comment")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        tool["description"],
+        "Replies in a comment thread on the doc you look after, on the user's Nodus board. Use it to answer a comment that mentions @Claude; Nodus sends you the thread and its id. Keep it short: what you found, or what you changed in the doc."
+    );
+    assert_eq!(tool["inputSchema"]["required"], json!(["comment_id", "text"]));
 }
 
 #[tokio::test]
@@ -418,6 +465,8 @@ fn protocol_allows_every_tool_by_name_and_keeps_the_token_out_of_the_config() {
             "mcp__nodus__let_through",
             "mcp__nodus__set_pace",
             "mcp__nodus__retry_ticket",
+            // DOC-136: a doc's Claude's.
+            "mcp__nodus__reply_to_comment",
         ]
     );
     let config: Value = serde_json::from_str(BOARD_MCP_CONFIG).unwrap();

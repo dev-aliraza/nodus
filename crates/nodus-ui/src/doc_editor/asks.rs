@@ -1,14 +1,17 @@
 //! Asking a doc's Claude from its text (DOC-090…DOC-094): the selection bar
-//! over words selected, the ask box with its chips, and `/` on an empty
-//! line. Both float over the text, at the board's zoom, drawn last so
-//! nothing clips them. Comments come with comment threads.
+//! over words selected (whose `Comment` starts a thread in the margin,
+//! DOC-112), the ask box with its chips, and `/` on an empty line. Both
+//! float over the text, at the board's zoom, drawn last so nothing clips
+//! them.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     anchored, deferred, div, point, px,
 };
@@ -16,6 +19,7 @@ use nodus_domain::{DocAsk, DocChip, js};
 
 use super::editor::DocEditor;
 use crate::board::units::{fu, zoomed};
+use crate::components::icon::{Icon, icon};
 use crate::theme::{self, ai, tokens::alpha};
 
 /// DOC-090: the bar sits this far above the selection.
@@ -27,8 +31,9 @@ const BAR_RADIUS: f32 = 9.0;
 pub const BOX_W: f32 = 360.0;
 const BOX_H: f32 = 78.0;
 const BOX_RADIUS: f32 = 10.0;
-/// DOC-090: the selection bar's one button (Comment comes with comments).
+/// DOC-090: the selection bar's buttons.
 pub const ASK_CLAUDE: &str = "Ask Claude…";
+pub const COMMENT: &str = "Comment";
 /// DOC-091, DOC-092: the ask box's placeholders.
 pub const SELECTION_PLACEHOLDER: &str = "Ask Claude to change this…";
 pub const WRITE_PLACEHOLDER: &str = "What should Claude write here?";
@@ -104,6 +109,9 @@ pub struct Asks {
     /// Where what floats was last put: placed from the text as last laid
     /// out, it's put again once the text settles.
     pub last_at: Option<Point<Pixels>>,
+    /// The selection bar's buttons as last drawn, `Ask Claude…` then
+    /// `Comment` (for the test driver).
+    pub bar_buttons: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 
 impl DocEditor {
@@ -286,8 +294,32 @@ impl DocEditor {
             }))
             .child(ai::sparkle(13.0 * self.scale(), 2.0, ai::SPARKLE, 0.0))
             .child(ASK_CLAUDE);
+        // DOC-090, DOC-112: `Comment` starts a thread on the words.
+        let comment = div()
+            .id("doc-comment")
+            .flex()
+            .items_center()
+            .gap(fu(6.))
+            .h(fu(BAR_BUTTON))
+            .px(fu(10.))
+            .rounded(fu(BAR_RADIUS - 3.))
+            .text_size(fu(12.5))
+            .text_color(t.text_secondary)
+            .hover(|d| d.bg(t.bg_hover).text_color(t.text_primary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|e, _, window, cx| {
+                cx.stop_propagation();
+                e.comment_on_selection(window, cx);
+            }))
+            .child(icon(Icon::MessageSquare, 13., 2., t.text_secondary).size(fu(13.)))
+            .child(COMMENT);
+        let buttons = self.asks.bar_buttons.clone();
         div()
+            .on_children_prepainted(move |bounds, _, _| *buttons.borrow_mut() = bounds)
             .id("doc-selection-bar")
+            .flex()
+            .items_center()
+            .gap(fu(2.))
             .p(fu(4.))
             .rounded(fu(BAR_RADIUS))
             .bg(alpha(t.bg_elevated, 0.96))
@@ -296,6 +328,7 @@ impl DocEditor {
             .shadow(crate::views::card::shadows(&t.shadow_md, self.scale()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(ask)
+            .child(comment)
             .into_any_element()
     }
 
@@ -403,6 +436,11 @@ impl DocEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_090_doc_112_the_bar_asks_claude_or_comments() {
+        assert_eq!((ASK_CLAUDE, COMMENT), ("Ask Claude…", "Comment"));
+    }
 
     #[test]
     fn doc_090_shows_over_words_not_whitespace() {

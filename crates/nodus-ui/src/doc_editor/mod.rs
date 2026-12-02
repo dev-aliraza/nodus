@@ -6,6 +6,7 @@
 //! board and its pane in the session window both draw it.
 
 pub mod asks;
+pub mod comments;
 pub mod editor;
 pub mod history;
 pub mod keys;

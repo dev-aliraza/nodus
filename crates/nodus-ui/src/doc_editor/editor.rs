@@ -183,6 +183,21 @@ pub struct DocEditor {
     pub on_remove: Option<OnRemove>,
     /// A read-only board's doc can be read, selected and copied (DOC-048).
     pub editable: bool,
+    /// Counts the text's changes, so what's read from it is kept until it
+    /// changes again.
+    rev: u64,
+    /// DOC-111, DOC-114: where the threads' words are, as last found, for
+    /// the text at `rev` and those anchors.
+    spots: RefCell<Option<Spots>>,
+}
+
+/// DOC-114: the threads' words as found in the text: by thread id, in the
+/// order of their words, those gone last.
+#[derive(Debug, Clone, Default)]
+pub struct Spots {
+    rev: u64,
+    anchors: Vec<(String, nodus_domain::DocAnchor)>,
+    pub found: Rc<Vec<(String, Option<Range<usize>>)>>,
 }
 
 /// Real milliseconds, for the history's 900 ms (the parity clock is
@@ -232,7 +247,75 @@ impl DocEditor {
             scroll: ScrollHandle::new(),
             on_remove: None,
             editable: true,
+            rev: 0,
+            spots: RefCell::default(),
         }
+    }
+
+    /// DOC-111, DOC-114: where each of the doc's threads' words are in the
+    /// text now, in their order, those gone last; found again only when
+    /// the text or the threads changed.
+    pub fn comment_spots(&self, cx: &gpui::App) -> Rc<Vec<(String, Option<Range<usize>>)>> {
+        // Only the anchors are read: what's said in the threads doesn't
+        // move them.
+        let anchors: Vec<(String, nodus_domain::DocAnchor)> = self
+            .state
+            .read(cx)
+            .board
+            .as_ref()
+            .and_then(|b| b.docs.iter().find(|d| d.id == self.doc_id))
+            .map(|d| d.comments.iter().map(|c| (c.id.clone(), c.anchor.clone())).collect())
+            .unwrap_or_default();
+        let mut spots = self.spots.borrow_mut();
+        if let Some(s) = spots.as_ref()
+            && s.rev == self.rev
+            && s.anchors == anchors
+        {
+            return s.found.clone();
+        }
+        let mut found: Vec<(String, Option<Range<usize>>)> = anchors
+            .iter()
+            .map(|(id, anchor)| (id.clone(), nodus_domain::find_anchor(&self.text, anchor)))
+            .collect();
+        // DOC-111: in the order of their words, those gone last, oldest
+        // first among equals (a stable sort, as `threads_in_order` has it).
+        found.sort_by_key(|(_, at)| at.as_ref().map_or(usize::MAX, |r| r.start));
+        let found = Rc::new(found);
+        *spots = Some(Spots {
+            rev: self.rev,
+            anchors,
+            found: found.clone(),
+        });
+        found
+    }
+
+    /// DOC-090: the selection bar's buttons as last drawn, `Ask Claude…`
+    /// then `Comment` (for the test driver).
+    pub fn bar_buttons(&self) -> Vec<Bounds<Pixels>> {
+        self.asks.bar_buttons.borrow().clone()
+    }
+
+    /// DOC-111: a click on a thread selects its words, the text taking the
+    /// keyboard to show them.
+    pub fn select_words(&mut self, words: Range<usize>, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let words = clamp(&self.text, words);
+        self.set_sel(words, false);
+        // The selection bar waits for the next selection.
+        self.asks.hidden_for = Some(self.selection());
+        window.focus(&self.focus, cx);
+        self.moved(cx);
+    }
+
+    /// DOC-112: `Comment` in the selection bar: a new thread on the words
+    /// selected, written in the margin.
+    pub(super) fn comment_on_selection(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(anchor) = nodus_domain::DocAnchor::of_selection(&self.text, self.selection()) else {
+            return;
+        };
+        self.asks.hidden_for = Some(self.selection());
+        let margin = super::comments::margin(&self.doc_id, &self.project_id, &cx.entity(), &self.state, cx);
+        margin.update(cx, |m, cx| m.start_draft(anchor, window, cx));
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -313,6 +396,7 @@ impl DocEditor {
             return;
         }
         self.text = editor_text(&file.text);
+        self.rev += 1;
         self.base = Some(self.text.clone());
         let end = self.text.len();
         self.set_sel(end..end, false);
@@ -391,6 +475,7 @@ impl DocEditor {
                 turn.line = turn.line.map(|l| moved_line(&old, &new, l));
             }
             self.text = new;
+            self.rev += 1;
             self.sel = anchor.min(head)..anchor.max(head);
             self.reversed = head < anchor;
             self.marked = None;
@@ -430,6 +515,13 @@ impl DocEditor {
     /// DOC-033: the message line says this for 6 s.
     fn say(&mut self, message: String, cx: &mut Context<'_, Self>) {
         self.say_message(Message::plain(message), cx);
+    }
+
+    /// DOC-033: the message line says this for 6 s (the comment margin's
+    /// news: a post that failed).
+    pub(super) fn tell(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        self.say(message, cx);
+        cx.notify();
     }
 
     /// DOC-033, DOC-101: the message line says this for 6 s.
@@ -606,6 +698,11 @@ impl DocEditor {
     }
 
     fn moved(&mut self, cx: &mut Context<'_, Self>) {
+        // DOC-090: the bar put away for a selection comes back for the
+        // next one, even the same words selected again.
+        if self.asks.hidden_for.as_ref() != Some(&self.sel) {
+            self.asks.hidden_for = None;
+        }
         self.marked = None;
         self.frame.borrow_mut().reveal = true;
         cx.notify();
@@ -628,6 +725,7 @@ impl DocEditor {
     }
 
     fn edited(&mut self, cx: &mut Context<'_, Self>) {
+        self.rev += 1;
         self.goal_x = None;
         self.marked = None;
         self.frame.borrow_mut().reveal = true;
@@ -1029,6 +1127,17 @@ impl DocEditor {
             crate::servers::open_url(&url, cx);
             return;
         }
+        // DOC-111: a click on a thread's words scrolls the margin to it and
+        // rings it; the caret goes there as any click puts it.
+        if e.click_count == 1 && !e.modifiers.modified() {
+            let spots = self.comment_spots(cx);
+            if let Some((id, _)) = spots
+                .iter()
+                .find(|(_, r)| r.as_ref().is_some_and(|r| r.start <= at && at < r.end))
+            {
+                super::comments::show_thread(&self.doc_id, id, cx);
+            }
+        }
         self.goal_x = None;
         let unit = match e.click_count {
             1 => Unit::Char,
@@ -1150,16 +1259,29 @@ impl DocEditor {
         let editable = self.can_edit();
 
         let collapsed = sel.is_empty();
-        // Under the text: the selection.
+        // DOC-111: the threads' words, in the yellow notes tone at 28%.
+        let commented: Vec<Range<usize>> = self
+            .comment_spots(cx)
+            .iter()
+            .filter_map(|(_, words)| words.clone())
+            .collect();
+        let comment_color = alpha(super::comments::NOTE_TONE, super::comments::WORDS_TINT);
+        // Under the text: the threads' words, then the selection.
         let under = {
             let me = me.clone();
             canvas(
                 |_, _, _| {},
                 move |_, _, window, cx| {
+                    let editor = me.read(cx);
+                    for words in &commented {
+                        for rect in editor.selection_rects(words) {
+                            window.paint_quad(fill(rect, comment_color));
+                        }
+                    }
                     if !(focused || asking) || sel.is_empty() {
                         return;
                     }
-                    for rect in me.read(cx).selection_rects(&sel) {
+                    for rect in editor.selection_rects(&sel) {
                         window.paint_quad(fill(rect, selection_color));
                     }
                 },
@@ -1379,18 +1501,8 @@ impl DocEditor {
             AskAt::Write(line) => *line,
         };
         let ask = at.ask(&self.text, asked);
-        self.flush(cx);
-        self.claude = None;
-        let turn = self.claude_turn();
-        turn.line = Some(line);
-        turn.asked = true;
-        let n = turn.n;
-        let (nodus, project_id, doc_id, text) = (
-            self.nodus.clone(),
-            self.project_id.clone(),
-            self.doc_id.clone(),
-            self.text.clone(),
-        );
+        let (n, text) = self.begin_ask(Some(line), true, cx);
+        let (nodus, project_id, doc_id) = (self.nodus.clone(), self.project_id.clone(), self.doc_id.clone());
         let rt = crate::board::core_rt(cx);
         cx.spawn(async move |this, cx| {
             let asked = crate::board::on_core(
@@ -1404,7 +1516,30 @@ impl DocEditor {
         cx.notify();
     }
 
-    fn asked(&mut self, n: u64, asked: Result<DocAsked, nodus_core::CommandError>, cx: &mut Context<'_, Self>) {
+    /// DOC-093, DOC-094: an ask begins: any pending save written first, so
+    /// the file matches the text asked about, and a turn of its own, with
+    /// the flag on `line` (from 0) while its Claude works. `asked` for the
+    /// text's own asks, which say so when they change nothing (DOC-102).
+    /// Gives the turn and the text as it's asked.
+    pub(super) fn begin_ask(&mut self, line: Option<usize>, asked: bool, cx: &mut Context<'_, Self>) -> (u64, String) {
+        self.flush(cx);
+        self.claude = None;
+        let turn = self.claude_turn();
+        turn.line = line;
+        turn.asked = asked;
+        let n = turn.n;
+        cx.notify();
+        (n, self.text.clone())
+    }
+
+    /// What `docs:ask` answered for turn `n`: its Claude, or why it
+    /// couldn't be asked, on the message line (DOC-081).
+    pub(super) fn asked(
+        &mut self,
+        n: u64,
+        asked: Result<DocAsked, nodus_core::CommandError>,
+        cx: &mut Context<'_, Self>,
+    ) {
         match asked {
             Ok(asked) => {
                 self.claude_id = Some(asked.session_id);

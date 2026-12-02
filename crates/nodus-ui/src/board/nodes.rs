@@ -159,6 +159,9 @@ pub struct DocNode<'a> {
     pub claude: Option<(String, nodus_domain::SessionStatus, bool)>,
     /// Its Claude shows beside its text (DOC-084).
     pub shows_claude: bool,
+    /// Its comment margin, while it shows beside the open doc's text
+    /// (DOC-111).
+    pub margin: Option<gpui::Entity<crate::doc_editor::comments::CommentMargin>>,
 }
 
 /// The archive frame: the folded stack, or the open panel.
@@ -348,7 +351,7 @@ impl BoardActions {
     /// DOC-056: the card of a doc whose file is gone, off the board.
     pub fn remove_doc(&self, doc_id: &str, cx: &mut App) {
         let ids = vec![doc_id.to_owned()];
-        self.with(cx, move |c, cx| c.state.update(cx, |s, cx| s.remove_docs(ids, cx)));
+        self.with(cx, move |c, cx| c.remove_docs_asking(ids, cx));
     }
 
     /// DOC-031: an open doc resized to `rect`, kept at once and saved as
