@@ -55,14 +55,18 @@ pub(crate) struct Drafting {
 }
 
 /// TICKET-012: a ticket Claude drafted (or couldn't), up in the ticket card
-/// for the user to check before it's added.
+/// for the user to check before it's added; or TICKET-035's, made on the
+/// board with no rail, its fields empty.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DraftCard {
     /// Which draft this is, so a new one gets fields of its own.
     pub key: u64,
+    /// Its rail; empty for one made on the board.
     pub rail: String,
     /// The rail's name when it was drafted, for the card's title.
     pub rail_name: String,
+    /// TICKET-035: where one made on the board goes, its chip's top-left.
+    pub at: Option<Point>,
     pub title: String,
     pub brief: String,
     pub done_when: Vec<String>,
@@ -90,6 +94,7 @@ impl DraftCard {
             key,
             rail: rail.id.clone(),
             rail_name: rail.name.clone(),
+            at: None,
             title,
             brief,
             done_when,
@@ -98,9 +103,32 @@ impl DraftCard {
         }
     }
 
-    /// TICKET-012: the card's title.
+    /// TICKET-035: a ticket to make on the board with no rail, its chip
+    /// centred on `p`, the board menu's spot.
+    pub fn loose(key: u64, p: Point) -> Self {
+        Self {
+            key,
+            rail: String::new(),
+            rail_name: String::new(),
+            at: Some(Point {
+                x: js::round(p.x - diagram::CHIP_W / 2.0),
+                y: js::round(p.y - diagram::CHIP_H / 2.0),
+            }),
+            title: String::new(),
+            brief: String::new(),
+            done_when: Vec::new(),
+            links: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// TICKET-012, TICKET-035: the card's title.
     pub fn heading(&self) -> String {
-        format!("New ticket on “{}”", self.rail_name)
+        if self.at.is_some() {
+            "New ticket".to_owned()
+        } else {
+            format!("New ticket on “{}”", self.rail_name)
+        }
     }
 }
 
@@ -178,6 +206,8 @@ pub(crate) struct RailsUi {
     /// TICKET-028: the hint under a working ticket that was dragged.
     pub held_hint: Option<super::ticket_drag::HeldHint>,
     pub hint_timer: Option<Task<()>>,
+    /// TICKET-036: loose tickets whose ▶ is on its way to the core.
+    pub starting: std::collections::HashSet<String>,
 }
 
 impl RailsUi {
@@ -1127,25 +1157,89 @@ impl BoardCanvas {
     }
 
     /// TICKET-012: `Add ticket` on a draft's card: the ticket with the
-    /// card's fields. The card closes on success, and says why not on a
-    /// failure.
+    /// card's fields, on its rail; or, TICKET-035, loose on the board `at`
+    /// its spot. The card closes on success, and says why not on a failure.
     pub(crate) fn add_drafted_ticket(
         &mut self,
         rail: &str,
+        at: Option<Point>,
         new: NewTicket,
         cx: &mut Context<'_, Self>,
     ) -> Task<Result<(), String>> {
         let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
         let (project_id, rail) = (self.project_id.clone(), rail.to_owned());
         cx.spawn(async move |_, _| {
-            crate::board::on_core(
-                &rt,
-                async move { nodus.rails().add_ticket(&project_id, &rail, &new).await },
-            )
+            crate::board::on_core(&rt, async move {
+                match at {
+                    Some(at) => nodus.rails().add_loose_ticket(&project_id, at, &new).await,
+                    None => nodus.rails().add_ticket(&project_id, &rail, &new).await,
+                }
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.message().to_owned())
         })
+    }
+
+    /// TICKET-035: `New ticket here…`: the ticket card opens as a draft
+    /// with no rail, to make the ticket loose at `p` (its chip centred
+    /// there) once it's saved.
+    pub(crate) fn new_ticket_here(&mut self, p: Point, cx: &mut Context<'_, Self>) {
+        if self.read_only() || self.on_server(cx) {
+            return;
+        }
+        self.rails.hover = None;
+        self.rails.drafts += 1;
+        self.rails.draft = Some(DraftCard::loose(self.rails.drafts, p));
+        cx.notify();
+    }
+
+    /// TICKET-036: whether a ticket's ▶ shows: loose, neither working nor
+    /// done, its own session not at work on it (waiting for the user
+    /// mid-turn), on a board that can change, and not on its way already.
+    pub(crate) fn can_start_here(&self, ticket: &BoardTicket) -> bool {
+        let Some(board) = self.source.as_ref() else {
+            return false;
+        };
+        let node = |s: &str| board.cards.iter().find(|c| c.node.session_id == s).map(|c| &c.node);
+        ticket.is_loose()
+            && matches!(ticket.status, TicketStatus::Waiting | TicketStatus::NeedsYou)
+            && !nodus_board::rails::order::at_work(ticket, node)
+            && !self.read_only()
+            && !self.rails.starting.contains(&ticket.id)
+    }
+
+    /// TICKET-036: ▶ (or the menu's `Start session`): a Claude session on the
+    /// loose ticket beside it, without opening its window; the board pans
+    /// to show it. A failure says why, and the ticket needs the user.
+    pub(crate) fn start_ticket_here(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        if !self.ticket(id).is_some_and(|t| self.can_start_here(t)) {
+            return;
+        }
+        self.rails.hover = None;
+        self.rails.starting.insert(id.to_owned());
+        cx.notify();
+        let (nodus, rt) = (self.nodus(cx), crate::board::core_rt(cx));
+        let (project_id, ticket_id) = (self.project_id.clone(), id.to_owned());
+        cx.spawn(async move |this, cx| {
+            let tid = ticket_id.clone();
+            let started =
+                crate::board::on_core(&rt, async move { nodus.rails().start_here(&project_id, &tid).await }).await;
+            let _ = this.update(cx, |c, cx| {
+                c.rails.starting.remove(&ticket_id);
+                match started {
+                    Ok(card) => {
+                        let (x, y) = (card.node.x, card.node.y);
+                        let size = nodus_board::geometry::card_size(Some(&card.node));
+                        c.state.update(cx, |s, cx| s.upsert_card(card, cx));
+                        c.ensure_visible(Point { x, y }, size, cx);
+                    }
+                    Err(err) => c.show_toast(err.ipc_message(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// TICKET-021: a ticket's latest session in the session window, or its
@@ -1224,6 +1318,13 @@ impl BoardCanvas {
             items.push(item(me, "Edit ticket…", Icon::Pencil, move |c, cx| {
                 c.rails.edit = Some(id.clone());
                 cx.notify();
+            }));
+        }
+        // TICKET-036: as its ▶ does.
+        if self.can_start_here(ticket) {
+            let id = id.to_owned();
+            items.push(item(me, "Start session", Icon::Play, move |c, cx| {
+                c.start_ticket_here(&id, cx);
             }));
         }
         let runs = !ticket.is_loose();
@@ -1758,6 +1859,19 @@ mod tests {
             card.error.as_deref(),
             Some("Claude couldn’t draft it: Drafting the ticket took too long")
         );
+    }
+
+    #[test]
+    fn ticket_035_a_ticket_made_here_opens_an_empty_card_with_no_rail() {
+        let card = DraftCard::loose(3, Point { x: 500.4, y: 300.0 });
+        assert_eq!(card.heading(), "New ticket");
+        assert_eq!(card.rail, "");
+        // Its chip goes centred on the menu's spot, rounded.
+        assert_eq!(card.at, Some(Point { x: 438.0, y: 278.0 }));
+        assert!(card.title.is_empty() && card.brief.is_empty() && card.error.is_none());
+        // A rail's draft has no spot.
+        let rail = BoardRail::new("r", "Code", 0.0, 0.0, 0.0);
+        assert_eq!(DraftCard::of(1, &rail, "x", Err("no".into())).at, None);
     }
 
     #[test]

@@ -350,9 +350,10 @@ impl ChatView {
             None => div()
                 .text_size(self.px(13.5))
                 .line_height(self.px(20.))
+                // DOC-085: an ask from a doc, drawn short.
                 .child(gpui::base::SelectableText::new(
                     SharedString::from(format!("chat-prompt-{id}")),
-                    text.clone(),
+                    nodus_domain::shown_ask(text).unwrap_or_else(|| text.clone()),
                 ))
                 .into_any_element(),
         };

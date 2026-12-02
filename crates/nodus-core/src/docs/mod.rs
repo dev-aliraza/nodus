@@ -2,6 +2,7 @@
 //! following those files as they change on disk. Docs aren't on a server's
 //! board yet (DOC-006).
 
+mod claude;
 mod files;
 mod tools;
 
@@ -19,6 +20,8 @@ use crate::error::OnChannel;
 use crate::nodus::Inner;
 use crate::{CommandError, CommandResult, Nodus};
 
+pub use claude::DocAsked;
+pub(crate) use claude::DocClaudes;
 pub(crate) use files::DocFiles;
 pub(crate) use tools::CoreDocTools;
 
@@ -213,11 +216,13 @@ impl DocsApi<'_> {
     }
 
     /// `docs:remove` (DOC-027): the cards go, with their links and group
-    /// places; the files stay as they are.
+    /// places, and their Claudes stop; the files stay as they are, and so
+    /// do the Claudes' transcripts.
     pub async fn remove(&self, project_id: &str, doc_ids: &[String]) -> CommandResult<()> {
         self.local(project_id, "docs:remove")?;
         let inner = &self.nodus.inner;
-        inner.board.remove_docs(project_id, doc_ids);
+        let gone = inner.board.remove_docs(project_id, doc_ids);
+        inner.stop_doc_claudes(&gone);
         inner.follow_docs(project_id);
         Ok(())
     }
@@ -240,9 +245,13 @@ impl Inner {
         self.docs.follow(project_id, &folder, &self.board.docs(project_id));
     }
 
-    /// DOC-053: the working session on the board whose edits include this
-    /// file, if one is.
+    /// DOC-053: who's changing this file: its doc's Claude while it works
+    /// (`claude`, DOC-100), else the working session on the board whose
+    /// edits include it, if one is.
     fn session_editing(&self, project_id: &str, abs: &Path) -> Option<String> {
+        if self.doc_claude_writing(project_id, abs) {
+            return Some(nodus_domain::DOC_BY_CLAUDE.to_owned());
+        }
         let project = self.store.read(|state| state.project(project_id).cloned()).ok()?;
         let working: Vec<(String, String)> = self.store.read(|state| {
             state

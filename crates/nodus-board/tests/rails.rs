@@ -1602,3 +1602,204 @@ async fn rail_090_rails_pause_at_the_usage_limit_and_go_on_when_it_resets() {
     assert_eq!(f.board.lift_limit("p", None), std::slice::from_ref(&code.id));
     assert_eq!(pause(&held.id).map(|p| p.why), Some(PauseWhy::You));
 }
+
+#[tokio::test]
+async fn ticket_035_a_ticket_made_on_the_board_sits_loose_where_it_was_made() {
+    let f = Fixture::new();
+    let code = rail(&f);
+    let on = add(&f, &code.id, "Import the old orders");
+    f.events.take();
+    let new = NewTicket {
+        title: Some("Add search".into()),
+        done_when: vec!["the search test passes".into()],
+        needs: vec![on.id.clone()],
+        links: vec!["src/search.rs".into()],
+        ..NewTicket::from_you("Add a search box to the orders page.")
+    };
+    let t = f
+        .board
+        .add_loose_ticket("p", Point { x: 400.4, y: 119.6 }, &new)
+        .unwrap();
+    // On no rail, its chip's top-left where it was made, rounded; waiting,
+    // with the board's next number, from the user.
+    assert!(t.is_loose());
+    assert_eq!(
+        (t.x, t.y, t.status, t.number, t.source.kind),
+        (
+            Some(400.0),
+            Some(120.0),
+            TicketStatus::Waiting,
+            2,
+            TicketSourceKind::You
+        )
+    );
+    assert_eq!(
+        (t.title.as_str(), t.brief.as_str()),
+        ("Add search", "Add a search box to the orders page.")
+    );
+    assert_eq!(
+        (&t.done_when, &t.needs, &t.links),
+        (&new.done_when, &new.needs, &new.links)
+    );
+    assert_eq!(f.board.ticket("p", &t.id).unwrap(), t);
+    assert!(
+        f.events
+            .take()
+            .contains(&nodus_domain::Event::BoardChanged { project_id: "p".into() })
+    );
+    // TICKET-032: nothing starts it on its own.
+    let (layout, starts) = diagram_and_starts(&f, &code.id);
+    assert!(layout.slot(&t.id).is_none() && !starts.contains(&t.id));
+    // A title and a brief, and needs on the board, as any ticket's.
+    let at = Point { x: 0.0, y: 0.0 };
+    assert_eq!(
+        err(f.board.add_loose_ticket("p", at, &NewTicket::from_you("  "))),
+        "Give it a title and a brief"
+    );
+    let gone = NewTicket {
+        needs: vec!["gone".into()],
+        ..NewTicket::from_you("Go")
+    };
+    assert_eq!(
+        err(f.board.add_loose_ticket("p", at, &gone)),
+        "There’s no ticket gone on this board"
+    );
+}
+
+#[tokio::test]
+async fn ticket_036_its_play_starts_a_session_beside_it_that_reports_on_it() {
+    use nodus_board::rails::loose;
+    let f = Fixture::new();
+    let code = rail(&f);
+    let on = add(&f, &code.id, "Import the old orders");
+    let new = NewTicket {
+        title: Some("Add search".into()),
+        done_when: vec!["the search test passes".into()],
+        ..NewTicket::from_you("Add a search box to the orders page.")
+    };
+    let t = f
+        .board
+        .add_loose_ticket("p", Point { x: 400.0, y: 120.0 }, &new)
+        .unwrap();
+    // A ticket on a rail is its rail's to run.
+    assert_eq!(err(f.board.claim_here("p", &on.id)), loose::ON_A_RAIL);
+    assert_eq!(err(f.board.claim_here("p", "gone")), "That ticket is gone");
+
+    // TICKET-036: working on its first try before its session starts, and
+    // not started twice.
+    let claimed = f.board.claim_here("p", &t.id).unwrap();
+    assert_eq!((claimed.status, claimed.tries), (TicketStatus::Working, 1));
+    assert_eq!(err(f.board.claim_here("p", &t.id)), loose::WORKING_ALREADY);
+    let launcher = FakeLauncher::new(&f.store, None);
+    let card = f.board.start_ticket("p", &t.id, A, None, &launcher).await.unwrap();
+    // Its session is on the board beside it, working for no rail, on it,
+    // in auto mode, on the ticket's prompt (RAIL-061, with no rail).
+    let node = f.node(A).unwrap();
+    assert_eq!((node.rail(), node.ticket()), (None, Some(t.id.clone())));
+    assert!(!node.off_board() && node.auto_mode == Some(true));
+    assert_eq!(node.title.as_deref(), Some("T-2 Add search"));
+    assert_eq!(card.node.session_id, A);
+    let chip = Rect {
+        x: 400.0,
+        y: 120.0,
+        w: 124.0,
+        h: 44.0,
+    };
+    let size = nodus_board::geometry::card_size(None);
+    let spot = Rect {
+        x: node.x,
+        y: node.y,
+        w: size.w,
+        h: size.h,
+    };
+    assert!(!intersects(spot, chip, 0.0), "{spot:?}");
+    assert!(
+        (node.x - 524.0).abs() < 200.0 && (node.y - 120.0).abs() < 300.0,
+        "{spot:?}"
+    );
+    let prompt = launcher.starts.lock().unwrap()[0].initial_prompt.clone().unwrap();
+    assert!(
+        prompt.starts_with(
+            "[Nodus] Ticket T-2: Add search\n\nAdd a search box to the orders page.\n\nDone when:\n- the search test passes\n\nWork only on this ticket.\n\n"
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.ends_with(nodus_board::rails::text::FINISH_RULES));
+    let working = f.board.ticket("p", &t.id).unwrap();
+    assert_eq!(working.sessions, [A]);
+    assert!(f.store.read(|s| loose::at_work(s.board("p").unwrap(), &working)));
+    // It has finish_ticket, and its report is kept for its turn's end.
+    assert!(f.board.is_ticket_session(A));
+    let report = json!({ "done": true, "summary": "Added the search box and its test.",
+        "checks": [{ "check": "the search test passes", "passed": true }] });
+    assert_eq!(
+        f.board.finish_ticket_from(A, &report).unwrap(),
+        json!({ "ok": true, "ticket": "T-2" })
+    );
+    assert_eq!(f.board.ticket("p", &t.id).unwrap().status, TicketStatus::Working);
+
+    // TICKET-037: done where it is, with no rail in `passed`; its session
+    // is a card on the board like any, and isn't stopped.
+    let done = f.board.ticket_finished("p", &t.id).unwrap();
+    assert_eq!(
+        (done.status, done.passed.len(), done.results.summary.as_deref()),
+        (TicketStatus::Done, 0, Some("Added the search box and its test."))
+    );
+    assert!(done.is_loose());
+    assert!(!f.sessions.log().contains(&format!("stop:{A}")));
+    assert!(f.board.finish_ticket_from(A, &report).is_err(), "its turn is over");
+    assert_eq!(err(f.board.claim_here("p", &t.id)), loose::DONE_ALREADY);
+    // Mark done is still a rail's (TICKET-032).
+    assert_eq!(err(f.board.mark_done("p", &t.id)), nodus_board::rails::NOT_ON_A_RAIL);
+}
+
+#[tokio::test]
+async fn ticket_038_a_ticket_working_where_it_is_moves_on_the_board_and_lets_go_on_a_rail() {
+    use nodus_board::rails::loose;
+    let f = Fixture::new();
+    let code = rail(&f);
+    let stops = || f.sessions.log().iter().filter(|l| **l == format!("stop:{A}")).count();
+    let t = f
+        .board
+        .add_loose_ticket("p", Point { x: 400.0, y: 120.0 }, &NewTicket::from_you("Add search"))
+        .unwrap();
+    f.board.claim_here("p", &t.id).unwrap();
+    let launcher = FakeLauncher::new(&f.store, None);
+    f.board.start_ticket("p", &t.id, A, None, &launcher).await.unwrap();
+    // Working, it moves on the board and works on (TICKET-028 is a rail's).
+    let moved = f
+        .board
+        .ticket_to_board("p", &t.id, Point { x: -80.0, y: 40.0 })
+        .unwrap();
+    assert_eq!(
+        (moved.x, moved.y, moved.status),
+        (Some(-80.0), Some(40.0), TicketStatus::Working)
+    );
+    assert_eq!(stops(), 0);
+    // Onto a rail it can't go while it works.
+    assert_eq!(
+        err(f.board.move_ticket("p", &t.id, &code.id)),
+        "It’s working. Wait for it, or use Mark done."
+    );
+    // Its tries spent, ▶ again stops the session it had and claims it anew.
+    f.board
+        .ticket_needs_you("p", &t.id, "Ended its turn without saying it’s done");
+    let stuck = f.board.ticket("p", &t.id).unwrap();
+    assert!(!f.store.read(|s| loose::at_work(s.board("p").unwrap(), &stuck)));
+    assert!(f.store.read(|s| loose::runs_here(s.board("p").unwrap(), &stuck)));
+    let again = f.board.claim_here("p", &t.id).unwrap();
+    assert_eq!(
+        (again.status, again.tries, again.reason),
+        (TicketStatus::Working, 1, None)
+    );
+    assert_eq!(stops(), 1);
+    // Dropped on a rail once it needs the user, its session is let go of.
+    f.board.ticket_needs_you("p", &t.id, "Its session stopped");
+    let queued = f.board.move_ticket("p", &t.id, &code.id).unwrap();
+    assert_eq!(
+        (queued.rail.as_str(), queued.status),
+        (code.id.as_str(), TicketStatus::Waiting)
+    );
+    assert_eq!(stops(), 2);
+    assert_eq!(err(f.board.claim_here("p", &t.id)), loose::ON_A_RAIL);
+}

@@ -35,7 +35,9 @@
 //!                                                  (points): {x, y, w, h, z, open, selected}
 //! {"cmd":"doc-editor","id":"…"}                  a doc's editor as last drawn: {text, sel,
 //!                                                  rows: [{start, end, marks, x, y, w, h}], save,
-//!                                                  message, focused, raw}
+//!                                                  message, focused, raw, ask: {kind: bar |
+//!                                                  selection | write, x, y} (what floats over the
+//!                                                  text), claude (its turn under way), claudeId}
 //! {"cmd":"pick","label":"Restore to board"}       the open context menu's row or tile, chosen
 //! {"cmd":"wait","ms":300}
 //! {"cmd":"idle"}                                    until the window stops drawing
@@ -648,7 +650,7 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     .collect();
                 let sel = e.selection();
                 // The message line: the editor's own news, else who changed the file.
-                let message = e.message().or_else(|| {
+                let message = e.message().map(|m| m.text).or_else(|| {
                     let state = window::main_shell(cx)?.read(cx).state.clone();
                     let s = state.read(cx);
                     let board = s.board.as_ref()?;
@@ -671,6 +673,12 @@ async fn run(command: &Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     "message": message,
                     "focused": e.focus.is_focused(window),
                     "raw": crate::doc_editor::shows_raw(&id, cx),
+                    // DOC-090…DOC-094: what floats over the text, and its Claude.
+                    "ask": e.ask_float().map(|(kind, p)| json!({
+                        "kind": kind, "x": f32::from(p.x), "y": f32::from(p.y),
+                    })),
+                    "claude": e.claude_working(),
+                    "claudeId": e.claude_id(cx),
                 }))
             })?
         }
