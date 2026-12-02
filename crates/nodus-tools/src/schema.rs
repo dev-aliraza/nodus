@@ -49,8 +49,8 @@ pub const COMMON_TOOL_NAMES: [&str; 12] = [
     "create_frame",
 ];
 
-/// Every session's rail tools, after the drawing tools (RAIL-130).
-pub const RAIL_TOOL_NAMES: [&str; 2] = ["list_rails", "add_tickets"];
+/// Every session's rail tools, after the drawing tools (RAIL-130, RAIL-150).
+pub const RAIL_TOOL_NAMES: [&str; 3] = ["list_rails", "add_tickets", "delete_ticket"];
 
 /// Every session's doc tools, after the rail tools (DOC-136).
 pub const DOC_TOOL_NAMES: [&str; 2] = ["create_doc", "open_doc"];
@@ -97,6 +97,7 @@ pub const BOARD_TOOL_RULES: [&str; 36] = [
     "mcp__nodus__create_frame",
     "mcp__nodus__list_rails",
     "mcp__nodus__add_tickets",
+    "mcp__nodus__delete_ticket",
     "mcp__nodus__create_doc",
     "mcp__nodus__open_doc",
     "mcp__nodus__create_view",
@@ -763,7 +764,7 @@ fn coordinator_tools() -> Vec<Value> {
     ]
 }
 
-/// Every session's rail tools (RAIL-131, RAIL-132).
+/// Every session's rail tools (RAIL-131, RAIL-132, RAIL-150).
 fn rail_tools() -> Vec<Value> {
     vec![
         json!({
@@ -796,6 +797,18 @@ fn rail_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["tickets"]
+            }
+        }),
+        json!({
+            "name": "delete_ticket",
+            "description": "Takes a ticket off a rail on this session’s Nodus board, at once and for good: a duplicate, one that’s no longer needed, or one added by mistake. A session working on it is stopped and goes to the archive, and tickets that waited for it no longer do. Not for the ticket you’re working on: report on that one instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rail": { "type": "string", "description": "The rail’s id or name, from list_rails. Leave out when the board has one rail." },
+                    "ticket": { "type": "string", "description": "The ticket on that rail, as T-41, by its id, or by its title." }
+                },
+                "required": ["ticket"]
             }
         }),
     ]
