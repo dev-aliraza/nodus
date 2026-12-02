@@ -76,6 +76,11 @@ pub enum NodeKind {
     Rail {
         index: usize,
     },
+    /// Index into the board's tickets, for one loose on the board, on no
+    /// rail (TICKET-030): its chip.
+    Ticket {
+        index: usize,
+    },
 }
 
 /// One node as React Flow held it.
@@ -100,9 +105,11 @@ pub struct FlowNode {
 }
 
 impl FlowNode {
-    /// z-index as drawn.
+    /// z-index as drawn. RAIL-020: a selected rail stays under the things
+    /// on the board.
     pub fn z_drawn(&self) -> i32 {
-        self.z + if self.selected { SELECTED_Z } else { 0 }
+        let raised = self.selected && !matches!(self.kind, NodeKind::Rail { .. });
+        self.z + if raised { SELECTED_Z } else { 0 }
     }
 
     pub fn rect(&self) -> Rect {
@@ -141,6 +148,10 @@ impl FlowNode {
             NodeKind::Rail { index } => Some(index),
             _ => None,
         }
+    }
+
+    pub fn is_ticket(&self) -> bool {
+        matches!(self.kind, NodeKind::Ticket { .. })
     }
 }
 
@@ -195,6 +206,8 @@ pub struct BuildInput<'a> {
     pub draft_id: &'a str,
     /// What the session window shows: a doc there is drawn compact (DOC-035).
     pub in_window: &'a [String],
+    /// The docs whose Claude shows beside them, wider open (DOC-031).
+    pub with_claude: &'a HashSet<String>,
 }
 
 /// `buildNodes` (BOARD-007): archive, pad, sections, cards, views, shapes
@@ -211,6 +224,7 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         now,
         draft_id,
         in_window,
+        with_claude,
     } = input;
     let prev_by_id: HashMap<&str, &FlowNode> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
     let archived_count = board.cards.iter().filter(|c| c.node.archived).count();
@@ -342,8 +356,8 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             hidden: false,
             z: -1,
             draggable: true,
-            selectable: false,
-            selected: false,
+            selectable: true,
+            selected: selected_of(&rail.id),
             dragging: dragging_of(&rail.id),
             clip: None,
         });
@@ -579,7 +593,13 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
         let held_here = p.is_some_and(|p| p.dragging || busy.contains(&doc.id));
         let open = doc.is_open() && !in_window.contains(&crate::terminal::panes::doc_pane(&doc.id));
         let (w, h) = if open {
-            doc.open_size()
+            let (w, h) = doc.open_size();
+            let claude = if with_claude.contains(&doc.id) {
+                nodus_domain::BoardDoc::CLAUDE_W
+            } else {
+                0.0
+            };
+            (w + claude, h)
         } else {
             (nodus_domain::BoardDoc::W, nodus_domain::BoardDoc::H)
         };
@@ -601,6 +621,30 @@ pub fn build_nodes(input: BuildInput<'_>) -> Vec<FlowNode> {
             selectable: true,
             selected: selected_of(&doc.id),
             dragging: dragging_of(&doc.id),
+            clip: None,
+        });
+    }
+    // TICKET-030: loose tickets' chips, with the cards, views and docs.
+    for (index, ticket) in board.tickets.iter().enumerate() {
+        let Some(chip) = diagram::loose_rect(ticket) else {
+            continue;
+        };
+        let p = prev_by_id.get(ticket.id.as_str());
+        let held_here = p.is_some_and(|p| p.dragging || busy.contains(&ticket.id));
+        out.push(FlowNode {
+            id: ticket.id.clone(),
+            kind: NodeKind::Ticket { index },
+            position: match p {
+                Some(p) if held_here => p.position,
+                _ => Point { x: chip.x, y: chip.y },
+            },
+            size: Size { w: chip.w, h: chip.h },
+            hidden: false,
+            z: 0,
+            draggable: true,
+            selectable: true,
+            selected: selected_of(&ticket.id),
+            dragging: dragging_of(&ticket.id),
             clip: None,
         });
     }
@@ -804,6 +848,7 @@ mod tests {
             now,
             draft_id: "draft",
             in_window: &[],
+            with_claude: &HashSet::new(),
         })
     }
 
@@ -864,6 +909,35 @@ mod tests {
     }
 
     #[test]
+    fn ticket_030_a_loose_ticket_is_its_chip_on_the_board() {
+        let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
+        let ticket = |id: &str, rail: &str, at: Option<(f64, f64)>| -> nodus_domain::BoardTicket {
+            let mut t = serde_json::json!({
+                "id": id, "number": 41, "title": "Export", "brief": "Export it.",
+                "source": { "kind": "you" }, "rail": rail, "status": "waiting", "since": 0, "createdAt": 0,
+            });
+            if let Some((x, y)) = at {
+                t["x"] = x.into();
+                t["y"] = y.into();
+            }
+            serde_json::from_value(t).unwrap()
+        };
+        b.tickets = vec![ticket("on", "code", None), ticket("t", "", Some((900.0, 40.0)))];
+        let stack = closed_stack(&b);
+        let nodes = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        assert!(nodes.iter().all(|n| n.id != "on"), "a rail draws its own tickets");
+        let t = get(&nodes, "t");
+        assert_eq!(t.kind, NodeKind::Ticket { index: 1 });
+        assert_eq!(t.position, Point { x: 900.0, y: 40.0 });
+        assert_eq!(t.size, Size { w: 124.0, h: 44.0 });
+        assert_eq!(t.z, 0);
+        assert!(t.draggable && t.selectable && t.is_ticket());
+        // Not in frames or groups, and links don't hold it, for now.
+        assert!(!crate::board::frames::groupable(t));
+        assert!(!crate::board::shapes::attachable(t));
+    }
+
+    #[test]
     fn doc_030_doc_035_an_open_doc_is_its_open_size_above_cards_unless_in_a_pane() {
         let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
         b.docs.push(nodus_domain::BoardDoc {
@@ -911,6 +985,7 @@ mod tests {
             now: 0.0,
             draft_id: "draft",
             in_window: &[],
+            with_claude: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.position.x, d.size.w, d.size.h), (880.0, 720.0, 500.0));
@@ -927,9 +1002,32 @@ mod tests {
             now: 0.0,
             draft_id: "draft",
             in_window: &in_window,
+            with_claude: &HashSet::new(),
         });
         let d = get(&nodes, "d");
         assert_eq!((d.size, d.z), (Size { w: 214.0, h: 160.0 }, 0));
+        // DOC-031: 300 wider than its text while its Claude shows beside it.
+        let with_claude: HashSet<String> = ["d".to_owned()].into();
+        let nodes = build_nodes(BuildInput {
+            board: &b,
+            prev: &[],
+            busy: &HashSet::new(),
+            archive_busy: false,
+            held: &HashMap::new(),
+            stack: &stack,
+            flights: &mut HashMap::new(),
+            now: 0.0,
+            draft_id: "draft",
+            in_window: &[],
+            with_claude: &with_claude,
+        });
+        assert_eq!(
+            get(&nodes, "d").size,
+            Size {
+                w: 700.0 + 300.0,
+                h: 560.0
+            }
+        );
     }
 
     #[test]
@@ -1019,6 +1117,24 @@ mod tests {
         assert!(a.selected && a.dragging);
         assert_eq!(a.position, Point { x: 10.0, y: 20.0 });
         assert_eq!(a.z_drawn(), SELECTED_Z);
+    }
+
+    #[test]
+    fn a_selected_rail_stays_selected_and_under_the_cards() {
+        let mut b = board(vec![card("a", 500.0, 0.0, false, 0.0)]);
+        b.rails.push(BoardRail::new("r", "Build", 400.0, 0.0, 0.0));
+        let stack = closed_stack(&b);
+        let mut prev = build(&b, &[], &stack, &mut HashMap::new(), 0.0);
+        let r = prev.iter_mut().find(|n| n.id == "r").unwrap();
+        assert!(r.selectable && !r.selected);
+        r.selected = true;
+        let next = build(&b, &prev, &stack, &mut HashMap::new(), 0.0);
+        let (r, a) = (get(&next, "r"), get(&next, "a"));
+        assert!(r.selected);
+        assert_eq!(r.z_drawn(), -1);
+        let order = paint_order(&next);
+        let at = |id: &str| order.iter().position(|&i| next[i].id == id).unwrap();
+        assert!(at("r") < at("a"), "{} under {}", r.id, a.id);
     }
 
     #[test]

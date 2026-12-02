@@ -75,6 +75,9 @@ pub enum StateEvent {
     /// Select a node and pan the board to it: a page the chat points at
     /// (CHAT-028).
     ShowNode(String),
+    /// Move the board to a node and flash it, as ⌘K's jump does: a doc a
+    /// session asked for that was on the board already (DOC-130, DOC-132).
+    JumpToNode(String),
     /// A session forked from one of its messages, from its chat (CHAT-054).
     Fork(nodus_domain::ForkFrom),
 }
@@ -231,6 +234,9 @@ impl AppState {
             } => {
                 self.set_status(&session_id, status, live, cx);
                 self.schedule_stats_refresh(cx);
+                // DOC-094, DOC-101: a doc whose Claude it is follows its turn
+                // (its editor reads the board, so once this update is done).
+                cx.defer(move |cx| crate::doc_editor::claude_status(&session_id, status, cx));
             }
             Event::PtyExit { .. } => self.schedule_stats_refresh(cx),
             Event::AgentStatus {
@@ -276,6 +282,12 @@ impl AppState {
                 file,
                 by,
             } => self.doc_file_changed(&project_id, doc_id, file, by, cx),
+            // DOC-130, DOC-132: only the board on show's.
+            Event::DocShown { project_id, doc_id } => {
+                if self.route.project_id() == Some(project_id.as_str()) {
+                    cx.emit(StateEvent::JumpToNode(doc_id));
+                }
+            }
             Event::Menu(command) => self.on_menu(command, cx),
             Event::OpenCard(request) => self.show_card(request, cx),
             Event::RunFinished(run) => cx.emit(StateEvent::RunFinished(run)),

@@ -276,6 +276,8 @@ pub struct BoardCanvas {
     pub view_dialog: Option<Option<Point>>,
     /// GOAL-010: the New goal dialog, while it's up.
     pub goal_dialog: Option<super::goals::GoalAsk>,
+    /// DOC-062: the New doc dialog, while it's up.
+    pub doc_dialog: Option<super::docs::NewDocAsk>,
     /// The New coordinator dialog is up (spec 22).
     pub coordinator_dialog: bool,
     /// Rails' fields, cards and dialogs (spec 23).
@@ -314,6 +316,8 @@ pub struct BoardCanvas {
     pub(crate) draft_id: String,
     pub(crate) starting_notes: HashSet<String>,
     pub(crate) last_in_modal: Vec<String>,
+    /// The docs whose Claude shows beside them, as last built (DOC-031).
+    pub(crate) last_with_claude: HashSet<String>,
     /// The pane the keyboard was last in (SPLIT-022).
     pub(crate) last_focused: Option<String>,
     pub(crate) run_ids: HashSet<String>,
@@ -347,6 +351,7 @@ impl BoardCanvas {
                 StateEvent::Toast(message) => this.show_toast(message.clone(), cx),
                 StateEvent::SettingsChanged => {}
                 StateEvent::ShowNode(id) => this.show_node(id, cx),
+                StateEvent::JumpToNode(id) => this.jump_to_node(id, cx),
                 StateEvent::Fork(from) => this.fork_session(from, cx),
             }),
         ];
@@ -399,6 +404,7 @@ impl BoardCanvas {
             search_query: String::new(),
             view_dialog: None,
             goal_dialog: None,
+            doc_dialog: None,
             coordinator_dialog: false,
             rails: super::rails::RailsUi::default(),
             flash: None,
@@ -425,6 +431,7 @@ impl BoardCanvas {
             draft_id: uuid::Uuid::new_v4().to_string(),
             starting_notes: HashSet::new(),
             last_in_modal: Vec::new(),
+            last_with_claude: HashSet::new(),
             last_focused: None,
             run_ids: HashSet::new(),
             view_starts: HashMap::new(),
@@ -470,7 +477,7 @@ impl BoardCanvas {
     /// follows the store: the terminal modal closing on a card (BOARD-103)
     /// and runs taken over (BOARD-105).
     pub(crate) fn sync(&mut self, cx: &mut Context<'_, Self>) {
-        let (snapshot, in_modal) = {
+        let (snapshot, in_modal, with_claude) = {
             let s = self.state.read(cx);
             let snapshot = s.board.clone().filter(|b| b.project.id == self.project_id);
             (
@@ -479,8 +486,14 @@ impl BoardCanvas {
                     s.session_window.ids().to_vec(),
                     s.session_window.focused().map(str::to_owned),
                 ),
+                s.docs.claude_shown.clone(),
             )
         };
+        // DOC-031: an open doc is wider while its Claude shows.
+        if with_claude != self.last_with_claude {
+            self.last_with_claude = with_claude;
+            self.rebuild(cx);
+        }
         if snapshot != self.source {
             let first = self.source.is_none();
             self.source = snapshot.clone();
@@ -645,6 +658,7 @@ impl BoardCanvas {
             now,
             draft_id: &self.draft_id,
             in_window: &self.last_in_modal,
+            with_claude: &self.last_with_claude,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {
@@ -929,8 +943,9 @@ impl BoardCanvas {
         self.fly_to(to, duration_ms, cx);
     }
 
-    /// `fitActive` (BOARD-032): the active cards, free notes, views, docs and
-    /// the sections holding cards; or with none, the archive and room right of it.
+    /// `fitActive` (BOARD-032): the active cards, free notes, views, docs,
+    /// loose tickets and the sections holding cards; or with none, the
+    /// archive and room right of it.
     pub fn fit_active(&mut self, duration_ms: f64, cx: &mut Context<'_, Self>) {
         let Some(board) = &self.board else { return };
         let mut ids: Vec<String> = board
@@ -947,6 +962,7 @@ impl BoardCanvas {
             .collect();
         let mut views: Vec<String> = board.views.iter().map(|v| v.id.clone()).collect();
         views.extend(board.docs.iter().map(|d| d.id.clone()));
+        views.extend(board.tickets.iter().filter(|t| t.is_loose()).map(|t| t.id.clone()));
         if !ids.is_empty() || !notes.is_empty() || !views.is_empty() {
             let frames = layout::section_views(&board.sections, &board.cards)
                 .into_iter()
@@ -1158,6 +1174,7 @@ impl BoardCanvas {
             || self.merge.is_some()
             || self.view_dialog.is_some()
             || self.goal_dialog.is_some()
+            || self.doc_dialog.is_some()
             || self.coordinator_dialog
             || self.rails.dialog_open()
             || self.search_open

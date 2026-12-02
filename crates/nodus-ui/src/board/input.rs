@@ -20,6 +20,7 @@ use super::layout::{
 };
 use super::nodes::StackPlace;
 use super::scene::{FlowNode, NodeKind, paint_order};
+use super::ticket_drag::{Landing, landing};
 use super::viewport;
 use crate::platform::Platform;
 
@@ -497,10 +498,9 @@ impl BoardCanvas {
         } else {
             self.selection_rect = false;
         }
-        // RAIL-020: a rail isn't selected; a click on its lane is one on the pane.
+        // RAIL-020: a click on a rail only selects it.
         if let NodeKind::Rail { .. } = node.kind {
             self.close_menu(cx);
-            self.clear_selection(cx);
             return;
         }
         // DOC-024: a click on a doc's card opens it; on an open doc's title
@@ -508,6 +508,14 @@ impl BoardCanvas {
         if let NodeKind::Doc { .. } = node.kind {
             if !modifier {
                 self.open_doc(id, cx);
+            }
+            return;
+        }
+        // TICKET-031: a click on a loose ticket opens it as a chip's does
+        // (TICKET-021); one that adds to the selection doesn't.
+        if node.is_ticket() {
+            if click_count == 1 && !modifier && !multi {
+                self.open_ticket(id, cx);
             }
             return;
         }
@@ -837,6 +845,8 @@ impl BoardCanvas {
     fn on_drag_start(&mut self, lead: &str, drag: &DragState, cx: &mut Context<'_, Self>) {
         self.close_menu(cx);
         self.title_click = None;
+        // TICKET-020: a loose ticket's card doesn't ride along with it.
+        self.rails.hover = None;
         let Some(node) = self.node(lead).cloned() else { return };
         if lead == ARCHIVE_ID {
             self.archive_busy = true;
@@ -878,6 +888,7 @@ impl BoardCanvas {
                         | NodeKind::Goal { .. }
                         | NodeKind::Rail { .. }
                         | NodeKind::Doc { .. }
+                        | NodeKind::Ticket { .. }
                 )
             {
                 let pos = n.position;
@@ -942,16 +953,32 @@ impl BoardCanvas {
             !is_terminal(card) && is_in_archive(n.position, zone, card_size(card))
         });
         // RAIL-034: a sticky note, or a Claude card that can go on a rail
-        // (TICKET-015), with its centre over a rail lights it up.
+        // (TICKET-015), with its centre over a rail lights it up; so does a
+        // loose ticket over the rail it would go onto (TICKET-034), unless
+        // it's working where it is (TICKET-038).
         let lights = match node.kind {
             NodeKind::Note { index: Some(_) } => true,
             _ => node.is_card() && nodus_board::rails::takes_card(board, &node.id),
         };
-        let rail = if lights {
-            self.rail_at(Point {
-                x: node.position.x + node.size.w / 2.0,
-                y: node.position.y + node.size.h / 2.0,
-            })
+        let working = |id: &str| {
+            board
+                .tickets
+                .iter()
+                .any(|t| t.id == id && t.status == nodus_domain::TicketStatus::Working)
+        };
+        let rail = if node.is_ticket() {
+            match self.under(&node.id, node.rect(), &drag.items) {
+                super::ticket_drag::Under::Rail(rail) if !working(&node.id) => Some(rail),
+                _ => None,
+            }
+        } else if lights {
+            self.rail_at(
+                Point {
+                    x: node.position.x + node.size.w / 2.0,
+                    y: node.position.y + node.size.h / 2.0,
+                },
+                &drag.items,
+            )
         } else {
             None
         };
@@ -1071,6 +1098,27 @@ impl BoardCanvas {
             .iter()
             .filter(|n| matches!(n.kind, NodeKind::Doc { .. }))
             .collect();
+        // TICKET-031, TICKET-034: loose tickets land as a lifted chip does:
+        // into a rail's queue, loose where they're let go, or back from the
+        // archive and the pad.
+        let mut tickets_landed: Vec<(nodus_domain::BoardTicket, Landing, Rect)> = Vec::new();
+        let mut tickets_back: Vec<(String, Point)> = Vec::new();
+        for n in moved.iter().filter(|n| n.is_ticket()) {
+            let NodeKind::Ticket { index } = n.kind else { continue };
+            let Some(ticket) = board.tickets.get(index) else {
+                continue;
+            };
+            match landing(ticket, n.rect(), self.under(&n.id, n.rect(), &drag.items)) {
+                Landing::Back => tickets_back.push((
+                    n.id.clone(),
+                    Point {
+                        x: ticket.x.unwrap_or_default(),
+                        y: ticket.y.unwrap_or_default(),
+                    },
+                )),
+                land => tickets_landed.push((ticket.clone(), land, n.rect())),
+            }
+        }
         // TICKET-014: free notes let go with their centre over a rail become
         // its tickets, each rail's in one go; one with no words goes back.
         let mut onto_rails: Vec<(String, Vec<String>)> = Vec::new();
@@ -1083,7 +1131,9 @@ impl BoardCanvas {
                 x: n.position.x + n.size.w / 2.0,
                 y: n.position.y + n.size.h / 2.0,
             };
-            let Some(rail) = self.rail_at(centre) else { continue };
+            let Some(rail) = self.rail_at(centre, &drag.items) else {
+                continue;
+            };
             if js::trim(&board.notes[i].text).is_empty() {
                 blank_on_rail.push(n.id.clone());
                 continue;
@@ -1107,7 +1157,9 @@ impl BoardCanvas {
                 x: n.position.x + n.size.w / 2.0,
                 y: n.position.y + n.size.h / 2.0,
             };
-            let Some(rail) = self.rail_at(centre) else { continue };
+            let Some(rail) = self.rail_at(centre, &drag.items) else {
+                continue;
+            };
             if take.is_none() && n.id == lead && nodus_board::rails::takes_card(&board, &n.id) {
                 let card = &board.cards[n.card_index().unwrap_or(0)];
                 let back = self.drag_start.get(&n.id).copied().unwrap_or(Point {
@@ -1215,6 +1267,7 @@ impl BoardCanvas {
                 bounced.push((n.id.clone(), Point { x: doc.x, y: doc.y }));
             }
         }
+        bounced.extend(tickets_back);
         for (id, back) in &bounced {
             if let Some(n) = self.node_mut(id) {
                 n.position = *back;
@@ -1330,6 +1383,13 @@ impl BoardCanvas {
             c.move_rails(&rails_moved, cx);
             for (rail, notes) in onto_rails {
                 c.notes_to_rail(&rail, notes, cx);
+            }
+            // One going onto a rail glides into its place there.
+            for (ticket, land, from) in tickets_landed {
+                c.land_ticket(&ticket, &land, cx);
+                if matches!(land, Landing::Rail(_)) {
+                    c.settle_ticket(&ticket.id, from, false, cx);
+                }
             }
         };
         // BOARD-064: archiving a running session asks first.
@@ -1544,11 +1604,15 @@ impl BoardCanvas {
         let view_sel = self.selected_views();
         let shape_sel = self.selected_shapes();
         let doc_sel = self.selected_docs();
+        let ticket_sel = self.selected_tickets();
+        let rail_sel = self.selected_ids(|k| matches!(k, NodeKind::Rail { .. }));
         let any = !sel.is_empty()
             || !note_sel.is_empty()
             || !view_sel.is_empty()
             || !shape_sel.is_empty()
-            || !doc_sel.is_empty();
+            || !doc_sel.is_empty()
+            || !ticket_sel.is_empty()
+            || !rail_sel.is_empty();
         let plain = !m.platform && !m.control && !m.alt;
         match key.as_str() {
             // BOARD-160.
@@ -1605,20 +1669,31 @@ impl BoardCanvas {
                 if !any {
                     return false;
                 }
-                // BOARD-121: the rest waits for the notes' answer, if they ask.
+                // BOARD-121: the rest waits for the notes' answer, if they ask,
+                // then for the rails' (RAIL-032).
                 self.delete_notes_then(
                     &note_sel,
                     move |c, cx| {
-                        // SHAPE-020.
-                        if !shape_sel.is_empty() {
-                            c.delete_shapes(&shape_sel, cx);
-                        }
-                        c.archive_cards(&sel, cx);
-                        c.delete_views(&view_sel, cx);
-                        // DOC-027: the cards go; their files stay.
-                        if !doc_sel.is_empty() {
-                            c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
-                        }
+                        c.delete_rails_then(
+                            &rail_sel,
+                            move |c, cx| {
+                                // SHAPE-020.
+                                if !shape_sel.is_empty() {
+                                    c.delete_shapes(&shape_sel, cx);
+                                }
+                                c.archive_cards(&sel, cx);
+                                c.delete_views(&view_sel, cx);
+                                // DOC-027: the cards go; their files stay.
+                                if !doc_sel.is_empty() {
+                                    c.state.update(cx, |s, cx| s.remove_docs(doc_sel, cx));
+                                }
+                                // TICKET-031: as `Delete ticket` takes them.
+                                if !ticket_sel.is_empty() {
+                                    c.delete_tickets(&ticket_sel, cx);
+                                }
+                            },
+                            cx,
+                        );
                     },
                     cx,
                 );

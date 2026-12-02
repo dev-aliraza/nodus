@@ -4,7 +4,7 @@
 //! get (RAIL-060, RAIL-071).
 
 use nodus_domain::js::{slice_utf16, trim};
-use nodus_domain::{BoardRail, BoardTicket, TicketReport, branch_slug};
+use nodus_domain::{BoardRail, BoardTicket, TicketReport, branch_slug, parse_label};
 
 /// RAIL-060: a ticket's session's name, at most.
 const SESSION_NAME_MAX: usize = 60;
@@ -17,6 +17,26 @@ pub const ONE_SESSION: &str = "This session takes the rail’s tickets in turn: 
 
 /// RAIL-137: what ends a dropped session's step.
 pub const STEP_END: &str = "When it’s done, end your turn with a short summary of what you did and checked.";
+
+/// `"Code, Review and Release"`, with `word` before the last.
+pub fn joined(names: &[&str], word: &str) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} {word} {last}", rest.join(", ")),
+    }
+}
+
+/// RAIL-061, RAIL-148: what a ticket's first prompt says about `send_to`
+/// when its rail's arrows lead to two or more rails (`after`, their names).
+pub fn routing(after: &[&str]) -> Option<String> {
+    (after.len() > 1).then(|| {
+        format!(
+            "This rail sends finished tickets on to {}. Pick where this one goes with finish_ticket’s send_to: the names of the rails it should go to, or [] to keep it done here. Leave it out and it goes to all of them.",
+            joined(after, "and")
+        )
+    })
+}
 
 /// RAIL-060: `T-41 <title>`, cut to 60 units.
 pub fn session_name(ticket: &BoardTicket) -> String {
@@ -55,14 +75,18 @@ pub fn earlier_rail(ticket: &BoardTicket) -> Option<&str> {
     }
 }
 
-/// The first line of a ticket's prompts (RAIL-061, RAIL-137).
-fn lead(ticket: &BoardTicket, rail: &BoardRail) -> String {
-    format!(
-        "[Nodus] Ticket {} on the rail “{}”: {}",
-        ticket.label(),
-        rail.name,
-        ticket.title
-    )
+/// The first line of a ticket's prompts (RAIL-061, RAIL-137); a loose
+/// one's, on no rail, says none (TICKET-036).
+fn lead(ticket: &BoardTicket, rail: Option<&BoardRail>) -> String {
+    match rail {
+        Some(rail) => format!(
+            "[Nodus] Ticket {} on the rail “{}”: {}",
+            ticket.label(),
+            rail.name,
+            ticket.title
+        ),
+        None => format!("[Nodus] Ticket {}: {}", ticket.label(), ticket.title),
+    }
 }
 
 /// Where a ticket's worktree branch starts, for its first prompt.
@@ -77,12 +101,15 @@ pub enum Checkout<'a> {
 }
 
 /// RAIL-061: a ticket's first prompt. `earlier_rail` names the rail it was
-/// last done on, and `needs` are what it waits for, as tickets.
+/// last done on, `needs` are what it waits for, as tickets, and `after`
+/// names the rails its rail's arrows lead to (RAIL-148). A loose ticket run
+/// where it is (TICKET-036) has no `rail`, so no rail's job.
 pub fn first_prompt(
     ticket: &BoardTicket,
-    rail: &BoardRail,
+    rail: Option<&BoardRail>,
     earlier_rail: Option<&str>,
     needs: &[&BoardTicket],
+    after: &[&str],
     checkout: Checkout<'_>,
 ) -> String {
     let mut sections: Vec<String> = vec![lead(ticket, rail), ticket.brief.clone()];
@@ -93,7 +120,7 @@ pub fn first_prompt(
         }
         sections.push(checks);
     }
-    if let Some(job) = rail.job.as_deref().map(trim).filter(|j| !j.is_empty()) {
+    if let Some(job) = rail.and_then(|r| r.job.as_deref()).map(trim).filter(|j| !j.is_empty()) {
         sections.push(format!("On this rail: {job}"));
     }
     let mut earlier = Vec::new();
@@ -129,6 +156,7 @@ pub fn first_prompt(
         _ => "Work only on this ticket.".to_owned(),
     });
     sections.push(FINISH_RULES.to_owned());
+    sections.extend(routing(after));
     join_sections(sections)
 }
 
@@ -148,7 +176,11 @@ fn clause(text: &str) -> &str {
 
 /// RAIL-137: a dropped session's step, for a session without finish_ticket.
 pub fn step_prompt(ticket: &BoardTicket, rail: &BoardRail, step: &str) -> String {
-    join_sections(vec![lead(ticket, rail), trim(step).to_owned(), STEP_END.to_owned()])
+    join_sections(vec![
+        lead(ticket, Some(rail)),
+        trim(step).to_owned(),
+        STEP_END.to_owned(),
+    ])
 }
 
 /// RAIL-081: a first failed try's second go, with the brain's note when it
@@ -176,6 +208,21 @@ pub fn user_retry_prompt(ticket: &BoardTicket, note: Option<&str>) -> String {
         out.push_str(&format!("\n\nThe user says: {note}"));
     }
     out
+}
+
+/// RAIL-068: the number of the ticket a prompt is for, when it's one of a
+/// ticket's prompts: its first or a step (RAIL-061, RAIL-137), a second try
+/// (RAIL-081) or the user's retry (RAIL-084). None for any other words.
+pub fn prompt_ticket(prompt: &str) -> Option<u32> {
+    let rest = prompt.trim_start().strip_prefix("[Nodus] ")?;
+    let label = if let Some(lead) = rest.strip_prefix("Ticket ") {
+        lead.split_once(" on the rail “")?.0
+    } else if let Some(retry) = rest.strip_prefix("The user asked you to try ") {
+        retry.split_once(" again.")?.0
+    } else {
+        rest.split_once(" isn’t finished: ")?.0
+    };
+    parse_label(label)
 }
 
 /// RAIL-105: what a rail's arrow sends a Claude card when a ticket is done.
@@ -333,9 +380,10 @@ mod tests {
         };
         let prompt = first_prompt(
             &t,
-            &code(),
+            Some(&code()),
             Some("Plan"),
             &[&need],
+            &["Review"],
             Checkout::Worktree { start: "origin/main" },
         );
         assert_eq!(
@@ -354,8 +402,9 @@ mod tests {
         t.results.prs = vec!["https://github.com/a/b/pull/93".into()];
         let prompt = first_prompt(
             &t,
-            &code(),
+            Some(&code()),
             Some("Plan"),
+            &[],
             &[],
             Checkout::Worktree {
                 start: "nodus/t-40-orders",
@@ -375,7 +424,7 @@ mod tests {
             links: Vec::new(),
             ..t41()
         };
-        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::Folder);
+        let prompt = first_prompt(&t, Some(&rail("code")), None, &[], &[], Checkout::Folder);
         assert_eq!(
             prompt,
             format!(
@@ -383,9 +432,66 @@ mod tests {
             )
         );
         // RAIL-068: a rail's one session takes them in turn.
-        let prompt = first_prompt(&t, &rail("code"), None, &[], Checkout::OneSession);
+        let prompt = first_prompt(&t, Some(&rail("code")), None, &[], &[], Checkout::OneSession);
         assert!(prompt.contains(&format!("\n\n{ONE_SESSION}\n\n{FINISH_RULES}")));
         assert!(!prompt.contains("Work only on this ticket."));
+    }
+
+    #[test]
+    fn ticket_036_a_loose_tickets_first_prompt_names_no_rail() {
+        let mut t = BoardTicket {
+            rail: String::new(),
+            links: Vec::new(),
+            ..t41()
+        };
+        t.worktree = Some(TicketWorktree {
+            path: "/r/.claude/worktrees/nodus-12345678".into(),
+            branch: "nodus/t-41-csv-export".into(),
+            base: "main".into(),
+        });
+        let prompt = first_prompt(&t, None, None, &[], &[], Checkout::Worktree { start: "origin/main" });
+        assert_eq!(
+            prompt,
+            format!(
+                "[Nodus] Ticket T-41: CSV export\n\n\
+                 Add a CSV export to the orders page.\n\n\
+                 Done when:\n- the export test passes\n- cargo clippy is clean\n\n\
+                 You’re in a worktree of your own, on the branch nodus/t-41-csv-export, which starts from origin/main. Work only on this ticket. When it’s done, commit, push the branch, and open a pull request with gh pr create --base main.\n\n\
+                 {FINISH_RULES}"
+            )
+        );
+        t.worktree = None;
+        assert!(
+            first_prompt(&t, None, None, &[], &[], Checkout::Folder)
+                .ends_with(&format!("\n\nWork only on this ticket.\n\n{FINISH_RULES}"))
+        );
+    }
+
+    #[test]
+    fn rail_148_a_rail_with_two_rails_after_it_says_how_to_pick() {
+        let t = t41();
+        // One rail after it, or none: nothing to pick, so nothing said.
+        for after in [&[][..], &["Review"][..]] {
+            let prompt = first_prompt(&t, Some(&rail("code")), None, &[], after, Checkout::Folder);
+            assert!(prompt.ends_with(FINISH_RULES), "{after:?}");
+        }
+        let prompt = first_prompt(
+            &t,
+            Some(&rail("router")),
+            None,
+            &[],
+            &["Fixer", "Building"],
+            Checkout::Folder,
+        );
+        assert!(prompt.ends_with(&format!(
+            "{FINISH_RULES}\n\nThis rail sends finished tickets on to Fixer and Building. Pick where this one goes with finish_ticket’s send_to: the names of the rails it should go to, or [] to keep it done here. Leave it out and it goes to all of them."
+        )));
+        assert!(
+            routing(&["Fixer", "Building", "Docs"])
+                .unwrap()
+                .contains("on to Fixer, Building and Docs.")
+        );
+        assert_eq!(joined(&["Code", "Review"], "or"), "Code or Review");
     }
 
     #[test]
@@ -435,6 +541,36 @@ mod tests {
     }
 
     #[test]
+    fn rail_068_a_tickets_prompts_say_which_ticket() {
+        let mut t = t41();
+        let first = first_prompt(&t, Some(&code()), None, &[], &[], Checkout::OneSession);
+        assert_eq!(prompt_ticket(&first), Some(41));
+        assert_eq!(prompt_ticket(&step_prompt(&t, &code(), "Go on")), Some(41));
+        let why = TryFailure::NoReport.for_claude();
+        assert_eq!(prompt_ticket(&retry_prompt(&t, &why, Some("Run it."))), Some(41));
+        t.reason = Some("Not done: the tests fail.".into());
+        assert_eq!(prompt_ticket(&user_retry_prompt(&t, Some("Use it."))), Some(41));
+        // A ticket's title naming another, as the rail's name may.
+        t.title = "Fix T-12's footer".into();
+        let rail = BoardRail {
+            name: "T-9".into(),
+            ..code()
+        };
+        assert_eq!(
+            prompt_ticket(&first_prompt(&t, Some(&rail), None, &[], &[], Checkout::OneSession)),
+            Some(41)
+        );
+        // Anything else isn't a ticket's.
+        assert_eq!(prompt_ticket("go"), None);
+        assert_eq!(prompt_ticket(&rail_message(&code(), &t)), None);
+        assert_eq!(
+            prompt_ticket("[Nodus] Rail report\n- 10:46 · T-8 · “New menu” arrived"),
+            None
+        );
+        assert_eq!(prompt_ticket("[Nodus] Ticket T-x on the rail “Code”: a"), None);
+    }
+
+    #[test]
     fn rail_105_a_message_to_a_linked_card() {
         let mut t = t41();
         assert_eq!(
@@ -466,6 +602,7 @@ mod tests {
                 })
                 .collect(),
             prs: Vec::new(),
+            send_to: None,
         };
         assert_eq!(verdict(Some(&report(true, &[("a", true)]))), Ok(()));
         assert_eq!(verdict(None), Err(TryFailure::NoReport));

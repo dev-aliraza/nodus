@@ -9,6 +9,10 @@ use crate::board::Rect;
 use crate::js;
 use crate::markdown::strip_markdown;
 
+mod claude;
+
+pub use claude::*;
+
 string_enum! {
     /// What a doc is for (DOC-010), from its name or a line at its top.
     pub enum DocRole {
@@ -69,6 +73,8 @@ impl BoardDoc {
     /// DOC-031: the smallest it's resized to, for its text.
     pub const OPEN_MIN_W: f64 = 420.0;
     pub const OPEN_MIN_H: f64 = 320.0;
+    /// DOC-031, DOC-084: its Claude's column, at the open doc's right.
+    pub const CLAUDE_W: f64 = 300.0;
 
     /// The card's box (closed).
     pub fn rect(&self) -> Rect {
@@ -78,6 +84,12 @@ impl BoardDoc {
             w: Self::W,
             h: Self::H,
         }
+    }
+
+    /// How many comment threads it has (DOC-110, DOC-134), as `comments`
+    /// holds them.
+    pub fn comment_count(&self) -> usize {
+        self.extra.get("comments").and_then(Value::as_array).map_or(0, Vec::len)
     }
 
     /// DOC-030: it's open in place.
