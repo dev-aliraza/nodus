@@ -12,7 +12,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nodus_board::docs::{claude_node, give_claude, take_back_claude};
-use nodus_domain::{BoardDoc, BoardNode, DocAsk, Event, SessionStatus, ask_message, claude_playbook};
+use nodus_domain::{
+    BoardDoc, BoardNode, DocAsk, DocBy, Event, SessionStatus, anchor_line, ask_message, claude_playbook,
+    comment_message,
+};
 use nodus_sessions::launch::{PermissionMode, SpawnOptions};
 use tokio::task::AbortHandle;
 
@@ -30,6 +33,8 @@ pub(crate) const TURN_TAIL: Duration = Duration::from_millis(1500);
 
 /// DOC-081: why an ask failed.
 const NOTHING_ASKED: &str = "Say what its Claude should do";
+/// DOC-004.
+const COMMENT_GONE: &str = "That comment is gone";
 
 /// What `docs:ask` did: which session its Claude is, and whether the ask
 /// waits for the turn under way to end (DOC-081).
@@ -51,6 +56,23 @@ struct Claudes {
     input: HashMap<String, Instant>,
     /// When each one's last turn ended (DOC-100).
     ended: HashMap<String, Instant>,
+    /// The comments each one was asked about, waiting for its reply
+    /// (DOC-113), oldest first.
+    comments: HashMap<String, Vec<CommentAsk>>,
+}
+
+/// A comment that mentions `@Claude`, sent to its doc's Claude and waiting
+/// for a reply in its thread (DOC-113).
+#[derive(Debug, Clone)]
+struct CommentAsk {
+    project_id: String,
+    doc_id: String,
+    comment_id: String,
+    /// When it was asked (the board's clock): a reply from its Claude since
+    /// then answers it.
+    at: f64,
+    /// Its turn has begun: the next time its Claude is done, it's over.
+    started: bool,
 }
 
 impl Inner {
@@ -104,6 +126,27 @@ impl Inner {
         if status != SessionStatus::Working {
             claudes.ended.insert(session_id.to_owned(), Instant::now());
         }
+        // DOC-113: a comment's turn begins as its Claude works, and is over
+        // when it's done (or its process is gone): its changes and its reply
+        // are read a moment later, as the turn's last changes are (DOC-100).
+        let comments_over = match claudes.comments.get_mut(session_id) {
+            Some(asks) if status == SessionStatus::Working => {
+                asks.iter_mut().for_each(|a| a.started = true);
+                false
+            }
+            Some(asks) => status == SessionStatus::Done && asks.iter().any(|a| a.started || !live),
+            None => false,
+        };
+        if comments_over {
+            let core = std::sync::Arc::downgrade(self);
+            let id = session_id.to_owned();
+            self.runtime.spawn(async move {
+                tokio::time::sleep(TURN_TAIL).await;
+                if let Some(core) = core.upgrade() {
+                    core.answer_comments(&id, !live);
+                }
+            });
+        }
         if status != SessionStatus::Done || !live {
             return;
         }
@@ -129,6 +172,84 @@ impl Inner {
         claudes.idle.insert(session_id.to_owned(), timer.abort_handle());
     }
 
+    /// DOC-113: a comment sent to the doc's Claude `session_id`, waiting
+    /// for its reply. `started` when its turn is already under way (queued
+    /// behind the one working, which ends only once the queue is through).
+    fn await_comment(&self, session_id: &str, project_id: &str, doc_id: &str, comment_id: &str) {
+        let at = self.board.now();
+        let mut claudes = lock(&self.doc_claudes.0);
+        let asks = claudes.comments.entry(session_id.to_owned()).or_default();
+        asks.retain(|a| a.comment_id != comment_id);
+        asks.push(CommentAsk {
+            project_id: project_id.to_owned(),
+            doc_id: doc_id.to_owned(),
+            comment_id: comment_id.to_owned(),
+            at,
+            started: false,
+        });
+    }
+
+    /// A comment's ask that's under way (queued), or that never went
+    /// (`None`: it couldn't be sent).
+    fn comment_sent(&self, session_id: &str, comment_id: &str, queued: Option<bool>) {
+        let mut claudes = lock(&self.doc_claudes.0);
+        let Some(asks) = claudes.comments.get_mut(session_id) else {
+            return;
+        };
+        match queued {
+            Some(queued) => asks
+                .iter_mut()
+                .filter(|a| a.comment_id == comment_id)
+                .for_each(|a| a.started |= queued),
+            None => asks.retain(|a| a.comment_id != comment_id),
+        }
+        if asks.is_empty() {
+            claudes.comments.remove(session_id);
+        }
+    }
+
+    /// DOC-113: a doc's Claude is done, and so are the comments whose turn
+    /// has been (all of them when its process is gone). The last of them,
+    /// when its Claude didn't reply in its thread, gets its last words (as
+    /// COORD-020 takes them) as the reply; the window hears either way.
+    fn answer_comments(&self, session_id: &str, all: bool) {
+        if !all && self.status.status(session_id) == SessionStatus::Working {
+            return;
+        }
+        let over: Vec<CommentAsk> = {
+            let mut claudes = lock(&self.doc_claudes.0);
+            let Some(asks) = claudes.comments.get_mut(session_id) else {
+                return;
+            };
+            let (over, waiting) = std::mem::take(asks).into_iter().partition(|a| a.started || all);
+            *asks = waiting;
+            if asks.is_empty() {
+                claudes.comments.remove(session_id);
+            }
+            over
+        };
+        let Some(last) = over.last() else { return };
+        let unanswered = self
+            .board
+            .doc(&last.project_id, &last.doc_id)
+            .and_then(|d| d.comment(&last.comment_id).map(|c| !c.claude_replied_since(last.at)));
+        if unanswered == Some(true)
+            && let Some(words) = self.board.last_words(session_id)
+            && let Err(err) =
+                self.board
+                    .reply_to_comment(&last.project_id, &last.doc_id, &last.comment_id, DocBy::Claude, &words)
+        {
+            tracing::warn!(
+                "[docs] couldn’t give {} its Claude’s last words: {err}",
+                last.comment_id
+            );
+        }
+        let projects: std::collections::BTreeSet<&str> = over.iter().map(|a| a.project_id.as_str()).collect();
+        for project_id in projects {
+            self.board_changed(project_id);
+        }
+    }
+
     /// VIEW-098: the user typed into a session; a doc's Claude they're
     /// talking to isn't idle. nodus-core calls it on every `session:write`.
     pub(crate) fn doc_claude_input(&self, session_id: &str) {
@@ -149,6 +270,7 @@ impl Inner {
                 }
                 claudes.input.remove(&id);
                 claudes.ended.remove(&id);
+                claudes.comments.remove(&id);
             }
             let (host, status) = (self.host.clone(), self.status.clone());
             self.runtime.spawn(async move {
@@ -158,15 +280,20 @@ impl Inner {
         }
     }
 
-    /// DOC-081: a fresh Claude for a doc, on `prompt` if there is one (idle
-    /// otherwise). Its node is on the board while it starts, and taken off
-    /// again if it can't.
-    async fn start_doc_claude(&self, project_id: &str, doc_id: &str, prompt: Option<String>) -> Result<String, String> {
+    /// DOC-081: a fresh Claude for a doc, session `session_id`, on `prompt`
+    /// if there is one (idle otherwise). Its node is on the board while it
+    /// starts, and taken off again if it can't.
+    async fn start_doc_claude(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        prompt: Option<String>,
+        session_id: String,
+    ) -> Result<String, String> {
         let project = self
             .store
             .read(|state| state.project(project_id).cloned())
             .map_err(|e| e.to_string())?;
-        let session_id = uuid::Uuid::new_v4().to_string();
         let now = self.board.now();
         let previous = self
             .store
@@ -219,32 +346,83 @@ impl DocsApi<'_> {
             .board
             .doc(project_id, doc_id)
             .ok_or_else(|| CommandError::new(CHANNEL, GONE))?;
-        let message = ask_message(&doc.path, text, ask).ok_or_else(|| CommandError::new(CHANNEL, NOTHING_ASKED))?;
+        // DOC-113: a comment sends its thread, its words' line as the text
+        // has them now.
+        let (message, comment) = match ask {
+            DocAsk::Comment { comment_id } => {
+                let comment = doc
+                    .comment(comment_id)
+                    .ok_or_else(|| CommandError::new(CHANNEL, COMMENT_GONE))?;
+                let line = anchor_line(text, &comment.anchor).unwrap_or(comment.anchor.line);
+                (comment_message(&doc.path, comment, line), Some(comment_id.as_str()))
+            }
+            _ => (
+                ask_message(&doc.path, text, ask).ok_or_else(|| CommandError::new(CHANNEL, NOTHING_ASKED))?,
+                None,
+            ),
+        };
         let couldnt = |why: String| CommandError::new(CHANNEL, format!("Couldn’t start its Claude: {why}"));
         self.nodus
             .on_core(async {
-                match inner.doc_claude_node(project_id, doc_id) {
-                    None => inner
-                        .start_doc_claude(project_id, doc_id, Some(message))
+                let session_id = inner.doc_claude_node(project_id, doc_id).map(|node| node.session_id);
+                let fresh = session_id.is_none();
+                let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if let Some(comment) = comment {
+                    inner.await_comment(&session_id, project_id, doc_id, comment);
+                }
+                let asked = if fresh {
+                    inner
+                        .start_doc_claude(project_id, doc_id, Some(message), session_id.clone())
                         .await
                         .map(|session_id| DocAsked {
                             session_id,
                             queued: false,
                         })
-                        .map_err(couldnt),
-                    Some(node) => self
-                        .nodus
+                        .map_err(couldnt)
+                } else {
+                    self.nodus
                         .sessions()
-                        .deliver(project_id, &node.session_id, &message)
+                        .deliver(project_id, &session_id, &message)
                         .await
                         .map(|delivery| DocAsked {
                             queued: delivery == crate::Delivery::Queued,
-                            session_id: node.session_id,
+                            session_id: session_id.clone(),
                         })
-                        .map_err(|err| couldnt(err.message)),
+                        .map_err(|err| couldnt(err.message))
+                };
+                if let Some(comment) = comment {
+                    let queued = asked.as_ref().ok().map(|a| a.queued);
+                    inner.comment_sent(&session_id, comment, queued);
                 }
+                asked
             })
             .await
+    }
+
+    /// DOC-113: the doc's comments sent to its Claude and waiting for its
+    /// reply, by id, for `Reading the doc and the code…` under each.
+    pub fn awaiting(&self, project_id: &str, doc_id: &str) -> Vec<String> {
+        let inner = &self.nodus.inner;
+        let asks: Vec<CommentAsk> = lock(&inner.doc_claudes.0)
+            .comments
+            .values()
+            .flatten()
+            .filter(|a| a.project_id == project_id && a.doc_id == doc_id)
+            .cloned()
+            .collect();
+        if asks.is_empty() {
+            return Vec::new();
+        }
+        let Some(doc) = inner.board.doc(project_id, doc_id) else {
+            return Vec::new();
+        };
+        asks.into_iter()
+            .filter(|a| {
+                doc.comment(&a.comment_id)
+                    .is_some_and(|c| !c.claude_replied_since(a.at))
+            })
+            .map(|a| a.comment_id)
+            .collect()
     }
 
     /// `docs:claude` (DOC-081): the doc's Claude's session, started idle
@@ -262,7 +440,7 @@ impl DocsApi<'_> {
         self.nodus
             .on_core(async {
                 inner
-                    .start_doc_claude(project_id, doc_id, None)
+                    .start_doc_claude(project_id, doc_id, None, uuid::Uuid::new_v4().to_string())
                     .await
                     .map_err(|why| CommandError::new(CHANNEL, format!("Couldn’t start its Claude: {why}")))
             })

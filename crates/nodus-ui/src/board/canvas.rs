@@ -322,6 +322,8 @@ pub struct BoardCanvas {
     pub(crate) last_in_modal: Vec<String>,
     /// The docs whose Claude shows beside them, as last built (DOC-031).
     pub(crate) last_with_claude: HashSet<String>,
+    /// The docs with a comment being written, as last built (DOC-111).
+    pub(crate) last_drafting: HashSet<String>,
     /// The pane the keyboard was last in (SPLIT-022).
     pub(crate) last_focused: Option<String>,
     pub(crate) run_ids: HashSet<String>,
@@ -439,6 +441,7 @@ impl BoardCanvas {
             starting_notes: HashSet::new(),
             last_in_modal: Vec::new(),
             last_with_claude: HashSet::new(),
+            last_drafting: HashSet::new(),
             last_focused: None,
             run_ids: HashSet::new(),
             view_starts: HashMap::new(),
@@ -484,7 +487,7 @@ impl BoardCanvas {
     /// follows the store: the terminal modal closing on a card (BOARD-103)
     /// and runs taken over (BOARD-105).
     pub(crate) fn sync(&mut self, cx: &mut Context<'_, Self>) {
-        let (snapshot, in_modal, with_claude) = {
+        let (snapshot, in_modal, with_claude, drafting) = {
             let s = self.state.read(cx);
             let snapshot = s.board.clone().filter(|b| b.project.id == self.project_id);
             (
@@ -494,12 +497,24 @@ impl BoardCanvas {
                     s.session_window.focused().map(str::to_owned),
                 ),
                 s.docs.claude_shown.clone(),
+                s.docs.drafting.clone(),
             )
         };
-        // DOC-031: an open doc is wider while its Claude shows.
-        if with_claude != self.last_with_claude {
+        // DOC-031: an open doc is wider while its Claude shows, and while
+        // a comment is written in its margin (DOC-111).
+        if with_claude != self.last_with_claude || drafting != self.last_drafting {
+            let opened: Vec<String> = drafting.difference(&self.last_drafting).cloned().collect();
             self.last_with_claude = with_claude;
+            self.last_drafting = drafting;
             self.rebuild(cx);
+            // DOC-111: a margin opening beside an open doc: the board pans
+            // just enough to show it whole, as opening it does (DOC-030).
+            for id in opened {
+                if let Some(node) = self.nodes.iter().find(|n| n.id == id && n.z > 0) {
+                    let (p, size) = (node.position, node.size);
+                    self.ensure_visible(p, size, cx);
+                }
+            }
         }
         if snapshot != self.source {
             let first = self.source.is_none();
@@ -666,6 +681,7 @@ impl BoardCanvas {
             draft_id: &self.draft_id,
             in_window: &self.last_in_modal,
             with_claude: &self.last_with_claude,
+            drafting: &self.last_drafting,
         });
         for node in &mut self.nodes {
             if self.raised.contains(&node.id) {

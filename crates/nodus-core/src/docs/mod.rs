@@ -14,7 +14,7 @@ use nodus_board::docs::{
     AddedDocs, DocCard, DocError, DocPatch, NOT_ON_SERVERS, NewDocKind, PutDoc, doc_path, new_doc_path, new_doc_text,
 };
 use nodus_board::geometry::Point;
-use nodus_domain::{BoardDoc, DocFile, SessionStatus, js};
+use nodus_domain::{BoardDoc, DocAnchor, DocBy, DocComment, DocFile, SessionStatus, js};
 
 use crate::error::OnChannel;
 use crate::nodus::Inner;
@@ -167,10 +167,58 @@ impl DocsApi<'_> {
             .doc(project_id, doc_id)
             .ok_or_else(|| CommandError::new(CHANNEL, GONE))?;
         let folder = inner.board.doc_folder(project_id).on(CHANNEL)?;
-        inner
+        let saved = inner
             .docs
             .save(project_id, &folder, &doc, text, base)
-            .map_err(|why| CommandError::new(CHANNEL, why))
+            .map_err(|why| CommandError::new(CHANNEL, why))?;
+        // DOC-114: its threads' lines kept where their words are now.
+        if matches!(saved, DocSave::Saved { .. }) {
+            inner.board.place_comments(project_id, doc_id, text);
+        }
+        Ok(saved)
+    }
+
+    /// `docs:comment` (DOC-110, DOC-112): a new thread on the words
+    /// `anchor` holds, kept with the board, never in the file.
+    pub async fn comment(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        anchor: &DocAnchor,
+        text: &str,
+    ) -> CommandResult<DocComment> {
+        self.local(project_id, "docs:comment")?;
+        self.nodus
+            .inner
+            .board
+            .add_comment(project_id, doc_id, anchor, text)
+            .on("docs:comment")
+    }
+
+    /// `docs:reply` (DOC-112): the user's reply at the end of a thread.
+    pub async fn reply(
+        &self,
+        project_id: &str,
+        doc_id: &str,
+        comment_id: &str,
+        text: &str,
+    ) -> CommandResult<DocComment> {
+        self.local(project_id, "docs:reply")?;
+        self.nodus
+            .inner
+            .board
+            .reply_to_comment(project_id, doc_id, comment_id, DocBy::You, text)
+            .on("docs:reply")
+    }
+
+    /// `docs:resolve` (DOC-116): the thread goes.
+    pub async fn resolve(&self, project_id: &str, doc_id: &str, comment_id: &str) -> CommandResult<()> {
+        self.local(project_id, "docs:resolve")?;
+        self.nodus
+            .inner
+            .board
+            .resolve_comment(project_id, doc_id, comment_id)
+            .on("docs:resolve")
     }
 
     /// DOC-052: whether git lists the doc's file as changed or untracked,

@@ -536,6 +536,12 @@ impl BoardCanvas {
                     });
                     (claude, s.shows_doc_claude(&doc.id))
                 };
+                // DOC-111: its comment margin, while it has a thread or one
+                // is being written.
+                let margin = editor
+                    .as_ref()
+                    .filter(|_| self.state.read(cx).shows_doc_margin(&doc.id))
+                    .map(|e| crate::doc_editor::comments::margin(&doc.id, &self.project_id, e, &self.state, cx));
                 renderers.doc(
                     DocNode {
                         node: state,
@@ -548,6 +554,7 @@ impl BoardCanvas {
                         read_only: self.read_only(),
                         claude,
                         shows_claude,
+                        margin,
                     },
                     board,
                     window,

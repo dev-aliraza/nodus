@@ -12,7 +12,7 @@ use nodus_board::docs::{DocCard, DocError, NOT_ON_SERVERS, PutDoc};
 use nodus_board::notes::{self, AwayAuthor, NotePatch};
 use nodus_board::{Board, BoardSessions, Clock, Effects, to_card};
 use nodus_domain::{
-    BoardDoc, CreatedBy, DocFace, Event, EventSink, Project, SessionCard, SessionKind, SessionStatus, js,
+    BoardDoc, CreatedBy, DocBy, DocFace, Event, EventSink, Project, SessionCard, SessionKind, SessionStatus, js,
 };
 use nodus_store::{BoardState, Store};
 use serde_json::{Value, json};
@@ -77,10 +77,11 @@ pub trait CoordinatorTools: Send + Sync {
 }
 
 /// What the rail tools ask of nodus-core (RAIL-053): a step of the board's
-/// rails once tickets were put on one, so they start at once; and a rail's
-/// brain's tools (RAIL-134), which step it too, and deliver a retry.
+/// rails once tickets were put on one or taken off, so the ready ones start
+/// at once; and a rail's brain's tools (RAIL-134), which step it too, and
+/// deliver a retry.
 pub trait RailTools: Send + Sync {
-    fn tickets_added(&self, project_id: &str);
+    fn tickets_changed(&self, project_id: &str);
     fn brain_tool<'a>(&'a self, brain: &'a str, tool: &'a str, args: &'a Value)
     -> BoxFuture<'a, Result<Value, String>>;
 }
@@ -428,9 +429,21 @@ impl BoardToolHandlers for StoreHandlers {
         }
         let added = self.board.add_tickets_from(project_id, self_id, args)?;
         if let Some(rails) = &self.rails {
-            rails.tickets_added(project_id);
+            rails.tickets_changed(project_id);
         }
         Ok(added)
+    }
+
+    /// RAIL-150, RAIL-136: as `Delete ticket` does, so the rail steps on.
+    fn delete_ticket(&self, project_id: &str, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        if self.on_server {
+            return Err(nodus_board::rails::NOT_ON_SERVERS.into());
+        }
+        let deleted = self.board.delete_ticket_from(project_id, self_id, args)?;
+        if let Some(rails) = &self.rails {
+            rails.tickets_changed(project_id);
+        }
+        Ok(deleted)
     }
 
     /// RAIL-133
@@ -518,6 +531,40 @@ impl BoardToolHandlers for StoreHandlers {
                 _ => Err(nodus_board::rails::brain::only_for_brain(tool).into()),
             }
         })
+    }
+
+    /// DOC-115: docs aren't on a server's board (DOC-006).
+    fn is_doc_claude(&self, session_id: &str) -> bool {
+        !self.on_server && self.board.doc_of_claude(session_id).is_some()
+    }
+
+    /// DOC-115: a reply from the doc's Claude in one of its threads, as
+    /// `docs:reply` adds the user's.
+    fn reply_to_comment(&self, self_id: &str, args: &Value) -> Result<Value, ToolError> {
+        let Some((project_id, doc)) = self.board.doc_of_claude(self_id).filter(|_| !self.on_server) else {
+            return Err(crate::server::ONLY_FOR_DOC_CLAUDE.into());
+        };
+        let comment_id = args
+            .get("comment_id")
+            .and_then(Value::as_str)
+            .map(js::trim)
+            .unwrap_or_default();
+        let no_comment = || ToolError(format!("There’s no comment {comment_id} on this doc"));
+        if doc.comment(comment_id).is_none() {
+            return Err(no_comment());
+        }
+        let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+        match self
+            .board
+            .reply_to_comment(&project_id, &doc.id, comment_id, DocBy::Claude, text)
+        {
+            Ok(_) => {
+                self.board_changed(&project_id);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Err(nodus_board::BoardError::Doc(DocError::CommentGone)) => Err(no_comment()),
+            Err(err) => Err(ToolError::of(err)),
+        }
     }
 
     /// COORD-033

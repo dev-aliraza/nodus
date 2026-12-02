@@ -36,7 +36,7 @@ use serde_json::Map;
 
 pub use arrows::RailMessage;
 pub use order::Tickets;
-pub use tools::NOT_ON_A_TICKET;
+pub use tools::{NOT_ON_A_TICKET, SAY_WHICH_TICKET};
 
 use crate::archive::archive_node;
 use crate::board::Board;

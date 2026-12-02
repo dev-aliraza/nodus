@@ -47,12 +47,12 @@ pub fn claude_title(path: &str) -> String {
 /// time it starts, resumes, is opened or is sent a prompt.
 pub fn claude_playbook(path: &str) -> String {
     format!(
-        "You are the Claude of one doc on the user's Nodus board: {path}, in this project's folder. The user asks you from the doc: asks arrive as messages starting [Nodus], saying what they selected or where, and what they want. Change the file directly with your edit tools, not as suggestions, and change only what's asked. Keep the doc's voice and markdown, and make no other file unless the user asks for one in your chat. Never stage, commit, push or change branch: the file is the user's draft. You may read the repo to answer or to get things right. End each turn with one short sentence saying what you did."
+        "You are the Claude of one doc on the user's Nodus board: {path}, in this project's folder. The user asks you from the doc: asks arrive as messages starting [Nodus], saying what they selected or where, and what they want. Change the file directly with your edit tools, not as suggestions, and change only what's asked. Keep the doc's voice and markdown, and make no other file unless the user asks for one in your chat. Never stage, commit, push or change branch: the file is the user's draft. You may read the repo to answer or to get things right. Answer a comment with reply_to_comment. End each turn with one short sentence saying what you did."
     )
 }
 
 /// What the user asks a doc's Claude (DOC-090…DOC-093), as `docs:ask`
-/// carries it. Comments come with comment threads.
+/// carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DocAsk {
@@ -61,13 +61,20 @@ pub enum DocAsk {
     Selection { start: usize, end: usize, text: String },
     /// Write at `line` (from 1), which holds only `/` (DOC-092).
     Write { line: usize, text: String },
+    /// A comment thread whose latest message mentions `@Claude` (DOC-113):
+    /// the thread is what's asked.
+    Comment {
+        #[serde(rename = "commentId")]
+        comment_id: String,
+    },
 }
 
 impl DocAsk {
-    /// What's asked.
+    /// What's asked; a comment's is its thread.
     pub fn text(&self) -> &str {
         match self {
             Self::Selection { text, .. } | Self::Write { text, .. } => text,
+            Self::Comment { .. } => "",
         }
     }
 }
@@ -121,7 +128,7 @@ fn line_of(text: &str, at: usize) -> usize {
 /// DOC-093: the message an ask sends its Claude, `text` being the doc's
 /// text as the editor has it when it's sent. None when the ask doesn't fit
 /// the text (a selection past its end, a line it doesn't have) or asks
-/// nothing.
+/// nothing. A comment's is [`super::comment_message`], from its thread.
 pub fn ask_message(path: &str, text: &str, ask: &DocAsk) -> Option<String> {
     let wanted = js::trim(ask.text());
     if wanted.is_empty() {
@@ -170,6 +177,7 @@ pub fn ask_message(path: &str, text: &str, ask: &DocAsk) -> Option<String> {
                 "{NODUS}The user asks you to write in {path}, at line {line}, which holds only “/”, {place}:\n\n{wanted}\n\nReplace that line with what you write."
             ))
         }
+        DocAsk::Comment { .. } => None,
     }
 }
 
@@ -182,9 +190,12 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// DOC-085: how its chat draws a message the user sent: an ask drawn
-/// short, its `[Nodus]` text left out (`<ask>: “<words…>”` or `Write:
-/// <ask>`). None for anything else, drawn as it is.
+/// short, its `[Nodus]` text left out (`<ask>: “<words…>”`, `Write:
+/// <ask>` or `Comment: <text>`). None for anything else, drawn as it is.
 pub fn shown_ask(message: &str) -> Option<String> {
+    if let Some(comment) = super::shown_comment(message) {
+        return Some(comment);
+    }
     let rest = message.strip_prefix(NODUS)?;
     if rest.starts_with("The user asks about ") {
         let (_, after) = rest.split_once(", where they selected:\n\n")?;
@@ -302,6 +313,7 @@ mod tests {
             "Keep the doc's voice and markdown",
             "Never stage, commit, push or change branch",
             "You may read the repo",
+            "Answer a comment with reply_to_comment.",
             "End each turn with one short sentence saying what you did.",
         ] {
             assert!(p.contains(rule), "{rule}");
@@ -446,6 +458,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(write, serde_json::json!({ "kind": "write", "line": 3, "text": "y" }));
+        let comment: DocAsk =
+            serde_json::from_value(serde_json::json!({ "kind": "comment", "commentId": "c1" })).unwrap();
+        assert_eq!(
+            comment,
+            DocAsk::Comment {
+                comment_id: "c1".into()
+            }
+        );
+        assert_eq!(ask_message("a.md", DOC, &comment), None, "its thread is its message");
     }
 
     #[test]

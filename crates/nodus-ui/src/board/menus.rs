@@ -669,8 +669,7 @@ impl BoardCanvas {
             .chain([
                 MenuItem::Separator,
                 item(me, "Remove from board", Icon::Trash2, move |c, cx| {
-                    let ids = ids.clone();
-                    c.state.update(cx, |s, cx| s.remove_docs(ids, cx));
+                    c.remove_docs_asking(ids.clone(), cx);
                 })
                 .hint(keys("⌫"))
                 .danger(),
